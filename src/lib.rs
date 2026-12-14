@@ -17,6 +17,7 @@ pub mod inbox_routes;
 pub mod mock_device;
 pub mod operations;
 pub mod platform;
+pub mod probe;
 pub mod push;
 pub mod regex_shim;
 pub mod routes;

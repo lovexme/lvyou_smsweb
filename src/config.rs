@@ -50,6 +50,11 @@ pub struct Config {
     /// 必须正整数）。998/100 心跳 touch lastSeen；在线派生融合
     /// 说明见 devices::ONLINE_WINDOW_SECS 与 push status 暴露。
     pub heartbeat_window_secs: i64,
+    /// v5.4.1：后台定时探活间隔秒（BMPROBEINTERVALSECS，默认 120；
+    /// 0 = 关闭探活）。Rust 版在线状态由 lastSeen 派生，但设备是被动
+    /// HTTP 服务、不会自己上报，若不探活则超过 BMHEARTBEATWINDOWSECS
+    /// 后全部误判离线。探活成功即 touch lastSeen（source=probe）。
+    pub probe_interval_secs: i64,
     /// v1.2 A路：推送事件保留天数（BMPUSHRETENTIONDAYS，默认 90；
     /// 0 = 不自动清理，仅配置登记）。>0 时启动清理过期
     /// push_events/sms_inbox（lib.rs AppState::new）。
@@ -98,6 +103,7 @@ impl fmt::Debug for Config {
                 },
             )
             .field("heartbeat_window_secs", &self.heartbeat_window_secs)
+            .field("probe_interval_secs", &self.probe_interval_secs)
             .field("push_retention_days", &self.push_retention_days)
             .finish()
     }
@@ -269,6 +275,20 @@ impl Config {
                     n
                 }
                 _ => 300,
+            },
+            probe_interval_secs: match get("BMPROBEINTERVALSECS") {
+                Some(v) if !v.trim().is_empty() => {
+                    let n: i64 = v.trim().parse().map_err(|_| {
+                        ConfigError(format!("BMPROBEINTERVALSECS 不是合法整数: {v:?}"))
+                    })?;
+                    if n < 0 {
+                        return Err(ConfigError(
+                            "BMPROBEINTERVALSECS 必须为非负整数（秒，0=关闭探活）".to_string(),
+                        ));
+                    }
+                    n
+                }
+                _ => 120,
             },
             push_retention_days: match get("BMPUSHRETENTIONDAYS") {
                 Some(v) if !v.trim().is_empty() => {
