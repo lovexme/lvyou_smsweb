@@ -1,13 +1,25 @@
 <template>
   <div class="custom-select" ref="selectRef">
-    <div class="select-trigger" @click="toggle" :class="{ open: isOpen }">
+    <div
+      class="select-trigger"
+      :class="{ open: isOpen }"
+      role="button"
+      tabindex="0"
+      aria-haspopup="listbox"
+      :aria-expanded="isOpen"
+      @click="toggle"
+      @keydown.enter.prevent="toggle"
+      @keydown.esc="isOpen = false"
+    >
       <span class="select-value">{{ selectedLabel || placeholder }}</span>
       <span class="select-arrow">{{ isOpen ? '▲' : '▼' }}</span>
     </div>
-    <div class="select-dropdown" v-if="isOpen">
+    <div class="select-dropdown" v-if="isOpen" role="listbox">
       <div
         class="select-option"
         :class="{ active: !value }"
+        role="option"
+        :aria-selected="!value"
         @click="select('')"
       >
         {{ placeholder }}
@@ -17,6 +29,8 @@
         :key="opt.value"
         class="select-option"
         :class="{ active: value === opt.value }"
+        role="option"
+        :aria-selected="value === opt.value"
         @click="select(opt.value)"
       >
         {{ opt.label }}
@@ -26,7 +40,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 
 const props = defineProps({
   options: { type: Array, default: () => [] },
@@ -58,6 +72,15 @@ function handleClickOutside(e) {
     isOpen.value = false
   }
 }
+
+watch(
+  () => props.options,
+  () => {
+    if (props.value && !props.options.some(o => o.value === props.value)) {
+      isOpen.value = false
+    }
+  }
+)
 
 onMounted(() => document.addEventListener('click', handleClickOutside))
 onBeforeUnmount(() => document.removeEventListener('click', handleClickOutside))

@@ -1,0 +1,294 @@
+//! 阶段0集成测试：健康检查、未登录拒绝、默认口令拒绝、SPA fallback、
+//! API 404、登录成功/失败、CSRF 拒绝、改密生效、特殊字符口令、
+//! 配置文件字面解析（不注入）。
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{header, Method, Request, StatusCode};
+
+use lvyou_smsweb_rust::config::{parse_config_text, Config};
+use lvyou_smsweb_rust::{build_app, AppState};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tower::ServiceExt;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn test_app(password: &str) -> axum::Router {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("lvyou-rust-test-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut map = HashMap::new();
+    map.insert(
+        "BMDB".to_string(),
+        dir.join("data.db").to_string_lossy().to_string(),
+    );
+    map.insert(
+        "BMSTATIC".to_string(),
+        dir.join("static").to_string_lossy().to_string(),
+    );
+    map.insert("BMUIPASS".to_string(), password.to_string());
+    let config = Config::from_map(&map).expect("config");
+    let state = AppState::new(config).expect("state");
+    build_app(state)
+}
+
+fn req(method: Method, uri: &str, body: Option<String>) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    let mut request = builder
+        .body(Body::from(body.unwrap_or_default()))
+        .expect("request");
+    request.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+    ));
+    request
+}
+
+async fn send(
+    app: &axum::Router,
+    request: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let resp = app.clone().oneshot(request).await.expect("oneshot");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, headers, String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn cookie_pair(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with(&format!("{name}=")))
+        .map(|c| c.split(';').next().unwrap_or("").to_string())
+}
+
+async fn login(app: &axum::Router, password: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+    let body = serde_json::json!({"username": "admin", "password": password}).to_string();
+    send(app, req(Method::POST, "/api/login", Some(body))).await
+}
+
+#[tokio::test]
+async fn health_ok() {
+    let app = test_app("Str0ng!pass");
+    let (status, _, body) = send(&app, req(Method::GET, "/api/health", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["db"], "ok");
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["message"], "Board LAN Hub API is running");
+}
+
+#[tokio::test]
+async fn unauthenticated_rejected() {
+    let app = test_app("Str0ng!pass");
+    let (status, _, body) = send(&app, req(Method::GET, "/api/me", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.contains("未登录"), "body={body}");
+}
+
+#[test]
+fn default_password_refused() {
+    let mut map = HashMap::new();
+    map.insert("BMUIPASS".to_string(), "admin".to_string());
+    let cfg = Config::from_map(&map).unwrap();
+    let err = cfg.validate_initial_password().unwrap_err().to_string();
+    assert!(err.contains("默认口令"), "err={err}");
+    // 未设置同样拒绝
+    let cfg2 = Config::from_map(&HashMap::new()).unwrap();
+    assert!(cfg2.validate_initial_password().is_err());
+    // AppState 初始化路径同样拒绝（admin/admin 不可启动）
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("lvyou-rust-test-{}-def{n}", std::process::id()));
+    let mut map3 = HashMap::new();
+    map3.insert(
+        "BMDB".to_string(),
+        dir.join("data.db").to_string_lossy().to_string(),
+    );
+    map3.insert("BMUIPASS".to_string(), "admin".to_string());
+    let cfg3 = Config::from_map(&map3).unwrap();
+    assert!(AppState::new(cfg3).is_err());
+}
+
+#[tokio::test]
+async fn spa_fallback_and_api_404() {
+    let app = test_app("Str0ng!pass");
+    let (status, headers, body) = send(&app, req(Method::GET, "/dashboard", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/html"));
+    assert!(body.contains("Board LAN Hub"), "body={body}");
+
+    let (status, _, _body) = send(&app, req(Method::GET, "/api/nope", None)).await;
+    // 未登录先被鉴权挡（401）；登录后未知 API 必须是 JSON 404 不假成功
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, headers, _) = login(&app, "Str0ng!pass").await;
+    let auth = cookie_pair(&headers, "board_mgr_auth").unwrap();
+    let mut request = req(Method::GET, "/api/nope", None);
+    request
+        .headers_mut()
+        .insert(header::COOKIE, auth.parse().unwrap());
+    let (status, _, body) = send(&app, request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(v.get("detail").is_some(), "body={body}");
+    assert_ne!(v["ok"], true);
+}
+
+#[tokio::test]
+async fn login_success_failure_and_me_logout() {
+    let app = test_app("Str0ng!pass");
+    let (status, _, body) = login(&app, "wrong-password").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.contains("用户名或密码错误"));
+
+    let (status, headers, body) = login(&app, "Str0ng!pass").await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["username"], "admin");
+    assert_eq!(v["expiresIn"], 7200);
+    let auth_cookie = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|c| c.to_str().ok())
+        .find(|c| c.starts_with("board_mgr_auth="))
+        .expect("auth cookie")
+        .to_string();
+    assert!(auth_cookie.contains("HttpOnly"), "{auth_cookie}");
+    let auth = cookie_pair(&headers, "board_mgr_auth").unwrap();
+    let csrf = cookie_pair(&headers, "board_mgr_csrf").unwrap();
+    let csrf_value = csrf.split('=').nth(1).unwrap().to_string();
+
+    let mut request = req(Method::GET, "/api/me", None);
+    request
+        .headers_mut()
+        .insert(header::COOKIE, format!("{auth}; {csrf}").parse().unwrap());
+    let (status, _, body) = send(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert!(body.contains("\"username\":\"admin\""));
+
+    // 登出需 CSRF（cookie 鉴权 + POST）；带上后成功，随后 /api/me 401
+    let mut request = req(Method::POST, "/api/logout", Some("{}".to_string()));
+    request
+        .headers_mut()
+        .insert(header::COOKIE, format!("{auth}; {csrf}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-csrf-token", csrf_value.parse().unwrap());
+    let (status, _, _) = send(&app, request).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut request = req(Method::GET, "/api/me", None);
+    request
+        .headers_mut()
+        .insert(header::COOKIE, auth.parse().unwrap());
+    let (status, _, _) = send(&app, request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn csrf_rejected_without_header() {
+    let app = test_app("Str0ng!pass");
+    let (_, headers, _) = login(&app, "Str0ng!pass").await;
+    let auth = cookie_pair(&headers, "board_mgr_auth").unwrap();
+    // cookie 鉴权的写请求缺 X-CSRF-Token -> 403
+    let body = serde_json::json!({
+        "current_password": "Str0ng!pass",
+        "new_password": "N3w!password"
+    })
+    .to_string();
+    let mut request = req(Method::POST, "/api/change-password", Some(body));
+    request
+        .headers_mut()
+        .insert(header::COOKIE, auth.parse().unwrap());
+    let (status, _, body) = send(&app, request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body={body}");
+    assert!(body.contains("CSRF"));
+}
+
+#[tokio::test]
+async fn change_password_takes_effect_and_revokes_sessions() {
+    let app = test_app("Str0ng!pass");
+    let (_, headers, _) = login(&app, "Str0ng!pass").await;
+    let auth = cookie_pair(&headers, "board_mgr_auth").unwrap();
+    let csrf = cookie_pair(&headers, "board_mgr_csrf").unwrap();
+    let csrf_value = csrf.split('=').nth(1).unwrap().to_string();
+
+    let body = serde_json::json!({
+        "current_password": "Str0ng!pass",
+        "new_password": "N3w!password"
+    })
+    .to_string();
+    let mut request = req(Method::POST, "/api/change-password", Some(body));
+    request
+        .headers_mut()
+        .insert(header::COOKIE, format!("{auth}; {csrf}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-csrf-token", csrf_value.parse().unwrap());
+    let (status, _, body) = send(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+
+    // 旧会话被吊销
+    let mut request = req(Method::GET, "/api/me", None);
+    request
+        .headers_mut()
+        .insert(header::COOKIE, auth.parse().unwrap());
+    let (status, _, _) = send(&app, request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 旧口令失效、新口令生效
+    let (status, _, _) = login(&app, "Str0ng!pass").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = login(&app, "N3w!password").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn special_char_password_and_config_literal_parse() {
+    // 含 shell 特殊字符的口令：字面保留、不注入、可登录
+    let tricky = "a$b\"';rm -rf / #&| `id` $(whoami)";
+    let app = test_app(tricky);
+    let (status, _, body) = login(&app, tricky).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+
+    let text = "# comment\nBMUIPASS=a$b\"';rm -rf / #&| `id`\nBMUIUSER=admin\n";
+    let map = parse_config_text(text);
+    assert_eq!(map["BMUIPASS"], "a$b\"';rm -rf / #&| `id`");
+}
+
+#[tokio::test]
+async fn malformed_login_body_400_not_500() {
+    let app = test_app("Str0ng!pass");
+    let (status, _, body) = send(
+        &app,
+        req(Method::POST, "/api/login", Some("not-json".to_string())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("请求体格式错误"));
+    // 非字符串字段同样 400（原版可 500，P1）
+    let (status, _, _) = send(
+        &app,
+        req(
+            Method::POST,
+            "/api/login",
+            Some(r#"{"username":123,"password":true}"#.to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

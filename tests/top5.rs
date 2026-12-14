@@ -1,0 +1,490 @@
+//! 阶段1 B路集成测试：Top5 路由 + 设备基础数据层。
+//! spawn_mock（A路假设备）+ 临时 DB + BMDEVALLOWLOOPBACK 语义
+//! （Config::from_map 注入 dev_allow_loopback=true、强口令、临时 db_path）。
+//! mock 凭据默认 user=admin password=mock-pass token=mock-token；
+//! 设备行只存 user/passwd，token 由 ctrl 层抓取（不预置，测真实链路）。
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{header, Method, Request, StatusCode};
+use lvyou_smsweb_rust::config::Config;
+use lvyou_smsweb_rust::devices::NewDevice;
+use lvyou_smsweb_rust::mock_device::{spawn_mock, MockConfig, MockHandle};
+use lvyou_smsweb_rust::{build_app, AppState};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tower::ServiceExt;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+const UI_PASS: &str = "Str0ng!pass-top5";
+
+struct Fixture {
+    app: axum::Router,
+    state: std::sync::Arc<AppState>,
+    mock: MockHandle,
+    device_id: i64,
+    cookie: String,
+    csrf: String,
+}
+
+async fn fixture() -> Fixture {
+    let (addr, mock) = spawn_mock(MockConfig::default()).await;
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("lvyou-top5-test-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut map = HashMap::new();
+    map.insert(
+        "BMDB".to_string(),
+        dir.join("data.db").to_string_lossy().to_string(),
+    );
+    map.insert(
+        "BMSTATIC".to_string(),
+        dir.join("static").to_string_lossy().to_string(),
+    );
+    map.insert("BMUIPASS".to_string(), UI_PASS.to_string());
+    // BMDEVALLOWLOOPBACK 语义：仅开发/mock 放行回环设备地址
+    map.insert("BMDEVALLOWLOOPBACK".to_string(), "1".to_string());
+    map.insert("BMCTRLTIMEOUTMS".to_string(), "3000".to_string());
+    let config = Config::from_map(&map).expect("config");
+    assert!(config.dev_allow_loopback);
+    let state = AppState::new(config).expect("state");
+    let device_id = state
+        .db
+        .insert_device(&NewDevice {
+            dev_id: "mockdev00001".into(),
+            grp: "auto".into(),
+            ip: "127.0.0.1".into(),
+            port: addr.port() as i64,
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            user: "admin".into(),
+            passwd: "mock-pass".into(),
+            alias: "mock-device".into(),
+        })
+        .expect("insert mock device");
+    let app = build_app(state.clone());
+    // 登录拿 cookie + csrf
+    let body = serde_json::json!({"username": "admin", "password": UI_PASS}).to_string();
+    let (status, headers, resp) = send(
+        &app,
+        req(Method::POST, "/api/login", Some(body), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login body={resp}");
+    let auth = cookie_pair(&headers, "board_mgr_auth").expect("auth cookie");
+    let csrf_pair = cookie_pair(&headers, "board_mgr_csrf").expect("csrf cookie");
+    let csrf = csrf_pair.split('=').nth(1).unwrap().to_string();
+    Fixture {
+        app,
+        state,
+        mock,
+        device_id,
+        cookie: format!("{auth}; {csrf_pair}"),
+        csrf,
+    }
+}
+
+fn req(
+    method: Method,
+    uri: &str,
+    body: Option<String>,
+    cookie: Option<&str>,
+    csrf: Option<&str>,
+) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(c) = cookie {
+        builder = builder.header(header::COOKIE, c);
+    }
+    if let Some(t) = csrf {
+        builder = builder.header("x-csrf-token", t);
+    }
+    let mut request = builder
+        .body(Body::from(body.unwrap_or_default()))
+        .expect("request");
+    request.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+    ));
+    request
+}
+
+async fn send(
+    app: &axum::Router,
+    request: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let resp = app.clone().oneshot(request).await.expect("oneshot");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, headers, String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn cookie_pair(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with(&format!("{name}=")))
+        .map(|c| c.split(';').next().unwrap_or("").to_string())
+}
+
+impl Fixture {
+    async fn get(&self, uri: &str) -> (StatusCode, serde_json::Value, String) {
+        let (status, _, body) = send(
+            &self.app,
+            req(Method::GET, uri, None, Some(&self.cookie), None),
+        )
+        .await;
+        let v = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        (status, v, body)
+    }
+
+    async fn post(
+        &self,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value, String) {
+        let (status, _, raw) = send(
+            &self.app,
+            req(
+                Method::POST,
+                uri,
+                Some(body.to_string()),
+                Some(&self.cookie),
+                Some(&self.csrf),
+            ),
+        )
+        .await;
+        let v = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+        (status, v, raw)
+    }
+
+    fn mock_cmds(&self) -> Vec<String> {
+        self.mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}?{}", r.method, r.path, r.query))
+            .collect()
+    }
+
+    fn mock_received_cmd(&self, cmd: &str) -> bool {
+        self.mock_cmds()
+            .iter()
+            .any(|r| r.contains(&format!("cmd={cmd}")))
+    }
+}
+
+#[tokio::test]
+async fn unauthenticated_new_routes_401() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    for (method, uri, body) in [
+        (Method::GET, "/api/devices".to_string(), None),
+        (Method::GET, format!("/api/devices/{id}/detail"), None),
+        (Method::GET, format!("/api/devices/{id}/wifi/store"), None),
+        (Method::GET, format!("/api/devices/{id}/stat"), None),
+        (Method::GET, format!("/api/devices/{id}/card?slot=1"), None),
+        (
+            Method::GET,
+            format!("/api/devices/{id}/http-log/switch"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/devices/{id}/http-log/count"),
+            None,
+        ),
+        (Method::GET, format!("/api/devices/{id}/http-log/0"), None),
+        (
+            Method::POST,
+            "/api/tel/hangup".to_string(),
+            Some(serde_json::json!({"deviceId": id}).to_string()),
+        ),
+        (
+            Method::POST,
+            format!("/api/devices/{id}/restart"),
+            Some(serde_json::json!({"confirm": true}).to_string()),
+        ),
+        (
+            Method::POST,
+            "/api/devices/batch/restart".to_string(),
+            Some(serde_json::json!({"device_ids": [id], "confirm": true}).to_string()),
+        ),
+        (
+            Method::POST,
+            format!("/api/devices/{id}/ping"),
+            Some("{}".to_string()),
+        ),
+    ] {
+        let (status, _, raw) = send(&fx.app, req(method, &uri, body, None, None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} body={raw}");
+    }
+    // 未登录不得触达设备
+    assert!(fx.mock_cmds().is_empty(), "{:?}", fx.mock_cmds());
+}
+
+#[tokio::test]
+async fn list_no_credentials_and_offline_then_ping_online() {
+    let fx = fixture().await;
+    let (status, v, raw) = fx.get("/api/devices?page=1&page_size=10").await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["online_count"], 0);
+    assert_eq!(v["offline_count"], 1);
+    assert_eq!(v["items"][0]["status"], "offline");
+    assert!(!raw.contains("mock-pass"), "passwd 泄漏: {raw}");
+    assert!(!raw.contains("mock-token"), "token 泄漏: {raw}");
+    assert!(v["items"][0].get("passwd").is_none());
+    assert!(v["items"][0].get("token").is_none());
+
+    let (status, v, raw) = fx
+        .post(
+            &format!("/api/devices/{}/ping", fx.device_id),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["status"], "online");
+    assert!(fx.mock_received_cmd("ping"));
+
+    let (status, v, raw) = fx.get("/api/devices").await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["online_count"], 1);
+    assert_eq!(v["offline_count"], 0);
+    assert_eq!(v["items"][0]["status"], "online");
+}
+
+#[tokio::test]
+async fn hangup_and_wifi_store_and_detail() {
+    let fx = fixture().await;
+    let (status, v, raw) = fx
+        .post(
+            "/api/tel/hangup",
+            serde_json::json!({"deviceId": fx.device_id}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["ok"], true);
+    assert!(fx.mock_received_cmd("telhangup"), "{:?}", fx.mock_cmds());
+
+    let (status, v, raw) = fx
+        .get(&format!("/api/devices/{}/wifi/store", fx.device_id))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["ok"], true);
+    assert!(v["wifilist"].is_array(), "{raw}");
+    assert!(!v["wifilist"].as_array().unwrap().is_empty(), "{raw}");
+    assert!(!raw.contains("mockpass123"), "wifi 密码泄漏: {raw}");
+
+    let (status, v, raw) = fx
+        .get(&format!("/api/devices/{}/detail", fx.device_id))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["device"]["id"], fx.device_id);
+    assert!(
+        v["wifilist"].is_array() && !v["wifilist"].as_array().unwrap().is_empty(),
+        "{raw}"
+    );
+    assert_eq!(v["forwardconfig"], serde_json::json!({}));
+    assert!(v.get("wifi_error").is_none(), "{raw}");
+    assert!(
+        !raw.contains("mock-pass") && !raw.contains("mock-token"),
+        "{raw}"
+    );
+}
+
+#[tokio::test]
+async fn restart_confirm_gate_and_success() {
+    let fx = fixture().await;
+    // 无 confirm：400 且 mock 未收到 restart
+    let (status, v, raw) = fx
+        .post(
+            &format!("/api/devices/{}/restart", fx.device_id),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    assert!(
+        v["detail"].as_str().unwrap_or("").contains("confirm"),
+        "{raw}"
+    );
+    assert!(!fx.mock_received_cmd("restart"), "{:?}", fx.mock_cmds());
+
+    // wifi delete 无 confirm 同样拦截
+    let (status, _, raw) = fx
+        .post(
+            &format!("/api/devices/{}/wifi/delete", fx.device_id),
+            serde_json::json!({"ssid": "mockwifi"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    assert!(!fx.mock_received_cmd("delwf"), "{:?}", fx.mock_cmds());
+
+    // confirm 成功
+    let (status, v, raw) = fx
+        .post(
+            &format!("/api/devices/{}/restart", fx.device_id),
+            serde_json::json!({"confirm": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["ok"], true);
+    assert!(fx.mock_received_cmd("restart"), "{:?}", fx.mock_cmds());
+
+    // slot restart：非法 slot 400，合法成功
+    let (status, _, _) = fx
+        .post(
+            &format!("/api/devices/{}/slot/3/restart", fx.device_id),
+            serde_json::json!({"confirm": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, v, raw) = fx
+        .post(
+            &format!("/api/devices/{}/slot/2/restart", fx.device_id),
+            serde_json::json!({"confirm": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["slot"], 2);
+    assert!(fx.mock_received_cmd("slotrst"), "{:?}", fx.mock_cmds());
+}
+
+#[tokio::test]
+async fn business_failure_502_not_fake_success() {
+    let fx = fixture().await;
+    *fx.mock.fail_next_cmd.lock().unwrap() = Some("telhangup".to_string());
+    let (status, v, raw) = fx
+        .post(
+            "/api/tel/hangup",
+            serde_json::json!({"deviceId": fx.device_id}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}");
+    assert_ne!(v["ok"], true);
+    assert!(v["detail"].as_str().unwrap_or("").contains("设备"), "{raw}");
+
+    // 设备不存在 404，不假成功
+    let (status, _, raw) = fx
+        .post("/api/tel/hangup", serde_json::json!({"deviceId": 999999}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{raw}");
+}
+
+#[tokio::test]
+async fn stat_card_and_http_log_redacted() {
+    let fx = fixture().await;
+    let (status, v, raw) = fx.get(&format!("/api/devices/{}/stat", fx.device_id)).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["status"], "online");
+    assert!(
+        v["design_note"].as_str().unwrap_or("").contains("禁止批量"),
+        "{raw}"
+    );
+    // stat 中的 ICCID/IMSI 脱敏（mock 假值尾号保留、全文不出现）
+    assert!(
+        !raw.contains("89860000000000000001"),
+        "ICCID 全文泄漏: {raw}"
+    );
+    assert!(!raw.contains("460000000000001"), "IMSI 全文泄漏: {raw}");
+
+    let (status, v, raw) = fx
+        .get(&format!("/api/devices/{}/card?slot=1", fx.device_id))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["ok"], true);
+    assert!(
+        !raw.contains("89860000000000000001"),
+        "ICCID 全文泄漏: {raw}"
+    );
+    assert!(raw.contains("****"), "应有脱敏标记: {raw}");
+
+    for uri in [
+        format!("/api/devices/{}/http-log/switch", fx.device_id),
+        format!("/api/devices/{}/http-log/count", fx.device_id),
+        format!("/api/devices/{}/http-log/0?kind=err", fx.device_id),
+    ] {
+        let (status, v, raw) = fx.get(&uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri} {raw}");
+        assert_eq!(v["ok"], true, "{uri} {raw}");
+        assert!(!raw.contains("mock-token"), "token 泄漏 {uri}: {raw}");
+        assert!(!raw.contains("mock-pass"), "密码泄漏 {uri}: {raw}");
+    }
+    // index 非法 400，不发请求到设备
+    let before = fx.mock_cmds().len();
+    let (status, _, _) = fx
+        .get(&format!("/api/devices/{}/http-log/abc", fx.device_id))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(fx.mock_cmds().len(), before);
+
+    // http-log 读取已记审计
+    let audit = fx.state.db.list_audit(50).unwrap();
+    assert!(
+        audit.iter().any(|a| a.action == "http_log_entry_read"),
+        "{audit:?}"
+    );
+    assert!(audit
+        .iter()
+        .all(|a| !a.detail.contains("mock-token") && !a.detail.contains("mock-pass")));
+}
+
+#[tokio::test]
+async fn batch_restart_missing_id_explicit_and_confirm_gate() {
+    let fx = fixture().await;
+    // 无 confirm 整批 400，mock 未收到 restart
+    let (status, _, raw) = fx
+        .post(
+            "/api/devices/batch/restart",
+            serde_json::json!({"device_ids": [fx.device_id, 999999]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    assert!(!fx.mock_received_cmd("restart"), "{:?}", fx.mock_cmds());
+
+    // confirm 后：保序、缺失 id 显式 ok:false 设备不存在
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/restart",
+            serde_json::json!({"device_ids": [999999, fx.device_id], "confirm": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    let results = v["results"].as_array().expect("results");
+    assert_eq!(results.len(), 2, "{raw}");
+    assert_eq!(results[0]["id"], 999999);
+    assert_eq!(results[0]["ok"], false);
+    assert_eq!(results[0]["error"], "设备不存在");
+    assert_eq!(results[1]["id"], fx.device_id);
+    assert_eq!(results[1]["ok"], true);
+    assert_eq!(v["success_count"], 1);
+    assert_eq!(v["failure_count"], 1);
+
+    // 批量 slot-restart 同语义
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/slot-restart",
+            serde_json::json!({"device_ids": [fx.device_id], "slot": 1, "confirm": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["results"][0]["ok"], true);
+
+    // 超上限整批 400
+    let many: Vec<i64> = (1..=65).collect();
+    let (status, _, raw) = fx
+        .post(
+            "/api/devices/batch/restart",
+            serde_json::json!({"device_ids": many, "confirm": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+}

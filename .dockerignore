@@ -1,0 +1,19 @@
+# 构建上下文为仓库根（docker build -f deploy/Dockerfile .）。
+# 排除：密钥/数据绝不进上下文，构建产物在镜像内重建。
+.git
+.env
+.env.*
+deploy/.env
+!deploy/env.example
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+backups/
+target/
+frontend/node_modules/
+frontend/dist/
+.github
+*.bak.*
+.DS_Store

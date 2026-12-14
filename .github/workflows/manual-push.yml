@@ -1,4 +1,4 @@
-name: Manual Push v3.4.0
+name: Manual Push
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
       version:
         description: 'Version tag (e.g., v3.4.0)'
         required: true
-        default: 'v3.4.0'
+        default: 'v5.4.0'
         type: string
 
 env:
@@ -37,6 +37,7 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
+          file: deploy/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |

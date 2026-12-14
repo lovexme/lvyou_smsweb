@@ -1,0 +1,63 @@
+# lvyou-smsweb (Rust) v5.4.0 compose — 未实跑（本机无 docker，见
+# deploy/README.md 验证状态；有 docker 的机器先跑下面 config 核验）。
+# env 文件统一为 deploy/.env（与本文件同目录）：env_file 的相对路径
+# 按 Compose 文件所在目录解析，故下方 `.env` 即 deploy/.env；而
+# ${...} 插值读的是 --env-file 指定的文件（不给则找项目目录 .env，
+# 易与 env_file 读到两份）。两个入口必须指向同一份 deploy/.env，
+# 故所有命令都显式带 --env-file deploy/.env。
+# 用法（在源码根目录 source/ 下执行）：
+#   cp deploy/env.example deploy/.env && chmod 600 deploy/.env
+#   # 编辑 deploy/.env 填 BMUIPASS 强口令后先核验再启动：
+#   docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
+#   docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+# 密码只放 deploy/.env（0600、勿提交仓库、勿放源码根 .env），不写进本文件。
+services:
+  lvyou-smsweb:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    # 生产钉版本 tag（与 Cargo.toml version 对齐），不要用 latest。
+    image: lvyou-smsweb:5.4.0
+    container_name: lvyou-smsweb
+    restart: unless-stopped
+    # host 网络：扫描局域网设备必需（与原版一致）——容器与宿主同网段，
+    # `ip` 猜网段、/proc/net/arp、TCP 探测才看得到真实 LAN。
+    # 代价：ports 映射无效，服务直接监听宿主 8000（SERVER_PORT），
+    # 暴露面完全由宿主防火墙控制，勿在不可信网络裸奔。
+    network_mode: host
+    # 相对路径按本 Compose 文件所在目录解析：.env = deploy/.env。
+    # 与 --env-file deploy/.env（插值来源）是同一份文件，勿改成
+    # deploy/.env（那会解析成 deploy/deploy/.env）。
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      SERVER_PORT: "${SERVER_PORT:-8000}"
+      BMUIUSER: "${BMUIUSER:-admin}"
+      # 未设直接报错退出，禁止 :-admin 式默认口令（原版 P0-2）；
+      # 模板 BMUIPASS 为空值（P1-17），空/admin/已知占位后端
+      # 拒绝启动。BMUIPASS 仅首次初始化生效，之后改密走 UI。
+      BMUIPASS: "${BMUIPASS:?必须在 deploy/.env 中设置 BMUIPASS 强口令}"
+      # BMDB 用镜像内默认值，覆盖到卷外路径会丢数据；前端用
+      # 二进制内嵌 UI（镜像/unit 均不设 BMSTATIC，P1-16），
+      # 仅热替换时经 deploy/.env 设 BMSTATIC 并自行挂载该目录。
+    volumes:
+      # 命名卷：属主由镜像内 0700 lvyou 目录初始化，免 bind mount 的
+      # uid 对齐问题。改用 ./data bind 时先 chown 1000:1000 ./data。
+      - lvyou-data:/var/lib/lvyou-smsweb
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${SERVER_PORT:-8000}/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  lvyou-data:

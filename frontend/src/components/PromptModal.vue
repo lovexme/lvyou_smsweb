@@ -1,18 +1,19 @@
 <template>
   <div v-if="promptState" class="modal-overlay" @click.self="cancel">
-    <div class="modal modal-sm">
+    <div class="modal modal-sm" role="dialog" aria-modal="true" :aria-label="promptState.title">
       <div class="modal-header">
         <h3>{{ promptState.title }}</h3>
-        <button class="modal-close" @click="cancel">×</button>
+        <button type="button" class="modal-close" aria-label="关闭" @click="cancel">×</button>
       </div>
       <div class="modal-body">
-        <label v-if="promptState.label" class="prompt-label">{{ promptState.label }}</label>
+        <label v-if="promptState.label" class="prompt-label" for="prompt-input">{{ promptState.label }}</label>
         <input
+          id="prompt-input"
           ref="inputRef"
           v-model="inputValue"
           class="form-input"
           :placeholder="promptState.placeholder"
-          @keyup.enter="confirm"
+          @keyup.enter="onEnter"
         />
       </div>
       <div class="modal-footer">
@@ -46,6 +47,12 @@ watch(promptState, next => {
   }
 })
 
+function onEnter(e) {
+  // IME 选词确认的 Enter 不得误提交
+  if (e.isComposing || e.keyCode === 229) return
+  confirm()
+}
+
 function confirm() {
   // FIX(P2#6): match window.prompt() semantics -- Enter / Confirm
   // resolves with the typed string (possibly empty), cancel resolves
@@ -70,6 +77,5 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 </script>
 
 <style scoped>
-.modal-sm { max-width: 420px; }
 .prompt-label { display: block; margin-bottom: 8px; font-weight: 500; }
 </style>

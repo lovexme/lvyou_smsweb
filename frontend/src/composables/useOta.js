@@ -1,19 +1,58 @@
 import { ref } from 'vue'
 import { storeToRefs } from 'pinia'
 
-import { checkOtaBatch, upgradeOtaBatch } from '../api/endpoints'
+import { BATCH_MAX, apiErrorText, checkOtaBatch, upgradeOtaBatch } from '../api/endpoints'
 import { useDevicesStore, useDialogStore } from '../stores'
-import { useLoading } from './useLoading'
+import { isTimeoutError, otaPhaseMessage } from '../utils/v511'
+import { registerSessionReset } from '../utils/sessionReset'
 import { useNotice } from './useNotice'
 
-// Batch OTA workflow. Singleton state shared by the toolbar button and OtaModal.
+// 批量 OTA。v5.1.1（复核 09）：检查、下发、升级后回读三阶段文案分开，
+// 并记录是否实际发起升级（otaUpgradeLaunched）。只检查超时只说
+// 「检查超时，未发起升级」，绝不解释为升级已触发/设备重启中。
+// 另保留既有纪律：确认集=执行集（只升级 ok && hasUpdate 的台）、
+// upgrade 带 confirm:true、pending/unknown 未确认不报定论、
+// 部分失败保留弹窗与逐台明细。
 const showOtaModal = ref(false)
 const otaResults = ref([])
 const otaUpgrading = ref(false)
+const otaChecking = ref(false)
+// idle|checking|checked|check-failed|check-timeout|rechecking|rechecked|
+// recheck-failed|recheck-timeout|upgrading|upgrade-done|upgrade-unknown|
+// upgrade-rejected
+const otaPhase = ref('idle')
+const otaPhaseText = ref('')
+const otaUpgradeLaunched = ref(false)
+// 检查快照设备集：升级/复查以此为准，选择集事后变更不串台。
+const _checkIds = ref([])
+let _checkSeq = 0
+
+// P1-14 会话失效/登出统一清理：OTA 结果/阶段/检查快照清并关
+// 弹窗；在途检查响应作废。
+export function resetOtaSession() {
+  _checkSeq++
+  showOtaModal.value = false
+  otaResults.value = []
+  otaUpgrading.value = false
+  otaChecking.value = false
+  otaPhase.value = 'idle'
+  otaPhaseText.value = ''
+  otaUpgradeLaunched.value = false
+  _checkIds.value = []
+}
+registerSessionReset(resetOtaSession)
+
+function _setPhase(phase, detail = '') {
+  otaPhase.value = phase
+  otaPhaseText.value = otaPhaseMessage(phase, {
+    launched: otaUpgradeLaunched.value,
+    detail
+  })
+  return otaPhaseText.value
+}
 
 export function useOta() {
-  const loading = useLoading()
-  const { setNotice, errText } = useNotice()
+  const { setNotice } = useNotice()
   const devicesStore = useDevicesStore()
   const dialogStore = useDialogStore()
   const { selectedIds, selectedCount } = storeToRefs(devicesStore)
@@ -23,55 +62,139 @@ export function useOta() {
       setNotice('请先勾选设备', 'err')
       return
     }
+    if (selectedCount.value > BATCH_MAX) {
+      setNotice(`单次 OTA 批量最多 ${BATCH_MAX} 台，当前选择 ${selectedCount.value} 台`, 'err')
+      return
+    }
     otaResults.value = []
-    otaUpgrading.value = false
+    _checkIds.value = []
+    otaUpgradeLaunched.value = false
+    _setPhase('idle')
     showOtaModal.value = true
   }
 
   function closeOtaModal() {
+    if (otaChecking.value || otaUpgrading.value) return
     showOtaModal.value = false
     otaResults.value = []
+    _checkIds.value = []
+    otaUpgradeLaunched.value = false
+    _setPhase('idle')
+    _checkSeq++
   }
 
   async function checkOta() {
-    loading.value = true
+    if (otaChecking.value || otaUpgrading.value) return
+    const ids = _checkIds.value.length ? [..._checkIds.value] : [...selectedIds.value]
+    if (!ids.length) {
+      setNotice('请先勾选设备', 'err')
+      return
+    }
+    if (ids.length > BATCH_MAX) {
+      setNotice(`单次 OTA 批量最多 ${BATCH_MAX} 台，当前选择 ${ids.length} 台`, 'err')
+      return
+    }
+    // 已实际下发过升级后的检查是「升级后回读」，与首次检查分开表述。
+    const isRecheck = otaUpgradeLaunched.value
+    const seq = ++_checkSeq
+    otaChecking.value = true
+    _setPhase(isRecheck ? 'rechecking' : 'checking')
     try {
-      const response = await checkOtaBatch(selectedIds.value)
-      otaResults.value = response.data && response.data.results ? response.data.results : []
+      const response = await checkOtaBatch(ids)
+      if (seq !== _checkSeq) return
+      const data = (response && response.data) || {}
+      _checkIds.value = ids
+      otaResults.value = Array.isArray(data.results) ? data.results : []
+      _setPhase(isRecheck ? 'rechecked' : 'checked')
+      const updatable = otaResults.value.filter(r => r.ok && r.hasUpdate).length
+      const failed = otaResults.value.filter(r => !r.ok).length
+      setNotice(
+        isRecheck
+          ? `升级后回读检查完成：${updatable} 台仍显示可升级，${failed} 台检查失败/未确认`
+          : `OTA 检查完成（尚未发起升级）：${updatable} 台可升级，${failed} 台检查失败/未确认`,
+        failed ? 'warn' : 'info'
+      )
     } catch (e) {
-      setNotice(errText(e, '检查失败'), 'err')
+      if (seq !== _checkSeq) return
+      // 检查阶段失败/超时：未下发升级请求，文案不得提设备重启。
+      const timeout = isTimeoutError(e)
+      const phase = isRecheck
+        ? timeout
+          ? 'recheck-timeout'
+          : 'recheck-failed'
+        : timeout
+          ? 'check-timeout'
+          : 'check-failed'
+      const text = _setPhase(phase, timeout ? '' : apiErrorText(e, 'OTA 检查失败'))
+      setNotice(text, 'err')
     } finally {
-      loading.value = false
+      if (seq === _checkSeq) otaChecking.value = false
     }
   }
 
   async function upgradeOta() {
-    const hasUpdateDevices = otaResults.value.filter(r => r.ok && r.hasUpdate)
-    if (hasUpdateDevices.length === 0) {
-      setNotice('没有可升级的设备', 'warn')
+    if (otaChecking.value || otaUpgrading.value) return
+    // 已升级确认/结果未确认的台不重复下发；升级后回读检查若仍显示
+    // 可升级（新检查结果无 pending/upgraded 状态）才可再次升级。
+    const targets = otaResults.value.filter(
+      r => r.ok && r.hasUpdate && r.status !== 'upgraded' &&
+        r.status !== 'pending' && r.status !== 'unknown'
+    )
+    if (!targets.length) {
+      setNotice('没有可升级的设备，请先检查版本', 'warn')
       return
     }
+    const targetIds = targets.map(r => r.id)
     const ok = await dialogStore.confirm({
       title: '确认 OTA 升级',
-      message: `确定要升级 ${hasUpdateDevices.length} 台设备吗？设备会重启。`,
+      message:
+        `确定要升级 ${targetIds.length} 台设备吗？设备会重启，升级期间将离线。\n` +
+        `仅升级已确认有新版本的 ${targetIds.length} 台，其余设备不受影响。`,
       confirmText: '升级',
       danger: true
     })
     if (!ok) return
     otaUpgrading.value = true
-    loading.value = true
+    // 记录是否实际发起：请求发出即置 true；被 4xx 明确拒绝时改回
+    // false（未下发到设备）；超时/断网/5xx 保持 true（结果未确认）。
+    otaUpgradeLaunched.value = true
+    _setPhase('upgrading')
     try {
-      const response = await upgradeOtaBatch(selectedIds.value)
-      const results = response.data && response.data.results ? response.data.results : []
-      const okCount = results.filter(r => r.ok).length
-      setNotice('OTA升级完成：' + okCount + '/' + results.length, okCount ? 'ok' : 'err')
-      closeOtaModal()
+      // 执行集与确认集一致：只发 targetIds。
+      const response = await upgradeOtaBatch(targetIds)
+      const data = (response && response.data) || {}
+      const results = Array.isArray(data.results) ? data.results : []
+      // 升级结果替换检查结果展示（逐台 status 明细保留在弹窗）。
+      const byId = new Map(results.map(r => [r.id, r]))
+      otaResults.value = otaResults.value.map(r => byId.get(r.id) || r)
+      _setPhase('upgrade-done')
+      const upgraded = results.filter(r => r.ok && r.status === 'upgraded').length
+      const pending = results.filter(r => r.status === 'pending' || r.status === 'unknown').length
+      const latest = results.filter(r => r.status === 'latest').length
+      const failed = results.filter(
+        r => !r.ok && r.status !== 'pending' && r.status !== 'unknown' && r.status !== 'latest'
+      ).length
+      const parts = [`${upgraded} 台已升级并回读确认`]
+      if (pending) parts.push(`${pending} 台已下发但结果未确认（设备可能重启中，请稍后重新检查版本，勿重复升级）`)
+      if (latest) parts.push(`${latest} 台已是最新`)
+      if (failed) parts.push(`${failed} 台失败`)
+      setNotice(
+        'OTA 升级结果：' + parts.join('；'),
+        pending || failed ? 'warn' : 'ok'
+      )
       await devicesStore.refresh()
     } catch (e) {
-      setNotice(errText(e, '升级失败'), 'err')
+      const status = e && e.response && e.response.status
+      if (status && status >= 400 && status < 500) {
+        // 明确拒绝：升级未下发到设备，保留检查结果可修正后重试。
+        otaUpgradeLaunched.value = false
+        setNotice(_setPhase('upgrade-rejected', apiErrorText(e, 'OTA 升级被拒绝')), 'err')
+      } else {
+        // 超时/断网/5xx：请求已发出，是否被受理未确认，勿重复升级。
+        setNotice(_setPhase('upgrade-unknown', apiErrorText(e, 'OTA 升级结果未确认')), 'warn')
+      }
     } finally {
       otaUpgrading.value = false
-      loading.value = false
     }
   }
 
@@ -79,6 +202,10 @@ export function useOta() {
     showOtaModal,
     otaResults,
     otaUpgrading,
+    otaChecking,
+    otaPhase,
+    otaPhaseText,
+    otaUpgradeLaunched,
     openOtaModal,
     closeOtaModal,
     checkOta,

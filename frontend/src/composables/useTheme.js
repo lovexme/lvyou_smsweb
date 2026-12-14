@@ -1,9 +1,25 @@
-import { ref, watch, onMounted } from 'vue'
+import { ref, onMounted } from 'vue'
 
 const STORAGE_KEY = 'theme-preference'
 const DARK_CLASS = 'dark-theme'
 
 const isDark = ref(true)
+
+function _storageGet() {
+  try {
+    return localStorage.getItem(STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+function _storageSet(value) {
+  try {
+    localStorage.setItem(STORAGE_KEY, value)
+  } catch {
+    // storage 不可用（私密模式）时只切当前会话主题
+  }
+}
 
 function applyTheme(dark) {
   if (dark) {
@@ -13,11 +29,12 @@ function applyTheme(dark) {
     document.documentElement.classList.remove(DARK_CLASS)
     document.documentElement.classList.add('light-theme')
   }
-  localStorage.setItem(STORAGE_KEY, dark ? 'dark' : 'light')
+  _storageSet(dark ? 'dark' : 'light')
 }
 
-function loadTheme() {
-  const saved = localStorage.getItem(STORAGE_KEY)
+// main.js 在 mount 前调用，避免浅色刷新先闪深色（原版无首帧处理）。
+export function loadTheme() {
+  const saved = _storageGet()
   if (saved) {
     isDark.value = saved === 'dark'
   } else {
@@ -26,7 +43,7 @@ function loadTheme() {
   applyTheme(isDark.value)
 }
 
-function toggleTheme() {
+export function toggleTheme() {
   isDark.value = !isDark.value
   applyTheme(isDark.value)
 }

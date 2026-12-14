@@ -1,0 +1,110 @@
+# lvyou-smsweb (Rust) systemd unit — 阶段3定稿（默认前缀 /opt/lvyou-smsweb）
+#
+# 安装（root 执行；或用 deploy/install.sh 装文件后照其输出执行）：
+#   useradd --system --home-dir /var/lib/lvyou-smsweb \
+#           --shell /usr/sbin/nologin lvyou
+#   install -m 0644 lvyou-smsweb.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now lvyou-smsweb
+# 自定义 --prefix 时 install.sh 会渲染一份路径替换过的 unit 到
+# <prefix>/systemd/，不要直接拿本文件改路径用。
+#
+# 密码纪律：只进 /etc/lvyou-smsweb/env（0600 root:root，systemd 以 root
+# 读取 EnvironmentFile 后再降权到 User=lvyou）。本 unit 0644 可公开，
+# argv/Environment= 里永不出现密码（原版 P0-3 的修复点）。
+# 改密路径（实读 src/config.rs + src/routes.rs）：BMUIPASS 只在首次
+# 初始化（DB 无口令哈希）时生效；之后改密走 UI / POST /api/change-password，
+# 改 env 里的 BMUIPASS 不会改已初始化的口令。改端口/其他 BM* 改 env 后
+# systemctl restart。
+# /etc/lvyou-smsweb 目录由 install.sh 建为 root:root 0755；故意不用
+# ConfigurationDirectory=（它会把目录属主设为 lvyou，服务用户即可
+# 删除/替换 env 文件，破坏 0600 的边界）。
+
+[Unit]
+Description=lvyou-smsweb (Rust, single binary, dual-stack)
+Documentation=file:/opt/lvyou-smsweb/share/README.md
+After=network-online.target
+Wants=network-online.target
+# 配置错误（如未设 BMUIPASS 拒绝启动）时快速停在 failed 让用户看见，
+# 不无限重启刷日志（Restart=on-failure 的必要配套）。
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=lvyou
+Group=lvyou
+WorkingDirectory=/var/lib/lvyou-smsweb
+StateDirectory=lvyou-smsweb
+StateDirectoryMode=0700
+# 非敏感默认值；EnvironmentFile 在其后，env 文件里的同名变量覆盖之。
+Environment=BMDB=/var/lib/lvyou-smsweb/data.db
+# 前端用二进制内嵌 UI：unit 故意不设 BMSTATIC（v5.2.1 P1-16）。
+# 旧 unit 无条件指向不存在的 share/static，后端不回落内嵌，
+# health 200 但首页是占位页。仅 install.sh --static 热替换时，
+# 才由 env 文件写入 BMSTATIC 覆盖（见 env.example 注释）。
+EnvironmentFile=/etc/lvyou-smsweb/env
+# 二进制名以 Cargo.toml [[bin]] 为准：lvyou-smsweb-rust。
+ExecStart=/opt/lvyou-smsweb/bin/lvyou-smsweb-rust
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=lvyou-smsweb
+UMask=0077
+# 扫描并发 TCP 连接 + 设备 HTTP；默认 1024 对大网段扫描偏紧。
+LimitNOFILE=8192
+
+# ---- 沙箱（逐项核对过扫描实现：src/scan_routes.rs）----
+# 扫描实际动作只有三件：TCP connect 探测、exec 系统 `ip` 猜网段
+# （固定 argv、无 shell）、读 /proc/net/arp。设备 ping 是 HTTP /ctrl
+# 命令，不是 ICMP；全仓无 raw socket、无 ping 命令 exec（grep 实证）。
+# 因此不需要 CAP_NET_RAW / ping_group_range，也不需要放宽下列任何一项。
+NoNewPrivileges=true
+# 全文件系统只读，仅状态目录可写（DB/WAL 在此；二进制与静态只读）。
+ProtectSystem=strict
+ReadWritePaths=/var/lib/lvyou-smsweb
+ProtectHome=true
+PrivateTmp=true
+# 无设备访问需求（随机数走 getrandom syscall，不开 /dev/urandom）。
+PrivateDevices=true
+# 隐藏他人进程；注意不要加 ProcSubset=pid——那会藏掉 /proc/net/arp，
+# 扫描的 MAC 填充会静默失效（代码容错为空表，不崩但丢数据）。
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+RestrictNamespaces=true
+# Rust 二进制无 JIT（fancy-regex 亦然），不需要可写可执行内存。
+MemoryDenyWriteExecute=true
+# 能力全清：8000 为非特权端口不需要 CAP_NET_BIND_SERVICE；
+# 若把 SERVER_PORT 改到 <1024 将绑不上——改用反代或 authbind，
+# 不要为此给主进程加能力。
+CapabilityBoundingSet=
+AmbientCapabilities=
+# AF_INET：双栈监听 v4 + 设备 HTTP + 扫描 TCP；AF_INET6：[::] 监听；
+# AF_NETLINK：`ip route/addr` 猜网段（只读查询，非特权可做）；
+# AF_UNIX：glibc 解析/NSS 本地通道。缺 AF_NETLINK 时猜网段降级兜底
+# 网段，不崩但扫错段——故必须保留。
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+# @system-service 含 execve（exec `ip` 需要）；ErrorNumber=EPERM 使
+# 未覆盖的 syscall 返回错误而非杀进程，避免沙箱误杀整服务。
+# 未在真机 systemd 下实跑扫描前，此项与 PrivateDevices/ProtectProc/
+# MemoryDenyWriteExecute 同属"代码推理安全、待目标机验证"（见
+# deploy/README.md 验证清单）。
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# 故意不开 PrivateUsers=：userns 下 netlink 只读查询是否放行未经
+# 目标机实测，猜网段是扫描入口，不拿它赌；验证后再评估开启。
+# 故意不开 IPAddressDeny/Allow：扫描目标就是局域网私网段，无法收窄。
+
+[Install]
+WantedBy=multi-user.target

@@ -1,8 +1,8 @@
 <template>
-  <div class="settings-view">
+  <div class="page-shell">
     <header class="header">
       <div class="header-left">
-        <button class="back-btn" @click="router.push('/dashboard')" title="返回">
+        <button type="button" class="back-btn" aria-label="返回设备列表" @click="router.push('/dashboard')" title="返回">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
             <polyline points="15 18 9 12 15 6"/>
           </svg>
@@ -12,7 +12,7 @@
         </div>
       </div>
       <div class="header-right">
-        <button class="header-btn logout" @click="handleLogout">退出</button>
+        <button type="button" class="header-btn logout" @click="handleLogout">退出</button>
       </div>
     </header>
 
@@ -24,11 +24,41 @@
             <span class="setting-label">主题模式</span>
             <span class="setting-desc">切换深色/浅色主题</span>
           </div>
-          <button class="theme-toggle" @click="toggleTheme">
-            <span class="theme-icon">{{ isDark ? '' : '☀️' }}</span>
-            <span>{{ isDark ? '深色' : '浅色' }}</span>
+          <button type="button" class="theme-toggle" :aria-pressed="isDark" @click="toggleTheme">
+            <span>{{ isDark ? '深色模式' : '浅色模式' }}</span>
           </button>
         </div>
+      </div>
+
+      <div class="settings-card">
+        <h3>修改密码</h3>
+        <form class="password-form" @submit.prevent="handleChangePassword">
+          <input
+            v-model="currentPassword"
+            class="form-input"
+            type="password"
+            placeholder="当前密码"
+            autocomplete="current-password"
+          />
+          <input
+            v-model="newPassword"
+            class="form-input"
+            type="password"
+            placeholder="新密码（至少 8 位）"
+            autocomplete="new-password"
+          />
+          <input
+            v-model="confirmPassword"
+            class="form-input"
+            type="password"
+            placeholder="再次输入新密码"
+            autocomplete="new-password"
+          />
+          <p class="setting-desc">密码首尾空格有效，不会被自动去除。修改成功后全部会话失效，需重新登录。</p>
+          <button type="submit" class="btn-confirm" :disabled="changingPassword">
+            {{ changingPassword ? '修改中...' : '修改密码' }}
+          </button>
+        </form>
       </div>
 
       <div class="settings-card">
@@ -43,10 +73,6 @@
             <span class="shortcut-desc">全选/取消全选</span>
           </div>
           <div class="shortcut-item">
-            <span class="shortcut-keys"><kbd>Delete</kbd></span>
-            <span class="shortcut-desc">批量删除选中设备</span>
-          </div>
-          <div class="shortcut-item">
             <span class="shortcut-keys"><kbd>R</kbd></span>
             <span class="shortcut-desc">刷新设备列表</span>
           </div>
@@ -55,15 +81,72 @@
             <span class="shortcut-desc">关闭弹窗</span>
           </div>
         </div>
+        <p class="setting-desc shortcuts-note">
+          在输入框、弹窗打开或输入法组合输入时，快捷键不生效（Ctrl+K 除外）。批量删除请使用工具栏按钮，无 Delete 快捷键。
+        </p>
       </div>
 
       <div class="settings-card">
         <h3>关于</h3>
         <div class="about-info">
           <p><strong>绿邮群控系统</strong></p>
-          <p>版本：v5.2.0</p>
-          <p>技术栈：Vue 3 + Naive UI + Pinia</p>
+          <p>版本：{{ versionText }}</p>
+          <p v-if="healthStatus">服务状态：{{ healthStatus }}</p>
+          <p>技术栈：Vue 3 + Pinia + vue-router</p>
           <p>License: MIT</p>
+        </div>
+      </div>
+
+      <!-- 审计查询放设置页内简单列表（不新建 AuditView/路由） -->
+      <div class="settings-card audit-card">
+        <div class="audit-head">
+          <h3>审计日志</h3>
+          <button class="btn-cancel btn-sm" :disabled="auditLoading" @click="loadAudit(auditPage)">
+            {{ auditLoading ? '加载中...' : '刷新' }}
+          </button>
+        </div>
+        <form class="audit-filter" @submit.prevent="searchAudit">
+          <input
+            v-model="auditAction"
+            class="form-input"
+            type="text"
+            placeholder="按 action 过滤（如 restart、login），留空为全部"
+          />
+          <button type="submit" class="btn-cancel" :disabled="auditLoading">查询</button>
+        </form>
+        <p v-if="auditLoading && auditItems.length === 0" class="loading-state" role="status">
+          <span class="spinner" aria-hidden="true"></span> 正在加载审计日志...
+        </p>
+        <p v-else-if="auditError" class="audit-error" role="alert">{{ auditError }}</p>
+        <p v-else-if="!auditLoading && auditItems.length === 0" class="setting-desc">暂无审计记录</p>
+        <div v-else class="audit-table-wrap">
+          <table class="audit-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>用户</th>
+                <th>动作</th>
+                <th>设备</th>
+                <th>来源 IP</th>
+                <th>详情</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in auditItems" :key="item.id">
+                <td class="mono">{{ formatTs(item.ts) }}</td>
+                <td>{{ item.user || '-' }}</td>
+                <td class="mono">{{ item.action }}</td>
+                <td>{{ item.device_id ?? '-' }}</td>
+                <td class="mono">{{ item.ip || '-' }}</td>
+                <td class="audit-detail">{{ item.detail || '-' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="audit-pager">
+          <button class="btn-cancel btn-sm" :disabled="auditLoading || auditPage <= 1" @click="loadAudit(auditPage - 1)">上一页</button>
+          <span class="setting-desc">第 {{ auditPage }} / {{ auditPages || 1 }} 页 · 共 {{ auditTotal }} 条</span>
+          <button class="btn-cancel btn-sm" :disabled="auditLoading || auditPage >= auditPages" @click="loadAudit(auditPage + 1)">下一页</button>
         </div>
       </div>
     </div>
@@ -71,37 +154,159 @@
 </template>
 
 <script setup>
-import { onMounted } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { useAuthStore, useDevicesStore } from '../stores'
+import { useAuthStore } from '../stores'
 import { useTheme } from '../composables/useTheme'
-import { useDeviceActions } from '../composables/useDeviceActions'
+import { useNotice } from '../composables/useNotice'
+import { api, ensureOk, errText, unwrap } from '../api/client'
+import { changePasswordApi } from '../api/endpoints'
+import { healthApi } from '../api/endpoints'
+import { registerSessionReset } from '../utils/sessionReset'
 
 const router = useRouter()
 const authStore = useAuthStore()
-const devicesStore = useDevicesStore()
-
+const { setNotice } = useNotice()
 const { isDark, toggleTheme } = useTheme()
-const { refresh } = useDeviceActions()
 
 async function handleLogout() {
   await authStore.logout(true)
   router.push('/login')
 }
 
-onMounted(async () => {
-  if (!(await authStore.restore())) {
-    router.push('/login')
+// ---- 改密：current/new/确认，≥8，密码不 trim（F5），失败保留输入（F7）----
+const currentPassword = ref('')
+const newPassword = ref('')
+const confirmPassword = ref('')
+const changingPassword = ref(false)
+
+async function handleChangePassword() {
+  if (changingPassword.value) return
+  if (currentPassword.value === '') {
+    setNotice('请输入当前密码', 'err')
+    return
   }
+  if (newPassword.value.length < 8) {
+    setNotice('新密码至少 8 位', 'err')
+    return
+  }
+  if (newPassword.value === 'admin') {
+    setNotice('新密码不能为默认口令 admin', 'err')
+    return
+  }
+  if (newPassword.value === currentPassword.value) {
+    setNotice('新密码不能与当前密码相同', 'err')
+    return
+  }
+  if (newPassword.value !== confirmPassword.value) {
+    setNotice('两次输入的新密码不一致', 'err')
+    return
+  }
+  changingPassword.value = true
+  try {
+    await changePasswordApi(currentPassword.value, newPassword.value)
+    currentPassword.value = ''
+    newPassword.value = ''
+    confirmPassword.value = ''
+    // 后端已吊销全部会话：本地同步失效并要求重登
+    authStore.expireSession('密码已修改，请使用新密码重新登录')
+    router.push('/login')
+  } catch (e) {
+    // 保留输入可修正重试；当前口令错 401 不会被拦截器误踢
+    setNotice(errText(e, '修改密码失败'), 'err')
+  } finally {
+    changingPassword.value = false
+  }
+}
+
+// ---- 关于：版本以 health.version 为单一事实源（修 5.1/5.2 漂移）----
+const versionText = ref('加载中...')
+const healthStatus = ref('')
+
+async function loadHealth() {
+  try {
+    const data = ensureOk(unwrap(await healthApi()), '健康检查失败')
+    versionText.value = data.version ? `v${data.version}` : '未知'
+    healthStatus.value = data.status === 'ok'
+      ? '正常'
+      : `${data.status || '异常'}${data.db ? `（数据库 ${data.db}）` : ''}`
+  } catch (e) {
+    versionText.value = '未知（健康检查失败）'
+    healthStatus.value = ''
+  }
+}
+
+// ---- 审计：GET /api/audit 分页简单列表 ----
+const AUDIT_PAGE_SIZE = 20
+const auditItems = ref([])
+const auditTotal = ref(0)
+const auditPage = ref(1)
+const auditPages = ref(0)
+const auditAction = ref('')
+const auditLoading = ref(false)
+const auditError = ref('')
+
+function formatTs(ts) {
+  const n = Number(ts)
+  if (!n) return '-'
+  return new Date(n * 1000).toLocaleString('zh-CN', { hour12: false })
+}
+
+let auditSeq = 0
+async function loadAudit(page) {
+  if (auditLoading.value) return
+  const seq = ++auditSeq
+  auditLoading.value = true
+  auditError.value = ''
+  try {
+    const params = { page, page_size: AUDIT_PAGE_SIZE }
+    const action = auditAction.value.trim()
+    if (action) params.action = action
+    const data = ensureOk(unwrap(await api.get('/api/audit', { params })), '审计查询失败')
+    if (seq !== auditSeq) return
+    auditItems.value = Array.isArray(data.items) ? data.items : []
+    auditTotal.value = data.total || 0
+    auditPage.value = data.page || page
+    auditPages.value = data.pages || 0
+  } catch (e) {
+    if (seq !== auditSeq) return
+    // 失败保留上一页列表并展示 detail，不清空冒充无记录
+    auditError.value = errText(e, '审计查询失败')
+  } finally {
+    if (seq === auditSeq) auditLoading.value = false
+  }
+}
+
+function searchAudit() {
+  loadAudit(1)
+}
+
+// P1-14：会话失效/登出清改密表单与审计缓存，密码不跨会话残留。
+const _unregisterSessionReset = registerSessionReset(() => {
+  auditSeq++
+  currentPassword.value = ''
+  newPassword.value = ''
+  confirmPassword.value = ''
+  changingPassword.value = false
+  auditItems.value = []
+  auditTotal.value = 0
+  auditPage.value = 1
+  auditPages.value = 0
+  auditAction.value = ''
+  auditLoading.value = false
+  auditError.value = ''
+})
+onUnmounted(_unregisterSessionReset)
+
+onMounted(() => {
+  // 会话判定归路由守卫（F6），此处不再 restore 后跳登录
+  loadHealth()
+  loadAudit(1)
 })
 </script>
 
 <style scoped>
-.settings-view { padding: 24px; max-width: 1440px; margin: 0 auto; }
-.header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; padding-bottom: 20px; border-bottom: 1px solid var(--border); }
-.header-left { display: flex; align-items: center; gap: 12px; }
-.header-right { display: flex; align-items: center; gap: 8px; }
-.header-title h1 { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+/* header/header-btn 统一在 app.css，此处只留设置页补充 */
 .back-btn {
   background: none;
   border: 1px solid var(--border);
@@ -120,19 +325,6 @@ onMounted(async () => {
   border-color: var(--border-light);
   transform: translateX(-2px);
 }
-.header-btn {
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  color: var(--text-primary);
-  padding: 8px 18px;
-  border-radius: var(--radius-md);
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 500;
-  transition: all var(--transition);
-}
-.header-btn.logout:hover { background: var(--danger-glow); }
-.page-title { font-size: 24px; font-weight: 700; margin-bottom: 24px; letter-spacing: -0.02em; }
 .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; }
 .settings-card {
   background: var(--bg-card);
@@ -144,7 +336,7 @@ onMounted(async () => {
 .setting-item { display: flex; justify-content: space-between; align-items: center; }
 .setting-info { display: flex; flex-direction: column; gap: 4px; }
 .setting-label { font-size: 14px; font-weight: 500; }
-.setting-desc { font-size: 12px; color: var(--text-muted); }
+.setting-desc { font-size: 12px; color: var(--text-muted); line-height: 1.6; }
 .theme-toggle {
   display: flex;
   align-items: center;
@@ -163,7 +355,8 @@ onMounted(async () => {
   border-color: var(--primary);
   background: var(--bg-card-hover);
 }
-.theme-icon { font-size: 18px; }
+.password-form { display: flex; flex-direction: column; gap: 12px; }
+.password-form .btn-confirm { align-self: flex-start; }
 .shortcuts-list { display: flex; flex-direction: column; gap: 12px; }
 .shortcut-item { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; }
 .shortcut-keys { display: flex; gap: 4px; align-items: center; }
@@ -173,10 +366,37 @@ onMounted(async () => {
   border-radius: 4px;
   padding: 3px 8px;
   font-size: 12px;
-  font-family: 'JetBrains Mono', monospace;
+  font-family: ui-monospace, 'SF Mono', monospace;
   color: var(--text-primary);
 }
 .shortcut-desc { font-size: 13px; color: var(--text-secondary); }
+.shortcuts-note { margin-top: 12px; }
 .about-info { display: flex; flex-direction: column; gap: 8px; font-size: 14px; color: var(--text-secondary); }
 .about-info strong { color: var(--text-primary); font-size: 16px; }
+.audit-card { grid-column: 1 / -1; }
+.audit-head { display: flex; justify-content: space-between; align-items: center; }
+.audit-head h3 { flex: 1; }
+.audit-head .btn-sm { margin-bottom: 18px; margin-left: 12px; }
+.audit-filter { display: flex; gap: 8px; margin-bottom: 14px; }
+.audit-filter .form-input { flex: 1; }
+.audit-error { color: var(--danger); font-size: 13px; }
+.audit-table-wrap { overflow-x: auto; }
+.audit-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.audit-table th, .audit-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  white-space: nowrap;
+}
+.audit-table th { color: var(--text-muted); font-weight: 600; }
+.audit-detail { white-space: normal; word-break: break-all; min-width: 180px; }
+.audit-pager { display: flex; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+.audit-pager .btn-cancel { flex: 0 0 auto; }
+.audit-filter .btn-cancel { flex: 0 0 auto; }
+@media (max-width: 640px) {
+  .settings-grid { grid-template-columns: 1fr; }
+  .settings-card { padding: 18px; }
+  .audit-filter { flex-direction: column; }
+}
 </style>

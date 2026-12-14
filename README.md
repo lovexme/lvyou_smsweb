@@ -1,174 +1,246 @@
-# 绿邮X系列内网群控系统 v5.2
+# lvyou_smsweb Rust v5.4.0
 
-一个用于管理局域网内智能设备（如短信转发设备）的 Web 管理平台，支持设备扫描、短信发送、电话拨号、批量配置、OTA 升级等功能。
+本版新增运维中心、告警、批量任务、配置备份和七日趋势。修复短信落库、分段回执、发送结果查询及收件箱分页。详见 ../部署说明.md 和 ../docs/reports/v5.4.0.md。使用随包前端可直接执行 `cargo build --release --locked --bin lvyou-smsweb-rust`。若修改前端，请先在 frontend 运行 `pnpm install --frozen-lockfile` 和 `pnpm run build`。
 
-## 功能特性
+以下为历史版本开发记录。
 
-- **设备管理**：自动扫描局域网设备，支持别名、分组管理
-- **短信发送**：通过设备 SIM 卡发送短信，支持频率限制
-- **电话拨号**：支持 TTS 语音播报，频率控制防止滥用
-- **批量配置**：WiFi、SIM 卡号、消息转发、正则替换、预设模板
-- **批量 OTA**：检查固件版本，一键升级多台设备
-- **安全增强**：Cookie + CSRF 认证、登录限流、请求频率控制、审计日志、SSRF 防护
-- **性能优化**：异步扫描任务、HTTP 连接池、共享线程池、本地网络缓存
-- **双栈支持**：同时支持 IPv4 和 IPv6 访问
-- **监控**：Prometheus `/metrics` 端点，支持 HTTP 延迟/计数/状态码采集
+# lvyou_smsweb Rust 重写（v5.2.1）
 
-## 技术栈
+lovexme/lvyou_smsweb（HEAD `8fb613d`）的 Rust 重写。原则：**原版一致优先**，
+刻意偏离仅限已确认 P0/P1 的修复，逐项列在下文。阶段 0 已完成架构脚手架：
+配置、鉴权/session/CSRF、健康检查、SQLite 初始化、SPA fallback、统一错误。
+**阶段 1 已完成** Top 5 与地基（通用 `/ctrl` 客户端、mock 设备、
+正则垫片）；**阶段 2 已完成**后端核心功能对等（扫描/短信/拨号/
+WiFi/SIM/OTA/转发/批量配置/审计/限流/metrics，cargo test 96 passed，
+mock 冒烟含配置回滚，未真机验证，见阶段2报告）。**阶段 3 已完成**
+前端 Vue 迁移（F1-F8 修复、Top5/改密/审计 UI、删假图/echarts/
+naive-ui）、rust-embed 单二进制嵌入与部署落地（install/systemd/
+Dockerfile，Docker 未实跑），cargo test 101 passed。未知 `/api/*` 返回 JSON 404，
+不假成功。
 
-- **后端**：FastAPI + SQLAlchemy + SQLite + httpx
-- **前端**：Vue 3 + Vite + Pinia + axios
-- **部署**：systemd / Docker
+**v5.2.1** 为 v5.2.0 多智能体审查 P0 2 项 + P1 17 项修复版：
+批量配置预览绑设备身份、扫描无佐证身份 fail-closed、确认门收口、
+短信文案语义、会话清理、推送 GET/幂等/脱敏/精确关联、systemd
+真 UI、Docker 占位口令拒绝。cargo test 180 passed、前端测试 38/38。
+真机未验证，先单机联调再小批量。详见 v5.2.1 修复报告。
 
-## 安装方式
+**v5.2.0（v1.2）** 新增设备推送接收服务（密钥+私网来源+幂等）、
+短信收件箱与发送结果跟踪、通话状态与事件中心、基于心跳的在线
+状态（来源 heartbeat/probe/scan）、增强转发配置界面与预览绑定、
+接入向导与 UI 一致性专项。推送与第三方转发二选一，开关下发未
+真机验证，向导不自动改设备配置。详见 docs/contract.md §9。
 
-### 方式一：脚本安装（推荐）
+**v5.1.1** 为 v5.1.0 独立复核 10 项已复现问题的修复版（WiFi 预览
+设备身份、短信丢响应防重发、拨号/挂机受理与完成区分、转发空响应
+未确认、双槽无卡、详情状态补齐、删 WiFi 回读核对、HTTP 日志末尾、
+OTA 检查与升级区分、末页删除分页），另统一 Docker env 到
+`deploy/.env`、health `version` 改为完整三段 `"5.1.1"`。真机未验证，
+先单机联调、暂缓批量写入。升级说明见 deploy/README.md
+「v5.1.1 修复摘要与升级说明」，清单以集成验证报告为准。
 
-适用于 Ubuntu / Debian 系统。
+技术栈：axum + tokio（单进程双监听 0.0.0.0 + [::]，替代原版双 uvicorn
+进程）、rusqlite（bundled，WAL）、argon2id 口令哈希、HMAC-SHA256 CSRF。
 
-```bash
-# 下载项目
-git clone https://github.com/lovexme/lvyou_smsweb.git
-cd lvyou_smsweb
+## 构建与运行
 
-# 执行安装
-sudo bash install.sh install
-```
-
-安装过程中会提示输入：
-- 服务端口（默认 8000）
-- UI 登录密码（至少 6 位）
-
-安装完成后访问：
-- IPv4: `http://192.168.x.x:8000/`
-- IPv6: `http://[您的IPv6地址]:8000/`
-
-#### 脚本命令说明
-
-```bash
-# 安装
-sudo bash install.sh install
-
-# 查看状态
-sudo bash install.sh status
-
-# 重启服务
-sudo bash install.sh restart
-
-# 查看日志
-sudo bash install.sh logs
-
-# 更改密码
-lvyou pass
-
-# 更改端口
-lvyou port
-
-# 查看配置
-lvyou config
-```
-
-### 方式二：Docker 部署
+需要 Rust stable（rustup minimal 即可）、C 编译器（rusqlite bundled 编译
+SQLite 源码）与 Node/pnpm（前端构建）。顺序不可颠倒：rust-embed 在
+编译期嵌入 `frontend/dist`，先构建前端再构建后端。一条命令复现：
 
 ```bash
-# 创建环境变量文件
-echo "BMUIPASS=your_strong_password" > .env
-# 可选：不设置 BMUIPASS 则默认使用 admin
-
-# 启动
-docker compose up -d
-
-# 查看日志
-docker compose logs -f
-
-# 停止
-docker compose down
+cd frontend && npx -y pnpm@10.34.10 install --frozen-lockfile && npx -y pnpm@10.34.10 run build && cd .. && cargo build --release
+# 有 corepack 的环境可把 npx -y pnpm@10.34.10 换成 corepack pnpm（packageManager 已钉版）
+cargo test             # 全量测试（180 passed，v5.2.1）
 ```
 
-#### Docker 环境变量
-
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `SERVER_PORT` | 8000 | 服务端口 |
-| `BMUIUSER` | admin | UI 用户名 |
-| `BMUIPASS` | admin | UI 登录密码（默认 admin，建议首次登录后修改） |
-| `BMDEVUSER` | admin | 设备用户名 |
-| `BMDEVPASS` | admin | 设备密码 |
-| `BMHTTPTIMEOUT` | 5.0 | HTTP 请求超时（秒） |
-| `BMSCANCONCURRENCY` | 64 | 扫描并发数 |
-| `BMSMSRATELIMIT` | 10 | 短信频率限制（次/分钟） |
-| `BMLOGINRATELIMIT` | 5 | 登录频率限制（次/分钟） |
-| `BMTOKENTTL` | 7200 | Token 有效期（秒） |
-| `BMALLOWORIGINS` | （空） | CORS 允许的源 |
-
-### 方式三：手动部署
+首次运行必须设置非默认强口令（默认 `admin/admin` 拒绝启动）：
 
 ```bash
-# 安装依赖
-cd backend
-pip install -r requirements.txt
-
-# 构建前端
-cd ../frontend
-pnpm install
-pnpm run build
-
-# 启动服务（同时监听 IPv4 和 IPv6）
-cd ..
-./start.sh
-# 可选：设置 BMUIPASS=your_password 自定义密码，不设置则默认 admin
-# 可选：./start.sh 9000 指定端口
+BMUIPASS='<强口令>' BMDB=./data/data.db SERVER_PORT=8000 \
+  ./target/release/lvyou-smsweb-rust
+curl http://127.0.0.1:8000/api/health
 ```
 
-## 项目结构
+首次启动把口令以 argon2id 哈希写入 DB `settings` 表；此后以 DB 哈希为
+事实源，重启时可不再传 `BMUIPASS`，旧 env 口令也不会覆盖改密结果。
 
+## 配置
+
+环境变量优先，其次 `BMCONFIG` 指向的 `KEY=VALUE` 配置文件。变量名与原版
+`backend/config.py` 对齐：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `BMUIUSER` | `admin` | UI 用户名 |
+| `BMUIPASS` | （空，拒绝启动） | 首次初始化口令；为 `admin` 同样拒绝启动 |
+| `BMDB` | `/opt/board-manager/data/data.db` | SQLite 路径（父目录自动创建，文件 0600） |
+| `BMSTATIC` | （未设） | 未设用二进制内嵌前端；设了以该目录覆盖（热替换 UI/调试） |
+| `BMTOKENTTL` | `7200` | 会话 TTL 秒（原版 2h） |
+| `BMAUTHCOOKIE` | `board_mgr_auth` | httpOnly 会话 cookie 名 |
+| `BMCSRFCOOKIE` | `board_mgr_csrf` | JS 可读 CSRF cookie 名 |
+| `BMCOOKIESECURE` | 关 | `1/true/yes/on` 开启 Secure |
+| `BMCOOKIESAMESITE` | `lax` | `lax/strict/none`；`none` 必须配 Secure，否则拒绝启动 |
+| `SERVER_PORT` | `8000` | 监听端口（原版 start.sh 同名；`BMPORT` 为别名） |
+| `BMCONFIG` | （无） | 配置文件路径，env 覆盖文件 |
+| `BMINSECURE_DEFAULT_PASSWORD` | 关 | 仅本地开发放行默认口令，启动时打印警告 |
+| `BMDEVALLOWLOOPBACK` | 关（阶段 2 新增） | 仅开发 mock 时放行回环设备地址过 SSRF 白名单；生产不开 |
+| `BMCTRLTIMEOUTMS` | `8000` | 通用 `/ctrl` 客户端超时（毫秒） |
+| `BMPUSHSECRET` | （空=禁用） | 推送接收共享密钥，>=32 字符随机串，只内网 |
+| `BMHEARTBEATWINDOWSECS` | `300` | 在线派生窗口（秒） |
+| `BMPUSHRETENTIONDAYS` | `90` | 事件/已读收件箱保留天数，0=不清理 |
+
+**密码特殊字符**：配置文件由进程按 `KEY=VALUE` 逐行**字面解析**——不经
+shell `source`、不经 sed/awk 模板替换，值中的 `$`、引号、`&`、`|`、`;`、
+`#`、反引号、`$(...)` 一律按字面保留，永不执行、永不展开（原版 P0-4
+注入面在此消除）。环境变量同理直接读取。唯一限制：配置文件值不能含换行，
+含换行口令走环境变量。
+
+## 已实现接口（阶段 0）
+
+路径/字段对齐原版 `backend/routes/auth.py` 与 `backend/main.py` 中间件：
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/health` | 公开。`{status,db,version:"5.1.1",message}`（v5.1.1 起完整三段版本），DB 异常 503 + `db_error` |
+| `POST /api/login` | `{username,password}` → `{ok,username,expiresIn}`；下发 httpOnly `board_mgr_auth` + `board_mgr_csrf` cookie，token 不进 JSON 体。失败 401，限流 IP 5/60s、账号 10/600s（只计失败）429，请求体错误 400 |
+| `GET /api/me` | `{ok,username,expiresIn}`；未登录/过期 401 |
+| `POST /api/logout` | 删会话、清双 cookie，`{ok:true}`；过期也可登出清 cookie |
+| `POST /api/change-password` | 设置页改密 UI 已接入（阶段3）。`{current_password,new_password}`（新口令 ≥8 位、非 `admin`、不同于当前）；写新 argon2 哈希、轮换 CSRF 密钥、吊销全部会话并清 cookie，要求重登。需登录 + CSRF |
+| SPA fallback | 深链回内嵌（或 BMSTATIC 覆盖）index，no-cache+ETag；hash assets immutable；assets 未命中 404 不 fallback；防目录穿越 |
+| 未知 `/api/*` | 登录后 JSON 404 `{"detail":"接口不存在"}`；未登录先 401 |
+
+鉴权：Bearer 头优先、其次 cookie（与原版一致）；cookie 鉴权的写请求
+（POST/PUT/PATCH/DELETE）必须带 `X-CSRF-Token` 双提交头，Bearer 豁免。
+错误统一 `{"detail":"..."}` + 真实状态码，绝不 200 假成功。
+
+SQLite 表：`sessions`（只存 token SHA-256 哈希）、`settings`（口令哈希、
+CSRF 密钥）、`devices`/`rate_events`（按原版 schema 预建，为后续阶段
+接管现有 data.db 留兼容面；阶段 0 不写设备数据）。
+
+## 阶段 2 已实现（mock 验证，未真机验证）
+
+地基：通用 `/ctrl` 客户端（token 获取/失效重试、code 解析、批量并发、
+审计、危险确认、日志脱敏）、mock 设备 binary、用户正则垫片原型
+（`regex` 优先、`fancy-regex` 兜底环视/反向引用、替换语法转换、1s
+超时隔离；原型不接批量配置路由）。
+
+Top 5 路由（契约登记 `docs/contract.md` §7，前端接入清单
+`docs/frontend-deploy.md` §6）：`GET /api/devices`、
+`GET /api/devices/{id}/detail`（`wifilist` 真调 askwfstore，失败带
+`wifi_error`）、`POST /api/tel/hangup`、`GET /api/devices/{id}/wifi/store`、
+`POST /api/devices/{id}/wifi/delete`、`POST /api/devices/{id}/restart`、
+`POST /api/devices/batch/restart`（上限 64、并发 4、错峰、逐台 results、
+缺失 id 显式失败）、`POST /api/devices/{id}/slot/{slot}/restart`、
+`POST /api/devices/batch/slot-restart`、`GET /api/devices/{id}/stat`
+（禁批量轮询）、`GET /api/devices/{id}/card?slot=`（ICCID/IMSI 脱敏）、
+`POST /api/devices/{id}/ping`（touch lastSeen、300s 窗口派生
+online/offline）、`GET /api/devices/{id}/http-log/switch|count|{index}`
+（只读、脱敏、审计；清空不做）。单台失败真实状态码 + `detail` 不假
+成功，批量 200 + results 逐台 `ok`；重启/卡槽重启/WiFi 删除需
+`confirm:true`。
+
+### mock 设备 binary（开发用，占位说明）
+
+命令名 `mock-device`（阶段 2 地基，全部 mock 假设未真机验证，只用于
+本地联调与测试，不得用于生产、不得据其宣称真机兼容）。用法占位，
+env 与参数以集成验证为准并回填本节：
+
+```bash
+MOCK_PORT=<端口> MOCK_USER=<用户> MOCK_PASS=<密码> MOCK_TOKEN=<token> ./target/debug/mock-device
+BMDEVALLOWLOOPBACK=1 BMUIPASS='<强口令>' ./target/debug/lvyou-smsweb-rust
 ```
-├── backend/
-│   ├── main.py          # FastAPI 应用入口、中间件、生命周期
-│   ├── config.py        # 环境变量配置
-│   ├── db.py            # SQLAlchemy 模型、Token CRUD
-│   ├── security.py      # SSRF 防护、IP 校验、网络工具
-│   ├── audit.py         # 结构化 JSON 审计日志
-│   ├── ratelimit.py     # SQLite 持久化限流器
-│   ├── http_client.py   # httpx 连接池 + 线程池管理
-│   ├── device_client.py # 设备通信（token/配置/OTA/WiFi）
-│   ├── routes/
-│   │   ├── auth.py      # 登录/登出/健康检查
-│   │   ├── devices.py   # 设备 CRUD/SMS/WiFi/SIM/Forward/OTA
-│   │   ├── scan.py      # 网络扫描
-│   │   └── config.py    # 批量配置读写
-│   └── requirements.txt
-├── frontend/
-│   ├── src/
-│   │   ├── App.vue          # 主应用（布局组装层）
-│   │   ├── api/             # axios 封装
-│   │   ├── components/      # Vue 组件
-│   │   ├── composables/     # 组合式函数（业务逻辑）
-│   │   ├── stores/          # Pinia 状态管理
-│   │   ├── styles/          # 样式文件
-│   │   └── utils/           # 工具函数
-│   └── package.json
-├── docker-entrypoint.sh # Docker 入口脚本
-├── start.sh             # 手动部署启动脚本（v4+v6 双栈）
-├── Dockerfile
-├── docker-compose.yml
-├── install.sh
-├── CHANGELOG.md
-└── README.md
-```
 
-## 安全说明
+## 与原版刻意偏离（P0/P1 修复逐项）
 
-- **密码要求**：默认密码为 `admin`，启动时会打印安全警告，建议通过 `lvyou pass` 更换强密码
-- **本地开发**：可设置 `BMINSECURE_DEFAULT_PASSWORD=1` 跳过密码检查
-- **认证方式**：httpOnly Cookie + CSRF Token，防止 XSS 窃取
-- **SSRF 防护**：设备 IP 必须在本机子网范围内
-- **频率限制**：登录、短信、拨号、OTA 均有独立限流
+1. **默认口令拒绝启动（P0-2）**：原版 `BMUIPASS` 缺省 `admin` 且校验对
+   `admin` 只警告；此处未设置或为 `admin` 明确报错退出（显式
+   `BMINSECURE_DEFAULT_PASSWORD=1` 仅本地开发放行）。
+2. **改密真正生效（P0-3）**：原版 `lvyou pass` 只改 conf、unit 中旧口令
+   继续有效。此处口令哈希存 DB，改密写新哈希 + 吊销全部会话 + 轮换
+   CSRF 密钥，重启后旧 env 不覆盖。新增 `POST /api/change-password`
+   （原版无改密 API；设置页改密 UI 已接入）。
+3. **密码特殊字符不注入（P0-4）**：配置字面解析，不走 shell/sed，见上。
+4. **SPA fallback（P0-5 后端半）**：原版刷新 `/static/dashboard` 等深链
+   404；此处前端路径回 index，前端守卫三态恢复已修（阶段3）。
+5. **失败不假成功（P0-8 契约面）**：所有失败真实状态码 + `detail`，
+   未知 API JSON 404。短信/拨号业务假成功待业务路由阶段同契约实现。
+6. **token 哈希落库（P1）**：原版 `auth_tokens` 明文存 token；此处
+   `sessions` 只存 SHA-256 哈希。副作用：切换后旧 cookie 失效需重登。
+7. **CSRF 密钥随机化**：原版由明文口令派生；此处 DB 随机密钥、改密
+   轮换。副作用同上，旧 CSRF cookie 失效。
+8. **登出始终可清 cookie**：原版过期后 logout 被鉴权中间件挡住；此处
+   `/api/logout` 公开、幂等清 cookie。
+9. **登录请求体校验**：非 JSON/非字符串字段返回 400（原版部分路径
+   500）；限流 DB 异常 fail-closed（原版 fail-open）。
+10. **单进程双栈**：原版双 uvicorn 进程共享 DB；此处单进程双监听，
+    IPv6 失败降级仅 IPv4 并告警。DB 文件收紧 0600。
 
-## 更新日志
+未偏离：cookie 名、CSRF 头名、TTL 默认值、健康检查字段（version
+自 v5.1.1 起为完整三段，与原版 "5.1" 不同，见上）、
+登录/me 响应字段、错误 `detail` 形状、限流阈值默认值、DB 默认路径。
 
-详见 [CHANGELOG.md](./CHANGELOG.md)
+## 未实现清单（后续阶段）
 
-## 许可证
+- **推送接收端/短信收件箱/事件中心：v1.1**（用户决定 2026-12-14，
+  `docs/roadmap.md` §3），本阶段不实现、只留设计占位；smskwft、
+  usrarg、querysms/querytel、转发结构化配置等同属 v1.1 候选。
+- 不做清单（差距分析 §5，roadmap §4）：恢复出厂、改 token 规则、
+  写 AES、清空日志/本地库、批量关 WiFi/关电、setapn/setplmn 批量、
+  管道全量模拟器等，不提供入口。
+- 后端对等、前端迁移、单二进制嵌入与部署文件已在阶段1-3 实现
+  （mock/本地验证）；剩余为真机校准、Docker 实跑、多架构发布。
+- 前端已知缺口：enhanced-forward 仅 endpoints 透传无完整 UI（原版
+  亦无入口）；发送卡号下拉受 page_size≤1000 截断（原版同）；扫描无
+  CIDR/凭据输入 UI（原版同）。浏览器 UI 实测未做（本机无浏览器）。
+- 部署：`deploy/install.sh` 装到 /opt/lvyou-smsweb（systemd 非 root+
+  沙箱，密码只进 /etc/lvyou-smsweb/env 0600，未设/默认口令拒绝
+  启动；改密走 UI，BMUIPASS 仅首次初始化）或 Docker compose
+  （host 网络，env 统一放 `deploy/.env` 并必填 BMUIPASS，命令带
+  `--env-file deploy/.env`，见 deploy/README.md）。升级原地保留 env/DB 并备份旧
+  二进制可回滚。详见 deploy/README.md。验证程度：install 临时前缀
+  冒烟+systemd-analyze verify/security(1.5) 已实测；Docker 与真机
+  沙箱扫描未实跑。多架构/musl 发布矩阵未建。
+- 配置面：原版其余 `BM*` 调参（扫描并发、批量上限、限流 env 等）待
+  对应业务阶段引入；CORS（`BMALLOWORIGINS`）未实现（同源部署不需要）。
+- 会话滑动续期、多用户、TLS（建议反代终止）均未做，与原版同等缺失。
 
-MIT License
+## 架构规划（后续阶段，非阶段 0 依赖）
+
+- **设备 HTTP + Digest**：引入 `reqwest`（rustls、禁重定向）+ 自研
+  RFC 7616 Digest（realm `asyncesp`、qop/nc/cnonce、stale 重试），
+  必须以真机或录制流量验证固件怪癖（表单体未编码、token 编码体等）
+  后才切流。阶段 0 不引入 reqwest，避免未验证行为面与编译成本。
+- **用户正则垫片**：`regex` crate 为主 + 替换语法转换（`\1`/`\g<name>`
+  → `$1`/`${name}`），环视/反向引用等不支持特性明确报错，必要时
+  `fancy-regex` 兜底；切换前需收集存量用户 pattern 样本。
+- **rust-embed + 单二进制**：前端 dist 嵌入二进制，`BMSTATIC` 目录
+  覆盖保留；配合 SPA fallback 与缓存头（hash 资源 immutable、index
+  no-cache）。目标单文件部署，替代脚本安装漏拷一类问题。
+- **并发模型**：批量/扫描改 async 并发 + 取消 + 部分结果；SQLite
+  单连接 Mutex 在阶段 0 足够，业务阶段评估连接池/`spawn_blocking`。
+
+## 阶段 2 已实现（2026-12-14，mock 验证未真机）
+
+扫描（私网校验/限流/可取消/真实进度/凭据正确落库）、设备
+groups/numbers/alias/group/删除、短信（幂等/不假成功）、拨号+TTS、
+批量 WiFi（preview 快照绑定+回读验证）、SIM（回读一致才回写）、
+OTA（强确认/超时 unknown）、批量配置读/预览/写/预设（正则垫片、
+预览快照、写前快照、回滚必检、默认打码）、转发/enhanced-forward、
+审计查询、原子限流、metrics（默认关）。cargo test 96 passed。
+推送接收端为 v1.1。
+
+## 阶段 3 已实现（2026-12-14，本地/mock 验证未真机）
+
+前端 Vue 整体迁移：登录（用户名透传、密码不 trim）、Dashboard、
+号码（直达拉数据、单分页）、设置（改密、health 版本、审计列表）；
+F1-F8 全修（401 不递归、提示挂 App 根、快捷键不吞输入且删 Delete、
+会话三态恢复、查 ok 不假成功、删死代码）；删假趋势图/echarts/
+naive-ui/Google Fonts，Dashboard chunk 509kB→61.47kB（gzip
+174→21.65kB），dist 总量约 320kB。Top5 UI 全接入（挂机、WiFi
+回读/删除、整机/卡槽重启强确认、stat/card/ping、http-log 只读），
+阶段2契约 UI 接入（preview_id、OTA unknown、短信幂等、扫描取消）。
+rust-embed 单二进制（release 13M，移走 dist 仍 serve 真 UI 已实证），
+BMSTATIC 外部覆盖保留。部署：install.sh（临时前缀全流程冒烟）、
+systemd 非 root 沙箱（verify 过、security 1.5）、Dockerfile/compose
+（本机无 docker 未实跑）。cargo test 101 passed。未验证：真机、
+浏览器 UI 实测、Docker 构建。详见阶段3报告。

@@ -8,18 +8,31 @@ import { displayName, prettyTime } from '../utils/format'
 
 const props = defineProps({
   devices: { type: Array, default: () => [] },
-  selectedIds: { type: Array, default: () => [] }
+  selectedIds: { type: Array, default: () => [] },
+  // 筛选无结果时调用方应传「无符合筛选的设备」类文案，
+  // 避免一律提示扫描（误导）。缺省保持原版空状态。
+  emptyText: { type: String, default: '暂无设备，请先扫描' },
+  showEmptyScan: { type: Boolean, default: true }
 })
 
 const emit = defineEmits(['toggle-select', 'show-detail', 'rename', 'set-group', 'delete'])
 
 const { scanning } = storeToRefs(useScanStore())
-const { startScanAdd } = useDeviceActions()
+const { startScanAdd, pingOne, restartOne, slotRestartOne, restartBusy } = useDeviceActions()
 const { showDetail } = useDetail()
 
 const dragDevice = ref(null)
 const dragOverId = ref(null)
 
+function sourceLabel(d) {
+  const m = { heartbeat: ' · 心跳', probe: ' · 探活', scan: ' · 扫描' }
+  return m[d.lastSeenSource] || ''
+}
+function lastSeenTitle(d) {
+  const src = { heartbeat: '推送心跳', probe: '主动探活', scan: '扫描发现' }[d.lastSeenSource] || '未知来源'
+  const hb = Number(d.lastHeartbeatTs) ? `；最后心跳 ${new Date(Number(d.lastHeartbeatTs) * 1000).toLocaleString('zh-CN', { hour12: false })}` : ''
+  return `在线来源：${src}${hb}`
+}
 function isSelected(id) {
   return props.selectedIds.includes(id)
 }
@@ -63,8 +76,8 @@ function handleDrop(e, targetDevice) {
       <div class="empty-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h18V4H4c-1.1 0-2 .9-2 2v11H0v3h14v-3H4V6z"/></svg>
       </div>
-      <p>暂无设备，请先扫描</p>
-      <button class="empty-btn" @click="startScanAdd" :disabled="scanning">
+      <p>{{ emptyText }}</p>
+      <button v-if="showEmptyScan" type="button" class="empty-btn" @click="startScanAdd" :disabled="scanning">
         {{ scanning ? '扫描中...' : '开始扫描' }}
       </button>
     </div>
@@ -86,11 +99,20 @@ function handleDrop(e, targetDevice) {
       @drop="handleDrop($event, d)"
     >
       <div class="card-header">
-        <div class="card-checkbox" @click="emit('toggle-select', d.id)">
-          <span :class="['checkbox', { checked: isSelected(d.id) }]">✓</span>
-        </div>
+        <button
+          type="button"
+          class="card-checkbox"
+          :aria-pressed="isSelected(d.id)"
+          :aria-label="`选择设备 ${d.ip || d.id}`"
+          @click="emit('toggle-select', d.id)"
+        >
+          <span :class="['checkbox', { checked: isSelected(d.id) }]">{{ isSelected(d.id) ? '✓' : '' }}</span>
+        </button>
         <div class="card-status" :class="d.status">
           {{ d.status === 'online' ? '在线' : '离线' }}
+        </div>
+        <div v-if="d.identityUnconfirmed" class="card-status identity-unconfirmed" title="扫描无身份佐证，旧预览已失效，请核对设备后重新预览">
+          身份未确认
         </div>
       </div>
 
@@ -119,7 +141,7 @@ function handleDrop(e, targetDevice) {
 
         <div class="device-meta">
           <span class="device-group">{{ d.grp || 'auto' }}</span>
-          <span class="device-time">{{ prettyTime(d.lastSeen) }}</span>
+          <span class="device-time" :title="lastSeenTitle(d)">{{ prettyTime(d.lastSeen) }}{{ sourceLabel(d) }}</span>
         </div>
       </div>
 
@@ -138,6 +160,13 @@ function handleDrop(e, targetDevice) {
         </button>
       </div>
 
+      <div class="card-ops">
+        <button class="card-op-btn" @click="pingOne(d)" title="探活（成功刷新在线状态）">探活</button>
+        <button class="card-op-btn danger" :disabled="restartBusy" @click="restartOne(d)" title="重启整机（需确认）">重启</button>
+        <button type="button" class="card-op-btn danger" :disabled="restartBusy" @click="slotRestartOne(d, 1)" title="重启 SIM1 卡槽（需确认）">卡1重启</button>
+        <button type="button" class="card-op-btn danger" :disabled="restartBusy" @click="slotRestartOne(d, 2)" title="重启 SIM2 卡槽（需确认）">卡2重启</button>
+      </div>
+
       <div class="drag-hint" v-if="dragOverId === d.id">
         拖放到此处分组
       </div>
@@ -146,6 +175,7 @@ function handleDrop(e, targetDevice) {
 </template>
 
 <style scoped>
+.card-checkbox { background: none; border: none; padding: 2px; cursor: pointer; }
 .device-card {
   position: relative;
   cursor: grab;
@@ -156,6 +186,28 @@ function handleDrop(e, targetDevice) {
   border-color: var(--primary);
   box-shadow: 0 0 0 2px var(--primary-glow);
 }
+.card-ops {
+  display: flex;
+  border-top: 1px solid var(--border);
+}
+.card-op-btn {
+  flex: 1;
+  background: none;
+  border: none;
+  border-right: 1px solid var(--border);
+  color: var(--text-muted);
+  padding: 8px 2px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+.card-op-btn:last-child { border-right: none; }
+.card-op-btn:hover:not(:disabled) {
+  color: var(--primary);
+  background: rgba(255,255,255,0.03);
+}
+.card-op-btn.danger:hover:not(:disabled) { color: var(--danger); }
+.card-op-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 .drag-hint {
   position: absolute;
   inset: 0;

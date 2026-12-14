@@ -1,8 +1,16 @@
-frontend/dist/
-frontend/node_modules/
-frontend/pnpm-lock.yaml
-frontend/package-lock.json
-*.pyc
-__pycache__/
-*.apk
+/target
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+*.env
+config.local
 data/
+static/
+.DS_Store
+# 前端：依赖与构建产物不入库（dist 由 build 前端生成后 rust-embed 嵌入；
+# 新克隆无 dist 时 build.rs 生成占位 index，cargo build/test 不挂）。
+# 锁文件（frontend/pnpm-lock.yaml）必须入库，勿忽略。
+frontend/node_modules/
+frontend/dist/

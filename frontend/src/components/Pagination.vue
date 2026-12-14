@@ -1,44 +1,46 @@
 <template>
-  <div v-if="pages > 1 || total > pageSize" class="pagination">
+  <nav v-if="pages > 1 || total > pageSize" class="pagination" aria-label="分页">
     <span class="pagination-info">共 {{ total }} 条 · 第 {{ page }} / {{ pages || 1 }} 页</span>
     <div class="pagination-controls">
       <button
         class="pg-btn"
         :disabled="page <= 1"
-        @click="emit('change', 1)"
+        @click="go(1)"
       >首页</button>
       <button
         class="pg-btn"
         :disabled="page <= 1"
-        @click="emit('change', page - 1)"
+        @click="go(page - 1)"
       >上一页</button>
       <span class="pg-current">{{ page }}</span>
       <button
         class="pg-btn"
         :disabled="page >= pages"
-        @click="emit('change', page + 1)"
+        @click="go(page + 1)"
       >下一页</button>
       <button
         class="pg-btn"
         :disabled="page >= pages"
-        @click="emit('change', pages)"
+        @click="go(pages)"
       >末页</button>
     </div>
-  </div>
+  </nav>
 </template>
 
 <script setup>
-// FIX(P2#7): minimal pagination control. Stays simple on purpose -- we
-// don't render every page number because the dashboard rarely sees more
-// than a few pages, and the home/end + prev/next combo is enough for the
-// 99% case. If page-jump becomes necessary we'll add an input here.
-defineProps({
+// 最小分页控件（原版形态保留）；越界/同页不发 change，避免无谓请求。
+const props = defineProps({
   page: { type: Number, required: true },
   pages: { type: Number, default: 0 },
   pageSize: { type: Number, default: 100 },
   total: { type: Number, default: 0 }
 })
 const emit = defineEmits(['change'])
+
+function go(n) {
+  const target = Math.max(1, Math.min(props.pages || 1, Math.floor(Number(n)) || 1))
+  if (target !== props.page) emit('change', target)
+}
 </script>
 
 <style scoped>
@@ -67,8 +69,8 @@ const emit = defineEmits(['change'])
   font-weight: 500;
   transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
 }
-.pg-btn:hover:not(:disabled) { background: var(--primary); color: white; border-color: var(--primary); transform: translateY(-1px); }
-.pg-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.pg-btn:hover:not(:disabled) { background: var(--bg-card-hover); border-color: var(--border-light); transform: translateY(-1px); }
+.pg-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .pg-current {
   background: var(--primary);
   color: white;

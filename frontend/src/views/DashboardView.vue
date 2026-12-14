@@ -1,10 +1,13 @@
 <template>
-  <div class="dashboard">
+  <div class="dashboard page-shell">
     <AppHeader
-      :loading="loading"
+      :loading="devicesStore.loading"
       :scanning="scanning"
+      :cancelling="scanStore.cancelling"
+      :scan-status="scanStore.scanStatus"
       :is-dark="isDark"
       @scan="startScanAdd"
+      @cancel-scan="cancelScanAdd"
       @refresh="refresh"
       @logout="handleLogout"
       @toggle-theme="toggleTheme"
@@ -16,20 +19,29 @@
       :offline="offlineCount"
       :total="devicesStore.devicesTotal"
       :sim-count="devicesStore.numbersTotal"
-      :trend-data="trendData"
     />
 
     <MessagePanel
       v-model:mode="commMode"
       v-model:sender="fromSelected"
+      v-model:dial-sender="dialSender"
       v-model:to-phone="toPhone"
       v-model:content="content"
       v-model:dial-phone="dialPhone"
       v-model:tts-text="ttsText"
-      :numbers="allNumbers"
-      :loading="loading"
-      @send="send"
+      v-model:duration="dialDuration"
+      :sending="sending"
+      :dialing="dialing"
+      :hanging-up="hangingUp"
+      :sms-pending="smsPending"
+      :dial-status-text="dialStatusText"
+      :dial-status-tone="dialStatusTone"
+      :hangup-status-text="hangupStatusText"
+      :hangup-status-tone="hangupStatusTone"
+      @send="() => send()"
+      @send-again="confirmResend"
       @dial="dial"
+      @hangup="hangup"
     />
 
     <div class="toolbar">
@@ -41,9 +53,23 @@
         </select>
       </div>
       <div class="toolbar-right">
-        <button class="toolbar-btn" @click="openWifiModal" :disabled="selectedCount === 0">WiFi</button>
-        <button class="toolbar-btn" @click="openOtaModal" :disabled="selectedCount === 0">OTA</button>
-        <button class="toolbar-btn" @click="openConfigModal" :disabled="selectedCount === 0">配置</button>
+        <button class="toolbar-btn" @click="openWifiModal" :disabled="selectedCount === 0 || wifiBusy">WiFi</button>
+        <button class="toolbar-btn" @click="openOtaModal" :disabled="selectedCount === 0 || otaChecking || otaUpgrading">OTA</button>
+        <button class="toolbar-btn" @click="openConfigModal" :disabled="selectedCount === 0 || configBusy">配置</button>
+        <button class="toolbar-btn" @click="openSimModal" :disabled="selectedCount === 0 || simBusy">SIM</button>
+        <button class="toolbar-btn" @click="openForwardModal" :disabled="selectedCount === 0 || forwardBusy">转发</button>
+        <button class="toolbar-btn danger" @click="batchRestartSelected" :disabled="selectedCount === 0 || restartBusy">
+          {{ restartBusy ? '重启下发中...' : '重启' }}
+        </button>
+        <span class="slot-restart-group">
+          <select v-model.number="batchSlot" class="filter-select slot-select" :disabled="restartBusy" title="批量卡槽重启的卡槽">
+            <option :value="1">SIM1</option>
+            <option :value="2">SIM2</option>
+          </select>
+          <button class="toolbar-btn danger" @click="batchSlotRestartSelected(batchSlot)" :disabled="selectedCount === 0 || restartBusy">
+            卡槽重启
+          </button>
+        </span>
         <button class="toolbar-btn danger" @click="batchDeleteSelected" :disabled="selectedCount === 0">删除</button>
       </div>
     </div>
@@ -61,10 +87,10 @@
           style="display: none"
         />
         <span class="select-text">
-          {{ selectedCount > 0 ? `已选择 ${selectedCount} 台` : '全选' }}
+          {{ selectAllText }}
         </span>
       </label>
-      <button v-if="selectedCount > 0" class="batch-cancel" @click="selectedIds = []">取消选择</button>
+      <button v-if="selectedCount > 0" class="batch-cancel" @click="devicesStore.clearSelection()">取消选择</button>
     </div>
 
     <div class="tab-bar">
@@ -80,6 +106,8 @@
       v-if="activeTab === 'devices'"
       :devices="filteredDevices"
       :selected-ids="selectedIds"
+      :empty-text="searchText || groupFilter !== 'all' ? '无符合筛选的设备' : '暂无设备，请先扫描'"
+      :show-empty-scan="!searchText && groupFilter === 'all'"
       @toggle-select="toggleSelect"
       @show-detail="showDetail"
       @rename="renameDevice"
@@ -101,7 +129,10 @@
       v-model:ssid="wifiSsid"
       v-model:password="wifiPwd"
       :results="wifiPreviewResults"
-      :loading="loading"
+      :apply-results="wifiApplyResults"
+      :loading="wifiBusy"
+      :can-apply="wifiCanApply"
+      :preview-stale="wifiPreviewStale"
       @preview="previewWifi"
       @apply="applyWifi"
       @close="closeWifiModal"
@@ -110,8 +141,10 @@
     <OtaModal
       v-if="showOtaModal"
       :results="otaResults"
-      :loading="loading"
+      :loading="otaChecking"
       :upgrading="otaUpgrading"
+      :phase-text="otaPhaseText"
+      :upgrade-launched="otaUpgradeLaunched"
       @check="checkOta"
       @upgrade="upgradeOta"
       @close="closeOtaModal"
@@ -128,8 +161,117 @@
     />
 
     <ConfigModal v-if="showConfigModal" />
-    <ConfirmModal />
-    <PromptModal />
+
+    <!-- 批量重启/卡槽重启逐台结果（部分失败保留明细，手动关闭） -->
+    <div v-if="showRestartResults" class="modal-overlay" @click.self="closeRestartResults">
+      <div class="modal modal-lg">
+        <div class="modal-header">
+          <h3>{{ restartTitle }}</h3>
+          <button class="modal-close" @click="closeRestartResults">×</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-hint">成功表示重启命令已下发，设备恢复情况以刷新后在线状态为准。</p>
+          <div class="preview-list">
+            <div v-for="r in restartResults" :key="r.id" class="preview-item">
+              <span class="preview-ip">{{ r.ip || ('#' + r.id) }}</span>
+              <span v-if="r.status === 'completed'" class="preview-status ok">已完成</span>
+              <span v-else-if="r.status === 'accepted'" class="preview-status ok">已受理，等待确认</span>
+              <span v-else-if="r.ok" class="preview-status ok">已下发</span>
+              <span v-else class="preview-status result-error">{{ r.error || r.detail || '下发失败' }}</span>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn-cancel" @click="closeRestartResults">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 批量 SIM 配置 -->
+    <div v-if="showSimModal" class="modal-overlay" @click.self="closeSimModal">
+      <div class="modal">
+        <div class="modal-header">
+          <h3>批量 SIM 配置（{{ simTargetCount }} 台）</h3>
+          <button class="modal-close" :disabled="simBusy" @click="closeSimModal">×</button>
+        </div>
+        <div class="modal-body">
+          <input v-model="sim1Input" class="form-input" placeholder="SIM1 号码（留空清空）" inputmode="tel" />
+          <input v-model="sim2Input" class="form-input" placeholder="SIM2 号码（留空清空）" inputmode="tel" />
+          <p class="modal-hint">
+            将把所选 {{ simTargetCount }} 台设备的卡号统一写为以上号码，写后回读验证，
+            回读一致才回写数据库。逐台结果如下，失败台保留明细。
+          </p>
+          <div v-if="simResults.length" class="preview-list">
+            <div v-for="r in simResults" :key="r.id" class="preview-item">
+              <span class="preview-ip">{{ r.ip || ('#' + r.id) }}</span>
+              <span v-if="r.ok" class="preview-status ok">成功{{ r.verified ? '（已回读验证）' : '' }}</span>
+              <span v-else class="preview-status result-error">{{ r.error || 'SIM配置失败' }}</span>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn-cancel" :disabled="simBusy" @click="closeSimModal">取消</button>
+          <button class="btn-confirm" :disabled="simBusy" @click="applySimBatch">
+            {{ simBusy ? '配置中...' : `确认配置 ${simTargetCount} 台` }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 批量转发配置（基础转发） -->
+    <div v-if="showForwardModal" class="modal-overlay" @click.self="closeForwardModal">
+      <div class="modal">
+        <div class="modal-header">
+          <h3>批量转发配置（{{ forwardTargetCount }} 台）</h3>
+          <button class="modal-close" :disabled="forwardBusy" @click="closeForwardModal">×</button>
+        </div>
+        <div class="modal-body">
+          <input v-model="forwardUrlInput" class="form-input" placeholder="转发地址 forwardUrl（http/https）" />
+          <input v-model="notifyUrlInput" class="form-input" placeholder="通知地址 notifyUrl（http/https）" />
+          <p class="modal-hint">
+            将把所选 {{ forwardTargetCount }} 台设备的基础转发地址统一写为以上值。
+            逐台结果如下，失败台保留明细。需要 Bark/SMTP/Webhook 等完整方式时，
+            改用增强转发（与基础转发互斥，下发后以所选方式为准）。
+          </p>
+          <button
+            class="toolbar-btn"
+            :disabled="forwardBusy"
+            @click="openEnhancedForward"
+          >
+            增强转发（Bark/SMTP/Webhook 等）→
+          </button>
+          <div v-if="forwardResults.length" class="preview-list">
+            <div v-for="r in forwardResults" :key="r.id" class="preview-item">
+              <span class="preview-ip">{{ r.ip || ('#' + r.id) }}</span>
+              <!-- status 为 ok|failed|unconfirmed 业务状态，非 HTTP 码；
+                   未确认单独展示且不计入成功（复核 04） -->
+              <span
+                :class="[
+                  'preview-status',
+                  forwardResultKind(r) === 'failed' ? 'result-error' : '',
+                  forwardResultKind(r) === 'unconfirmed' ? 'result-unconfirmed' : ''
+                ]"
+              >{{ forwardResultLabel(r) }}</span>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn-cancel" :disabled="forwardBusy" @click="closeForwardModal">取消</button>
+          <button class="btn-confirm" :disabled="forwardBusy" @click="applyForwardBatch">
+            {{ forwardBusy ? '配置中...' : `确认配置 ${forwardTargetCount} 台` }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 增强转发（v1.2 C路）：预览绑定确认集后逐台下发 -->
+    <EnhancedForwardModal
+      v-if="showEnhancedForward"
+      :device-ids="selectedIds"
+      @close="showEnhancedForward = false"
+    />
+
+    <!-- Confirm/Prompt 已上移 App 根挂载（F2），此处勿重复挂载 -->
   </div>
 </template>
 
@@ -140,9 +282,12 @@ import { storeToRefs } from 'pinia'
 import {
   useAuthStore,
   useDevicesStore,
+  useDialogStore,
   useNoticeStore,
   useScanStore
 } from '../stores'
+import { BATCH_MAX } from '../api/endpoints'
+import { forwardResultKind, forwardResultLabel } from '../utils/v511'
 import AppHeader from '../components/AppHeader.vue'
 import StatsGrid from '../components/StatsGrid.vue'
 import MessagePanel from '../components/MessagePanel.vue'
@@ -152,10 +297,8 @@ import WifiModal from '../components/WifiModal.vue'
 import OtaModal from '../components/OtaModal.vue'
 import DetailModal from '../components/DetailModal.vue'
 import ConfigModal from '../components/ConfigModal.vue'
-import ConfirmModal from '../components/ConfirmModal.vue'
-import PromptModal from '../components/PromptModal.vue'
+import EnhancedForwardModal from '../components/EnhancedForwardModal.vue'
 import { useLoading } from '../composables/useLoading'
-import { useNotice } from '../composables/useNotice'
 import { useDeviceActions } from '../composables/useDeviceActions'
 import { useMessaging } from '../composables/useMessaging'
 import { useWifi } from '../composables/useWifi'
@@ -164,17 +307,16 @@ import { useConfigBatch } from '../composables/useConfigBatch'
 import { useDetail } from '../composables/useDetail'
 import { useKeyboardShortcuts } from '../composables/useKeyboardShortcuts'
 import { useTheme } from '../composables/useTheme'
+import { registerSessionReset } from '../utils/sessionReset'
 
 const router = useRouter()
 const authStore = useAuthStore()
 const devicesStore = useDevicesStore()
 const scanStore = useScanStore()
-const noticeStore = useNoticeStore()
+const dialogStore = useDialogStore()
 
-const { authed, uiPass } = storeToRefs(authStore)
 const {
   devices,
-  allNumbers,
   searchText,
   groupFilter,
   selectedIds,
@@ -186,57 +328,191 @@ const {
 } = storeToRefs(devicesStore)
 const { scanning } = storeToRefs(scanStore)
 
+// 全局 loading 仅供 DetailModal/useDetail 旧链路；其余动作各自 busy，
+// 避免单布尔竞态（一个动作结束清掉另一个动作的 loading）。
 const loading = useLoading()
-const { clearNotice } = useNotice()
 const { isDark, toggleTheme } = useTheme()
 
-const { refresh, startScanAdd, toggleSelectAll, batchDeleteSelected, toggleSelect, renameDevice, setGroup, deleteDevice } = useDeviceActions()
-const { commMode, fromSelected, toPhone, content, dialPhone, ttsText, send, dial } = useMessaging()
-const { showWifiModal, wifiSsid, wifiPwd, wifiPreviewResults, openWifiModal, closeWifiModal, previewWifi, applyWifi } = useWifi()
-const { showOtaModal, otaResults, otaUpgrading, openOtaModal, closeOtaModal, checkOta, upgradeOta } = useOta()
-const { showConfigModal, openConfigModal } = useConfigBatch()
-const { showDetailModal, deviceDetail, closeDetailModal, saveSimSingle, updateDetailSim } = useDetail()
+const {
+  refresh,
+  startScanAdd,
+  cancelScanAdd,
+  toggleSelectAll,
+  batchDeleteSelected,
+  toggleSelect,
+  renameDevice,
+  setGroup,
+  deleteDevice,
+  restartBusy,
+  showRestartResults,
+  restartResults,
+  restartTitle,
+  closeRestartResults,
+  batchRestartSelected,
+  batchSlotRestartSelected,
+  showSimModal,
+  simTargetCount,
+  sim1Input,
+  sim2Input,
+  simResults,
+  simBusy,
+  openSimModal,
+  closeSimModal,
+  applySimBatch,
+  showForwardModal,
+  forwardTargetCount,
+  forwardUrlInput,
+  notifyUrlInput,
+  forwardResults,
+  forwardBusy,
+  openForwardModal,
+  closeForwardModal,
+  applyForwardBatch
+} = useDeviceActions()
+const {
+  commMode,
+  fromSelected,
+  dialSender,
+  toPhone,
+  content,
+  dialPhone,
+  ttsText,
+  dialDuration,
+  sending,
+  dialing,
+  hangingUp,
+  smsPending,
+  dialStatusText,
+  dialStatusTone,
+  hangupStatusText,
+  hangupStatusTone,
+  send,
+  sendAgain,
+  dial,
+  hangup
+} = useMessaging()
+const {
+  showWifiModal,
+  wifiSsid,
+  wifiPwd,
+  wifiPreviewResults,
+  wifiApplyResults,
+  wifiBusy,
+  wifiCanApply,
+  wifiPreviewStale,
+  openWifiModal,
+  closeWifiModal,
+  previewWifi,
+  applyWifi
+} = useWifi()
+const {
+  showOtaModal,
+  otaResults,
+  otaUpgrading,
+  otaChecking,
+  otaPhaseText,
+  otaUpgradeLaunched,
+  openOtaModal,
+  closeOtaModal,
+  checkOta,
+  upgradeOta
+} = useOta()
+const { showConfigModal, configBusy, openConfigModal } = useConfigBatch()
+const { showDetailModal, deviceDetail, showDetail, closeDetailModal, saveSimSingle, updateDetailSim } = useDetail()
 
 const activeTab = ref('devices')
-const trendData = ref({
-  online: [65, 72, 68, 75, 80, 78, 82],
-  offline: [15, 12, 14, 10, 8, 10, 6],
-  total: [80, 84, 82, 85, 88, 88, 88],
-  sim: [160, 168, 164, 170, 176, 176, 176]
+const batchSlot = ref(1)
+// 增强转发入口：从普通转发弹窗切换（同一批已选设备），
+// 普通转发=基础 forwardUrl/notifyUrl，增强=全 method 分支+预览绑定。
+const showEnhancedForward = ref(false)
+function openEnhancedForward() {
+  closeForwardModal()
+  showEnhancedForward.value = true
+}
+
+// P1-14：会话失效/登出关增强转发弹窗（卸载即清其表单密钥）并
+// 复位页签/卡槽选择；其余模块级状态由各 composable 自行清理。
+const _unregisterSessionReset = registerSessionReset(() => {
+  showEnhancedForward.value = false
+  activeTab.value = 'devices'
+  batchSlot.value = 1
 })
+onUnmounted(_unregisterSessionReset)
 
 const currentPageSelectedCount = computed(
   () => devices.value.filter(d => selectedIds.value.includes(d.id)).length
 )
+
+// 全选提示与上限共存逻辑一致：达上限且本页有已选时，再点取消本页已选。
+const selectAllText = computed(() => {
+  if (selectedCount.value >= BATCH_MAX && currentPageSelectedCount.value > 0) {
+    return `已选择 ${selectedCount.value}/${BATCH_MAX} 台（再次点击取消本页已选）`
+  }
+  if (selectedCount.value > 0) return `已选择 ${selectedCount.value}/${BATCH_MAX} 台`
+  return `全选（批量上限 ${BATCH_MAX} 台）`
+})
+
+async function confirmResend() {
+  const ok = await dialogStore.confirm({
+    title: '确认再发一条短信？', danger: true, confirmText: '再次发送',
+    message: '本次将使用新的请求号。如果上一条已经发出，对方可能收到两条短信。'
+  })
+  if (ok && authStore.status === 'authed') await sendAgain()
+}
 
 async function handleLogout() {
   await authStore.logout(true)
   router.push('/login')
 }
 
-// Keyboard shortcuts
+// 快捷键防吞输入（F-21）：可编辑元素/弹窗打开时一律放行；
+// Delete 原版无焦点检查直接弹批量删除，已移除（删除走按钮+确认）。
+function _isEditableTarget() {
+  const el = document.activeElement
+  if (!el) return false
+  const tag = el.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable
+}
 const shortcuts = {
+  space: () => { if (!_isEditableTarget() && !dialogStore.isDialogOpen) toggleSelectAll() },
   'Ctrl+K': () => document.querySelector('.search-input')?.focus(),
-  'Space': () => { if (document.activeElement.tagName !== 'INPUT') toggleSelectAll() },
-  'Delete': () => { if (selectedCount.value > 0) batchDeleteSelected() },
-  'r': () => { if (document.activeElement.tagName !== 'INPUT') refresh() }
+  r: () => {
+    if (_isEditableTarget() || dialogStore.isDialogOpen) return
+    refresh()
+  }
 }
 useKeyboardShortcuts(shortcuts)
 
 onMounted(async () => {
-  loading.value = true
-  try {
-    if (await authStore.restore()) {
-      await devicesStore.refresh()
-    } else {
-      router.push('/login')
-    }
-  } finally {
-    loading.value = false
+  // restore 三态：authed 拉数据；guest 跳登录；unknown（断网/5xx）
+  // 不销毁会话、不踢登录，提示后仍尝试拉数据核对。
+  const ok = await authStore.restore()
+  if (ok) {
+    await devicesStore.refresh()
+  } else if (authStore.status === 'guest') {
+    router.push('/login')
+  } else {
+    useNoticeStore().set('无法确认登录状态（网络异常），请检查服务后刷新', 'warn')
+    await devicesStore.refresh()
   }
 })
 </script>
 
 <style scoped>
 .dashboard { padding: 24px; max-width: 1440px; margin: 0 auto; }
+.slot-restart-group {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+.slot-select {
+  padding: 8px 6px;
+}
+.result-error {
+  color: var(--danger, #ef4444);
+}
+.result-unconfirmed {
+  color: var(--warning, #f59e0b);
+  font-weight: 600;
+}
 </style>

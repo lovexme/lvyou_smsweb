@@ -1,32 +1,88 @@
+import { computed, ref } from 'vue'
 import { storeToRefs } from 'pinia'
 
+import {
+  BATCH_MAX,
+  apiErrorText,
+  batchForwardDevices,
+  batchRestartDevices,
+  batchRestartSlot,
+  batchSimDevices,
+  pingDevice,
+  restartDevice,
+  restartSlot
+} from '../api/endpoints'
 import { useDevicesStore, useScanStore, useDialogStore } from '../stores'
 import { displayName } from '../utils/format'
-import { useLoading } from './useLoading'
+import { countForwardResults } from '../utils/v511'
+import { registerSessionReset } from '../utils/sessionReset'
 import { useNotice } from './useNotice'
 
-// Device list actions: refresh / scan / selection / rename / regroup / delete /
-// batch delete. These are thin adapters bridging template events to the
-// devices / scan / dialog Pinia stores while mirroring the global loading ref.
+// 设备列表动作 + 批量重启/卡槽重启 + 批量 SIM/转发入口。
+// 通用纪律：确认弹窗前快照设备集（确认集=执行集）、上限 64 提前拦截、
+// 查 ok 字段、逐台 results 明细保留、部分失败不假成功、忙碌防重复提交。
+const restartBusy = ref(false)
+const showRestartResults = ref(false)
+const restartResults = ref([])
+const restartTitle = ref('')
+
+const showSimModal = ref(false)
+const sim1Input = ref('')
+const sim2Input = ref('')
+const simResults = ref([])
+const simBusy = ref(false)
+const _simIds = ref([])
+
+const showForwardModal = ref(false)
+const forwardUrlInput = ref('')
+const notifyUrlInput = ref('')
+const forwardResults = ref([])
+const forwardBusy = ref(false)
+const _forwardIds = ref([])
+
+// P1-14 会话失效/登出统一清理：重启结果、SIM 输入、转发 URL
+// （可能带 token）与确认集快照全部清并关弹窗。
+let _sessionSeq = 0
+export function resetDeviceActionsSession() {
+  _sessionSeq++
+  restartBusy.value = false
+  showRestartResults.value = false
+  restartResults.value = []
+  restartTitle.value = ''
+  showSimModal.value = false
+  sim1Input.value = ''
+  sim2Input.value = ''
+  simResults.value = []
+  simBusy.value = false
+  _simIds.value = []
+  showForwardModal.value = false
+  forwardUrlInput.value = ''
+  notifyUrlInput.value = ''
+  forwardResults.value = []
+  forwardBusy.value = false
+  _forwardIds.value = []
+}
+registerSessionReset(resetDeviceActionsSession)
+
+const PHONE_RE = /^\+?[0-9]{5,15}$/
+
 export function useDeviceActions() {
-  const loading = useLoading()
   const { setNotice } = useNotice()
   const devicesStore = useDevicesStore()
   const scanStore = useScanStore()
   const dialogStore = useDialogStore()
-  const { selectedCount } = storeToRefs(devicesStore)
+  const { selectedIds, selectedCount } = storeToRefs(devicesStore)
 
   async function refresh() {
-    loading.value = true
-    try {
-      await devicesStore.refresh()
-    } finally {
-      loading.value = false
-    }
+    await devicesStore.refresh()
   }
 
   async function startScanAdd() {
     await scanStore.start()
+  }
+
+  async function cancelScanAdd() {
+    await scanStore.cancel()
   }
 
   function toggleSelectAll() {
@@ -44,70 +100,457 @@ export function useDeviceActions() {
   async function renameDevice(device) {
     const name = await dialogStore.prompt({
       title: '修改设备别名',
-      label: '请输入设备别名：',
+      label: '请输入设备别名（最多 24 字，可清空）：',
       defaultValue: device.alias || '',
       placeholder: '别名'
     })
     if (name === null) return
+    if (name.trim().length > 24) {
+      setNotice('别名最多 24 字', 'err')
+      return
+    }
     await devicesStore.rename(device, name)
   }
 
-  async function setGroup(device) {
-    const group = await dialogStore.prompt({
-      title: '修改设备分组',
-      label: '请输入分组名称：',
-      defaultValue: device.grp || 'auto',
-      placeholder: '分组'
-    })
-    if (group === null) return
+  // groupOverride 供拖拽分组（DeviceGrid drop）直接传目标分组；
+  // 无 override 时弹输入框（原版行为）。
+  async function setGroup(device, groupOverride) {
+    let group = groupOverride
+    if (group === undefined || group === null) {
+      group = await dialogStore.prompt({
+        title: '修改设备分组',
+        label: '请输入分组名称（最多 64 字，清空回填 auto）：',
+        defaultValue: device.grp || 'auto',
+        placeholder: '分组'
+      })
+      if (group === null) return
+    }
+    if (String(group).trim().length > 64) {
+      setNotice('分组名最多 64 字', 'err')
+      return
+    }
     await devicesStore.regroup(device, group)
   }
 
   async function deleteDevice(device) {
     const ok = await dialogStore.confirm({
       title: '删除设备',
-      message: `确认删除设备 ${displayName(device)}？`,
+      message: `确认删除设备 ${displayName(device)}（${device.ip || ''}）？仅删除本系统记录，不影响设备本身。`,
       confirmText: '删除',
       danger: true
     })
     if (!ok) return
-    loading.value = true
-    try {
-      await devicesStore.deleteOne(device)
-    } finally {
-      loading.value = false
-    }
+    await devicesStore.deleteOne(device)
   }
 
   async function batchDeleteSelected() {
-    if (!selectedCount.value) {
+    // 确认前快照：弹窗期间选择变化不影响执行集。
+    const ids = [...selectedIds.value]
+    if (!ids.length) {
       setNotice('请先勾选设备', 'err')
+      return
+    }
+    if (ids.length > BATCH_MAX) {
+      setNotice(`单次批量删除最多 ${BATCH_MAX} 台，当前选择 ${ids.length} 台`, 'err')
       return
     }
     const ok = await dialogStore.confirm({
       title: '批量删除',
-      message: `确认删除所选 ${selectedCount.value} 台设备？`,
+      message: `确认删除所选 ${ids.length} 台设备？仅删除本系统记录，不影响设备本身。`,
       confirmText: '删除',
       danger: true
     })
     if (!ok) return
-    loading.value = true
+    await devicesStore.batchDeleteSelected(ids)
+  }
+
+  function _guardBatch(label) {
+    const ids = [...selectedIds.value]
+    if (!ids.length) {
+      setNotice('请先勾选设备', 'err')
+      return null
+    }
+    if (ids.length > BATCH_MAX) {
+      setNotice(`单次${label}最多 ${BATCH_MAX} 台，当前选择 ${ids.length} 台`, 'err')
+      return null
+    }
+    return ids
+  }
+
+  function _showBatchResults(title, results, verb) {
+    restartTitle.value = title
+    restartResults.value = results
+    showRestartResults.value = true
+    const okCount = results.filter(r => r.ok).length
+    const failed = results.filter(r => !r.ok)
+    if (!failed.length) {
+      setNotice(`${verb}已下发：${okCount}/${results.length} 台`, 'ok')
+    } else {
+      setNotice(
+        `${verb}已下发：${okCount}/${results.length} 台，失败 ${failed.length} 台，明细见弹窗`,
+        okCount ? 'warn' : 'err'
+      )
+    }
+  }
+
+  function closeRestartResults() {
+    showRestartResults.value = false
+    restartResults.value = []
+  }
+
+  async function batchRestartSelected() {
+    if (restartBusy.value) return
+    const ids = _guardBatch('批量重启')
+    if (!ids) return
+    const ok = await dialogStore.confirm({
+      title: '批量重启设备',
+      message:
+        `确认重启所选 ${ids.length} 台设备？\n` +
+        '设备重启期间将离线，短信/拨号/转发会中断；若设备 IP 变化可能失联，需重新扫描。\n' +
+        `本次仅重启确认的 ${ids.length} 台。`,
+      confirmText: `重启 ${ids.length} 台`,
+      danger: true
+    })
+    if (!ok) return
+    restartBusy.value = true
+    const seq = _sessionSeq
     try {
-      await devicesStore.batchDeleteSelected()
+      const resp = await batchRestartDevices(ids)
+      if (seq !== _sessionSeq) return
+      const data = (resp && resp.data) || {}
+      const results = Array.isArray(data.results) ? data.results : []
+      if (!results.length) {
+        setNotice('批量重启未返回逐台结果，结果未确认，请刷新核对', 'warn')
+        return
+      }
+      _showBatchResults(`批量重启结果（${ids.length} 台）`, results, '重启命令')
+      await devicesStore.refresh()
+    } catch (e) {
+      if (seq !== _sessionSeq) return
+      setNotice(apiErrorText(e, '批量重启失败'), 'err')
     } finally {
-      loading.value = false
+      if (seq === _sessionSeq) restartBusy.value = false
+    }
+  }
+
+  async function batchSlotRestartSelected(slot) {
+    if (restartBusy.value) return
+    if (slot !== 1 && slot !== 2) {
+      setNotice('卡槽须为 1 或 2', 'err')
+      return
+    }
+    const ids = _guardBatch('批量卡槽重启')
+    if (!ids) return
+    const ok = await dialogStore.confirm({
+      title: '批量重启卡槽',
+      message:
+        `确认重启所选 ${ids.length} 台设备的 SIM${slot} 卡槽？\n` +
+        '卡槽重启期间该卡将断网片刻，短信/拨号可能中断。\n' +
+        `本次仅重启确认的 ${ids.length} 台 SIM${slot}。`,
+      confirmText: `重启 ${ids.length} 台卡槽`,
+      danger: true
+    })
+    if (!ok) return
+    restartBusy.value = true
+    const seq = _sessionSeq
+    try {
+      const resp = await batchRestartSlot(ids, slot)
+      if (seq !== _sessionSeq) return
+      const data = (resp && resp.data) || {}
+      const results = Array.isArray(data.results) ? data.results : []
+      if (!results.length) {
+        setNotice('批量卡槽重启未返回逐台结果，结果未确认，请刷新核对', 'warn')
+        return
+      }
+      _showBatchResults(`批量卡槽重启结果（SIM${slot}，${ids.length} 台）`, results, '卡槽重启命令')
+      await devicesStore.refresh()
+    } catch (e) {
+      if (seq !== _sessionSeq) return
+      setNotice(apiErrorText(e, '批量卡槽重启失败'), 'err')
+    } finally {
+      if (seq === _sessionSeq) restartBusy.value = false
+    }
+  }
+
+  async function restartOne(device) {
+    if (restartBusy.value) return
+    const ok = await dialogStore.confirm({
+      title: '重启设备',
+      message:
+        `确认重启设备 ${displayName(device)}（${device.ip || ''}）？\n` +
+        '重启期间设备离线；若 IP 变化可能失联，需重新扫描。',
+      confirmText: '重启',
+      danger: true
+    })
+    if (!ok) return
+    restartBusy.value = true
+    const seq = _sessionSeq
+    try {
+      const resp = await restartDevice(device.id)
+      if (seq !== _sessionSeq) return
+      const data = (resp && resp.data) || {}
+      if (data.ok !== true) {
+        setNotice(data.detail || data.error || '重启命令下发失败', 'err')
+        return
+      }
+      setNotice(`重启命令已下发：${displayName(device)}，恢复情况以刷新后在线状态为准`, 'ok')
+      await devicesStore.refresh()
+    } catch (e) {
+      if (seq !== _sessionSeq) return
+      setNotice(apiErrorText(e, '重启命令下发失败'), 'err')
+    } finally {
+      if (seq === _sessionSeq) restartBusy.value = false
+    }
+  }
+
+  async function slotRestartOne(device, slot) {
+    if (restartBusy.value) return
+    if (slot !== 1 && slot !== 2) {
+      setNotice('卡槽须为 1 或 2', 'err')
+      return
+    }
+    const ok = await dialogStore.confirm({
+      title: '重启卡槽',
+      message: `确认重启设备 ${displayName(device)}（${device.ip || ''}）的 SIM${slot} 卡槽？该卡将断网片刻。`,
+      confirmText: '重启卡槽',
+      danger: true
+    })
+    if (!ok) return
+    restartBusy.value = true
+    const seq = _sessionSeq
+    try {
+      const resp = await restartSlot(device.id, slot)
+      if (seq !== _sessionSeq) return
+      const data = (resp && resp.data) || {}
+      if (data.ok !== true) {
+        setNotice(data.detail || data.error || '卡槽重启命令下发失败', 'err')
+        return
+      }
+      setNotice(`卡槽重启命令已下发：${displayName(device)} SIM${slot}`, 'ok')
+      await devicesStore.refresh()
+    } catch (e) {
+      if (seq !== _sessionSeq) return
+      setNotice(apiErrorText(e, '卡槽重启命令下发失败'), 'err')
+    } finally {
+      if (seq === _sessionSeq) restartBusy.value = false
+    }
+  }
+
+  const _pingBusyIds = new Set()
+  async function pingOne(device) {
+    if (_pingBusyIds.has(device.id)) return
+    _pingBusyIds.add(device.id)
+    const seq = _sessionSeq
+    try {
+      const resp = await pingDevice(device.id)
+      if (seq !== _sessionSeq) return
+      const data = (resp && resp.data) || {}
+      if (data.ok !== true) {
+        setNotice(data.detail || data.error || `探活失败：${displayName(device)}`, 'err')
+        return
+      }
+      setNotice(`探活成功：${displayName(device)} 在线`, 'ok')
+      await devicesStore.refresh()
+    } catch (e) {
+      if (seq !== _sessionSeq) return
+      // 失败不翻绿：状态保持后端派生值，刷新列表核对。
+      setNotice(apiErrorText(e, `探活失败：${displayName(device)}`), 'err')
+      await devicesStore.refresh()
+    } finally {
+      _pingBusyIds.delete(device.id)
+    }
+  }
+
+  // ---------- 批量 SIM ----------
+  function openSimModal() {
+    const ids = _guardBatch('批量 SIM 配置')
+    if (!ids) return
+    _simIds.value = ids
+    simResults.value = []
+    showSimModal.value = true
+  }
+
+  function closeSimModal() {
+    if (simBusy.value) return
+    showSimModal.value = false
+    simResults.value = []
+    _simIds.value = []
+  }
+
+  async function applySimBatch() {
+    if (simBusy.value) return
+    const ids = [..._simIds.value]
+    if (!ids.length) {
+      setNotice('请先勾选设备', 'err')
+      return
+    }
+    const sim1 = sim1Input.value.trim()
+    const sim2 = sim2Input.value.trim()
+    for (const [label, value] of [['SIM1', sim1], ['SIM2', sim2]]) {
+      if (value && !PHONE_RE.test(value)) {
+        setNotice(`${label} 号码格式不正确（5-15 位数字，可带 + 前缀）`, 'err')
+        return
+      }
+    }
+    if (!sim1 && !sim2) {
+      const ok = await dialogStore.confirm({
+        title: '清空 SIM 号码',
+        message: `SIM1/SIM2 均为空，将清空所选 ${ids.length} 台设备的卡号记录。确认继续？`,
+        confirmText: '清空',
+        danger: true
+      })
+      if (!ok) return
+    }
+    simBusy.value = true
+    const seq = _sessionSeq
+    try {
+      const resp = await batchSimDevices(ids, sim1, sim2)
+      if (seq !== _sessionSeq) return
+      const data = (resp && resp.data) || {}
+      const results = Array.isArray(data.results) ? data.results : []
+      simResults.value = results
+      const okCount = results.filter(r => r.ok).length
+      if (results.length && okCount === results.length) {
+        setNotice(`SIM 配置完成：${okCount}/${results.length} 台已回读验证`, 'ok')
+        simBusy.value = false
+        closeSimModal()
+      } else {
+        setNotice(
+          `SIM 配置完成：${okCount}/${results.length} 台成功，失败明细见弹窗`,
+          okCount ? 'warn' : 'err'
+        )
+      }
+      await devicesStore.refresh()
+    } catch (e) {
+      if (seq !== _sessionSeq) return
+      setNotice(apiErrorText(e, 'SIM 配置失败'), 'err')
+    } finally {
+      if (seq === _sessionSeq) simBusy.value = false
+    }
+  }
+
+  // ---------- 批量转发（基础转发 forwardUrl/notifyUrl） ----------
+  function openForwardModal() {
+    const ids = _guardBatch('批量转发配置')
+    if (!ids) return
+    _forwardIds.value = ids
+    forwardResults.value = []
+    showForwardModal.value = true
+  }
+
+  function closeForwardModal() {
+    if (forwardBusy.value) return
+    showForwardModal.value = false
+    forwardResults.value = []
+    _forwardIds.value = []
+  }
+
+  function _validateForwardUrl(label, value) {
+    if (!value) return true
+    let parsed
+    try {
+      parsed = new URL(value)
+    } catch {
+      setNotice(`${label} 不是合法 URL`, 'err')
+      return false
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      setNotice(`${label} 仅支持 http/https`, 'err')
+      return false
+    }
+    if (parsed.username || parsed.password) {
+      setNotice(`${label} 不得包含账号密码`, 'err')
+      return false
+    }
+    return true
+  }
+
+  async function applyForwardBatch() {
+    if (forwardBusy.value) return
+    const ids = [..._forwardIds.value]
+    if (!ids.length) {
+      setNotice('请先勾选设备', 'err')
+      return
+    }
+    const forwardUrl = forwardUrlInput.value.trim()
+    const notifyUrl = notifyUrlInput.value.trim()
+    if (!forwardUrl && !notifyUrl) {
+      setNotice('请至少填写转发地址或通知地址（避免误清空设备转发配置）', 'err')
+      return
+    }
+    if (!_validateForwardUrl('转发地址', forwardUrl)) return
+    if (!_validateForwardUrl('通知地址', notifyUrl)) return
+    forwardBusy.value = true
+    const seq = _sessionSeq
+    try {
+      const resp = await batchForwardDevices(ids, forwardUrl, notifyUrl)
+      if (seq !== _sessionSeq) return
+      const data = (resp && resp.data) || {}
+      const results = Array.isArray(data.results) ? data.results : []
+      forwardResults.value = results
+      // v5.1.1 复核 04：逐台 status=unconfirmed（或 unconfirmed 布尔）
+      // 显示「未确认」，成功计数不含未确认；有未确认/失败保留弹窗明细。
+      const counts = countForwardResults(results)
+      if (results.length && counts.ok === results.length) {
+        setNotice(`转发配置完成：${counts.ok}/${results.length} 台成功（已确认）`, 'ok')
+        forwardBusy.value = false
+        closeForwardModal()
+      } else {
+        const parts = [`${counts.ok}/${results.length} 台成功（已确认）`]
+        if (counts.unconfirmed) parts.push(`${counts.unconfirmed} 台未确认（未计入成功）`)
+        if (counts.failed) parts.push(`${counts.failed} 台失败`)
+        setNotice(
+          `转发配置结果：${parts.join('，')}，逐台明细见弹窗`,
+          counts.ok || counts.unconfirmed ? 'warn' : 'err'
+        )
+      }
+      await devicesStore.refresh()
+    } catch (e) {
+      if (seq !== _sessionSeq) return
+      setNotice(apiErrorText(e, '转发配置失败'), 'err')
+    } finally {
+      if (seq === _sessionSeq) forwardBusy.value = false
     }
   }
 
   return {
     refresh,
     startScanAdd,
+    cancelScanAdd,
     toggleSelectAll,
     toggleSelect,
     isSelected,
     renameDevice,
     setGroup,
     deleteDevice,
-    batchDeleteSelected
+    batchDeleteSelected,
+    restartBusy,
+    showRestartResults,
+    restartResults,
+    restartTitle,
+    closeRestartResults,
+    batchRestartSelected,
+    batchSlotRestartSelected,
+    restartOne,
+    slotRestartOne,
+    pingOne,
+    showSimModal,
+    simTargetCount: computed(() => _simIds.value.length),
+    sim1Input,
+    sim2Input,
+    simResults,
+    simBusy,
+    openSimModal,
+    closeSimModal,
+    applySimBatch,
+    showForwardModal,
+    forwardTargetCount: computed(() => _forwardIds.value.length),
+    forwardUrlInput,
+    notifyUrlInput,
+    forwardResults,
+    forwardBusy,
+    openForwardModal,
+    closeForwardModal,
+    applyForwardBatch
   }
 }

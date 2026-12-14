@@ -1,20 +1,26 @@
-// FIX(P2#6): app-wide dialog store. Replaces window.prompt() and
-// window.confirm() (which the operations team flagged as ugly inside
-// the embedded iframe and unable to be styled / i18n'd) with promise-
-// returning helpers backed by ConfirmModal/PromptModal components
-// mounted once at the App.vue root.
-//
-// Usage from any store/component:
-//   const dialog = useDialogStore()
-//   if (!await dialog.confirm({ title: '确认删除？', danger: true })) return
-//   const name = await dialog.prompt({ title: '请输入别名', defaultValue: '' })
-//   if (name === null) return  // user cancelled
+// 全局确认/输入弹窗 store（原版结构保留）：promise 式 confirm/prompt，
+// 由 ConfirmModal/PromptModal 渲染。阶段3硬化：confirm 与 prompt 互斥，
+// 新弹窗打开时旧 promise 以「取消」收尾，永不悬挂；isDialogOpen 供
+// 快捷键等判断弹窗打开中不得拦截输入。
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 
 export const useDialogStore = defineStore('dialog', () => {
   const confirmState = ref(null) // { title, message, confirmText, cancelText, danger, _resolve }
-  const promptState = ref(null)  // { title, label, defaultValue, confirmText, cancelText, _resolve, value }
+  const promptState = ref(null) // { title, label, defaultValue, placeholder, confirmText, cancelText, _resolve, value }
+
+  const isDialogOpen = computed(() => Boolean(confirmState.value || promptState.value))
+
+  function _cancelPending() {
+    if (confirmState.value && confirmState.value._resolve) {
+      confirmState.value._resolve(false)
+    }
+    if (promptState.value && promptState.value._resolve) {
+      promptState.value._resolve(null)
+    }
+    confirmState.value = null
+    promptState.value = null
+  }
 
   function confirm({
     title = '确认',
@@ -23,14 +29,7 @@ export const useDialogStore = defineStore('dialog', () => {
     cancelText = '取消',
     danger = false
   } = {}) {
-    // FIX(Devin Review #7): if a previous confirm dialog is still pending,
-    // resolve it as cancelled before opening a new one. Otherwise the
-    // first caller's `await` would hang forever (orphaned promise) when a
-    // user double-clicks two destructive buttons before the first modal
-    // renders.
-    if (confirmState.value && confirmState.value._resolve) {
-      confirmState.value._resolve(false)
-    }
+    _cancelPending()
     return new Promise(resolve => {
       confirmState.value = {
         title, message, confirmText, cancelText, danger,
@@ -42,7 +41,7 @@ export const useDialogStore = defineStore('dialog', () => {
   function _resolveConfirm(answer) {
     const state = confirmState.value
     confirmState.value = null
-    if (state) state._resolve(answer)
+    if (state && state._resolve) state._resolve(answer)
   }
 
   function prompt({
@@ -53,10 +52,7 @@ export const useDialogStore = defineStore('dialog', () => {
     confirmText = '确定',
     cancelText = '取消'
   } = {}) {
-    // FIX(Devin Review #7): same orphan-promise guard as confirm().
-    if (promptState.value && promptState.value._resolve) {
-      promptState.value._resolve(null)
-    }
+    _cancelPending()
     return new Promise(resolve => {
       promptState.value = {
         title, label, defaultValue, placeholder,
@@ -70,14 +66,22 @@ export const useDialogStore = defineStore('dialog', () => {
   function _resolvePrompt(value) {
     const state = promptState.value
     promptState.value = null
-    if (state) state._resolve(value)
+    if (state && state._resolve) state._resolve(value)
+  }
+
+  // P1-14 会话失效/登出：待确认/输入弹窗以取消收尾并清状态，
+  // prompt 输入值（可能含敏感文本）不跨会话残留。
+  function reset() {
+    _cancelPending()
   }
 
   return {
     confirmState,
     promptState,
+    isDialogOpen,
     confirm,
     prompt,
+    reset,
     _resolveConfirm,
     _resolvePrompt
   }

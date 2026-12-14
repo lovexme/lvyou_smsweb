@@ -1,0 +1,662 @@
+//! 阶段2 B路集成测试：短信/拨号/WiFi/SIM/OTA + mock 扩展。
+//! spawn_mock + 临时 DB + BMDEVALLOWLOOPBACK（同 top5 fixture 风格）。
+//! 全部 mock 假设，未真机验证。ctrl 超时设 800ms 以便 OTA 超时用例快速。
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{header, Method, Request, StatusCode};
+use lvyou_smsweb_rust::config::Config;
+use lvyou_smsweb_rust::devices::NewDevice;
+use lvyou_smsweb_rust::mock_device::{spawn_mock, MockConfig, MockHandle};
+use lvyou_smsweb_rust::{build_app, AppState};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tower::ServiceExt;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+const UI_PASS: &str = "Str0ng!pass-stage2";
+
+struct Fixture {
+    app: axum::Router,
+    state: std::sync::Arc<AppState>,
+    mock: MockHandle,
+    device_id: i64,
+    cookie: String,
+    csrf: String,
+}
+
+async fn fixture() -> Fixture {
+    let (addr, mock) = spawn_mock(MockConfig::default()).await;
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("lvyou-stage2-test-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut map = HashMap::new();
+    map.insert(
+        "BMDB".to_string(),
+        dir.join("data.db").to_string_lossy().to_string(),
+    );
+    map.insert(
+        "BMSTATIC".to_string(),
+        dir.join("static").to_string_lossy().to_string(),
+    );
+    map.insert("BMUIPASS".to_string(), UI_PASS.to_string());
+    map.insert("BMDEVALLOWLOOPBACK".to_string(), "1".to_string());
+    map.insert("BMCTRLTIMEOUTMS".to_string(), "800".to_string());
+    let config = Config::from_map(&map).expect("config");
+    let state = AppState::new(config).expect("state");
+    let device_id = state
+        .db
+        .insert_device(&NewDevice {
+            dev_id: "mockdev00001".into(),
+            grp: "auto".into(),
+            ip: "127.0.0.1".into(),
+            port: addr.port() as i64,
+            mac: "aa:bb:cc:dd:ee:02".into(),
+            user: "admin".into(),
+            passwd: "mock-pass".into(),
+            alias: "mock-device".into(),
+        })
+        .expect("insert mock device");
+    let app = build_app(state.clone());
+    let body = serde_json::json!({"username": "admin", "password": UI_PASS}).to_string();
+    let (status, headers, resp) = send(
+        &app,
+        req(Method::POST, "/api/login", Some(body), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login body={resp}");
+    let auth = cookie_pair(&headers, "board_mgr_auth").expect("auth cookie");
+    let csrf_pair = cookie_pair(&headers, "board_mgr_csrf").expect("csrf cookie");
+    let csrf = csrf_pair.split('=').nth(1).unwrap().to_string();
+    Fixture {
+        app,
+        state,
+        mock,
+        device_id,
+        cookie: format!("{auth}; {csrf_pair}"),
+        csrf,
+    }
+}
+
+fn req(
+    method: Method,
+    uri: &str,
+    body: Option<String>,
+    cookie: Option<&str>,
+    csrf: Option<&str>,
+) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(c) = cookie {
+        builder = builder.header(header::COOKIE, c);
+    }
+    if let Some(t) = csrf {
+        builder = builder.header("x-csrf-token", t);
+    }
+    let mut request = builder
+        .body(Body::from(body.unwrap_or_default()))
+        .expect("request");
+    request.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+    ));
+    request
+}
+
+async fn send(
+    app: &axum::Router,
+    request: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let resp = app.clone().oneshot(request).await.expect("oneshot");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, headers, String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn cookie_pair(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with(&format!("{name}=")))
+        .map(|c| c.split(';').next().unwrap_or("").to_string())
+}
+
+impl Fixture {
+    async fn post(
+        &self,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value, String) {
+        let (status, _, raw) = send(
+            &self.app,
+            req(
+                Method::POST,
+                uri,
+                Some(body.to_string()),
+                Some(&self.cookie),
+                Some(&self.csrf),
+            ),
+        )
+        .await;
+        let v = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+        (status, v, raw)
+    }
+
+    fn mock_requests(&self) -> Vec<String> {
+        self.mock
+            .requests_snapshot()
+            .iter()
+            .map(|r| format!("{} {}?{}", r.method, r.path, r.query))
+            .collect()
+    }
+
+    fn executed(&self) -> Vec<String> {
+        self.mock.executed.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn unauthenticated_comm_routes_401() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    for (uri, body) in [
+        (
+            "/api/sms/send-direct".to_string(),
+            serde_json::json!({"deviceId": id, "slot": 1, "phone": "13800000000", "content": "hi"}),
+        ),
+        (
+            "/api/tel/dial".to_string(),
+            serde_json::json!({"deviceId": id, "slot": 1, "phone": "13800000000"}),
+        ),
+        (
+            "/api/devices/batch/wifi/preview".to_string(),
+            serde_json::json!({"device_ids": [id], "ssid": "home", "pwd": "password123"}),
+        ),
+        (
+            "/api/devices/batch/wifi".to_string(),
+            serde_json::json!({"device_ids": [id], "ssid": "home", "pwd": "password123"}),
+        ),
+        (
+            "/api/devices/batch/sim".to_string(),
+            serde_json::json!({"device_ids": [id], "sim1": "13800000001", "sim2": ""}),
+        ),
+        (
+            format!("/api/devices/{id}/sim"),
+            serde_json::json!({"sim1": "13800000001", "sim2": ""}),
+        ),
+        (
+            "/api/devices/batch/ota/check".to_string(),
+            serde_json::json!({"device_ids": [id]}),
+        ),
+        (
+            "/api/devices/batch/ota/upgrade".to_string(),
+            serde_json::json!({"device_ids": [id], "confirm": true}),
+        ),
+    ] {
+        let (status, _, raw) = send(
+            &fx.app,
+            req(Method::POST, &uri, Some(body.to_string()), None, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} body={raw}");
+    }
+    // cookie 鉴权无 CSRF 头 -> 403
+    let (status, _, raw) = send(
+        &fx.app,
+        req(
+            Method::POST,
+            "/api/sms/send-direct",
+            Some(serde_json::json!({"deviceId": id, "slot": 1, "phone": "13800000000", "content": "hi"}).to_string()),
+            Some(&fx.cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "csrf body={raw}");
+    assert!(fx.mock_requests().is_empty(), "{:?}", fx.mock_requests());
+}
+
+#[tokio::test]
+async fn sms_success_dedup_and_business_failure() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    // 成功
+    let (status, v, raw) = fx
+        .post(
+            "/api/sms/send-direct",
+            serde_json::json!({
+                "deviceId": id, "slot": 1, "phone": "13800138000",
+                "content": "验证码123456", "client_request_id": "req-001"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["ok"], true);
+    assert_eq!(fx.mock.sms_count(), 1);
+    // 录制脱敏：content/phone 不留原文
+    let reqs = fx.mock_requests().join("\n");
+    assert!(reqs.contains("a=sendsms"), "{reqs}");
+    assert!(!reqs.contains("123456"), "短信内容泄漏到录制: {reqs}");
+    assert!(!reqs.contains("13800138000"), "号码泄漏到录制: {reqs}");
+    // 审计不记内容
+    let audit = fx.state.db.list_audit(20).unwrap();
+    assert!(audit.iter().any(|a| a.action == "sms_send"), "{audit:?}");
+    assert!(
+        audit.iter().all(|a| !a.detail.contains("123456")),
+        "{audit:?}"
+    );
+
+    // 同 client_request_id 重复：返回首次结果，不重复下发
+    let (status, v, raw) = fx
+        .post(
+            "/api/sms/send-direct",
+            serde_json::json!({
+                "deviceId": id, "slot": 1, "phone": "13800138000",
+                "content": "验证码123456", "client_request_id": "req-001"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["deduplicated"], true);
+    assert_eq!(fx.mock.sms_count(), 1, "同 id 不得重复下发");
+
+    // 同 id 不同内容 -> 409
+    let (status, _, raw) = fx
+        .post(
+            "/api/sms/send-direct",
+            serde_json::json!({
+                "deviceId": id, "slot": 1, "phone": "13800138000",
+                "content": "另一条", "client_request_id": "req-001"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{raw}");
+    assert_eq!(fx.mock.sms_count(), 1);
+
+    // 设备业务失败 success=false -> 502 不假成功
+    fx.mock.fail_next_endpoint("sendsms");
+    let (status, v, raw) = fx
+        .post(
+            "/api/sms/send-direct",
+            serde_json::json!({
+                "deviceId": id, "slot": 2, "phone": "13900139000",
+                "content": "hello", "client_request_id": "req-002"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}");
+    assert_ne!(v["ok"], true);
+    assert!(
+        v["detail"].as_str().unwrap_or("").contains("发送失败"),
+        "{raw}"
+    );
+    assert_eq!(fx.mock.sms_count(), 1, "业务失败不得记为已发送");
+
+    // 校验：号码/内容/slot
+    for body in [
+        serde_json::json!({"deviceId": id, "slot": 1, "phone": "abc", "content": "x"}),
+        serde_json::json!({"deviceId": id, "slot": 1, "phone": "13800138000", "content": "  "}),
+        serde_json::json!({"deviceId": id, "slot": 3, "phone": "13800138000", "content": "x"}),
+        serde_json::json!({"deviceId": id, "slot": 1, "phone": "13800138000", "content": "x".repeat(501)}),
+    ] {
+        let (status, _, raw) = fx.post("/api/sms/send-direct", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    }
+    // 设备不存在 404
+    let (status, _, raw) = fx
+        .post(
+            "/api/sms/send-direct",
+            serde_json::json!({"deviceId": 999999, "slot": 1, "phone": "13800138000", "content": "x", "client_request_id": "req-404"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{raw}");
+}
+
+#[tokio::test]
+async fn dial_success_token_rotation_and_failure() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    // 设备 token 已轮换，DB/缓存无 token -> ctrl 抓取；再轮换后旧缓存失效刷新重试
+    let (status, v, raw) = fx
+        .post(
+            "/api/tel/dial",
+            serde_json::json!({"deviceId": id, "slot": 1, "phone": "13800138000", "tts": "您好"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["ok"], true);
+    assert!(!raw.contains("mock-token"), "token 泄漏: {raw}");
+    assert_eq!(fx.mock.dial_log.lock().unwrap().len(), 1);
+
+    fx.mock.rotate_token("rotated-token-2");
+    let (status, v, raw) = fx
+        .post(
+            "/api/tel/dial",
+            serde_json::json!({"deviceId": id, "slot": 2, "phone": "13900139000", "duration": 60}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "token 失效刷新重试应成功: {raw}");
+    assert_eq!(v["ok"], true);
+    assert_eq!(fx.mock.dial_log.lock().unwrap().len(), 2);
+
+    // 业务失败不假成功
+    *fx.mock.fail_next_cmd.lock().unwrap() = Some("teldial".to_string());
+    let (status, v, raw) = fx
+        .post(
+            "/api/tel/dial",
+            serde_json::json!({"deviceId": id, "slot": 1, "phone": "13800138000"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}");
+    assert_ne!(v["ok"], true);
+
+    // duration/TTS 上限校验
+    for body in [
+        serde_json::json!({"deviceId": id, "slot": 1, "phone": "13800138000", "duration": 99999}),
+        serde_json::json!({"deviceId": id, "slot": 1, "phone": "13800138000", "tts": "x".repeat(501)}),
+        serde_json::json!({"deviceId": id, "slot": 1, "phone": "12"}),
+    ] {
+        let (status, _, raw) = fx.post("/api/tel/dial", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn wifi_preview_bind_execute_and_readback() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    // 无 preview_id 直接执行 -> 400 不下发
+    let (status, _, raw) = fx
+        .post(
+            "/api/devices/batch/wifi",
+            serde_json::json!({"device_ids": [id], "ssid": "homewifi", "pwd": "password123"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    assert!(
+        !fx.executed().iter().any(|e| e == "apadd"),
+        "{:?}",
+        fx.executed()
+    );
+
+    // preview：确认集快照，密码不回显
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/wifi/preview",
+            serde_json::json!({"device_ids": [id, 999999], "ssid": "homewifi", "pwd": "password123"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["preview"], true);
+    assert!(!raw.contains("password123"), "密码回显: {raw}");
+    let preview_id = v["preview_id"].as_str().expect("preview_id").to_string();
+    assert_eq!(v["results"][0]["current_wifi"], "mockwifi");
+    assert_eq!(v["results"][0]["new_wifi"], "homewifi");
+    assert_eq!(v["results"][1]["ok"], false, "缺失 id 显式失败: {raw}");
+
+    // 执行集被改（少一台）-> 拒绝不下发
+    let (status, _, raw) = fx
+        .post(
+            "/api/devices/batch/wifi",
+            serde_json::json!({"device_ids": [id], "ssid": "homewifi", "pwd": "password123", "preview_id": preview_id}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    assert!(
+        !fx.executed().iter().any(|e| e == "apadd"),
+        "{:?}",
+        fx.executed()
+    );
+
+    // 按确认集执行：成功 + 回读验证，缺失台显式失败
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/wifi",
+            serde_json::json!({"device_ids": [id, 999999], "ssid": "homewifi", "pwd": "password123", "preview_id": preview_id}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["results"][0]["ok"], true, "{raw}");
+    assert_eq!(v["results"][0]["verified"], true, "{raw}");
+    assert_eq!(v["results"][1]["ok"], false);
+    assert_eq!(v["results"][1]["error"], "设备不存在");
+    assert!(!raw.contains("password123"), "密码回显: {raw}");
+    // mock 当前 WiFi 已切换
+    assert_eq!(*fx.mock.current_wifi.lock().unwrap(), "homewifi");
+
+    // preview_id 单次使用
+    let (status, _, raw) = fx
+        .post(
+            "/api/devices/batch/wifi",
+            serde_json::json!({"device_ids": [id, 999999], "ssid": "homewifi", "pwd": "password123", "preview_id": preview_id}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+
+    // 设备业务失败：preview 后注入 apadd 失败 -> 逐台 ok:false
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/wifi/preview",
+            serde_json::json!({"device_ids": [id], "ssid": "otherwifi", "pwd": "password456"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    let pid2 = v["preview_id"].as_str().unwrap().to_string();
+    fx.mock.fail_next_endpoint("apadd");
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/wifi",
+            serde_json::json!({"device_ids": [id], "ssid": "otherwifi", "pwd": "password456", "preview_id": pid2}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["results"][0]["ok"], false, "{raw}");
+
+    // ssid/密码校验 + 批量上限
+    let (status, _, _) = fx
+        .post(
+            "/api/devices/batch/wifi/preview",
+            serde_json::json!({"device_ids": [id], "ssid": "", "pwd": "password123"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = fx
+        .post(
+            "/api/devices/batch/wifi/preview",
+            serde_json::json!({"device_ids": [id], "ssid": "homewifi", "pwd": "short"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let many: Vec<i64> = (1..=65).collect();
+    let (status, _, _) = fx
+        .post(
+            "/api/devices/batch/wifi/preview",
+            serde_json::json!({"device_ids": many, "ssid": "homewifi", "pwd": "password123"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn sim_single_batch_validation_and_no_writeback_on_failure() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    // 号码格式校验
+    let (status, _, raw) = fx
+        .post(
+            &format!("/api/devices/{id}/sim"),
+            serde_json::json!({"sim1": "abc", "sim2": ""}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+
+    // 单台成功：回读验证 + DB 回写
+    let (status, v, raw) = fx
+        .post(
+            &format!("/api/devices/{id}/sim"),
+            serde_json::json!({"sim1": "13700137000", "sim2": "13600136000"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["verified"], true);
+    let dev = fx.state.db.get_device(id).unwrap().unwrap();
+    assert_eq!(dev.sim1number, "13700137000");
+    assert_eq!(dev.sim2number, "13600136000");
+
+    // 设备业务失败：502 且 DB 不回写
+    fx.mock.fail_next_endpoint("updatePhnum");
+    let (status, v, raw) = fx
+        .post(
+            &format!("/api/devices/{id}/sim"),
+            serde_json::json!({"sim1": "13500135000", "sim2": "13400134000"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}");
+    assert_ne!(v["ok"], true);
+    let dev = fx.state.db.get_device(id).unwrap().unwrap();
+    assert_eq!(dev.sim1number, "13700137000", "失败不得回写 DB");
+    assert_eq!(dev.sim2number, "13600136000");
+
+    // 批量：成功台回写、缺失台显式失败
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/sim",
+            serde_json::json!({"device_ids": [999999, id], "sim1": "13300133000", "sim2": "", "confirm": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["results"][0]["ok"], false);
+    assert_eq!(v["results"][0]["error"], "设备不存在");
+    assert_eq!(v["results"][1]["ok"], true, "{raw}");
+    assert_eq!(v["results"][1]["verified"], true);
+    let dev = fx.state.db.get_device(id).unwrap().unwrap();
+    assert_eq!(dev.sim1number, "13300133000");
+    assert_eq!(dev.sim2number, "");
+
+    // 设备不存在单台 404
+    let (status, _, raw) = fx
+        .post(
+            "/api/devices/999999/sim",
+            serde_json::json!({"sim1": "13700137000", "sim2": ""}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{raw}");
+}
+
+#[tokio::test]
+async fn ota_check_upgrade_confirm_and_timeout_unknown() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    // check：当前/可用版本
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/ota/check",
+            serde_json::json!({"device_ids": [id, 999999]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["results"][0]["ok"], true, "{raw}");
+    assert_eq!(v["results"][0]["hasUpdate"], true);
+    assert_eq!(v["results"][0]["currentVer"], "1.0.0");
+    assert_eq!(v["results"][0]["newVer"], "1.1.0");
+    assert_eq!(v["results"][1]["ok"], false, "缺失 id 显式失败");
+
+    // 无 confirm 拦截，不向设备发升级请求
+    let (status, _, raw) = fx
+        .post(
+            "/api/devices/batch/ota/upgrade",
+            serde_json::json!({"device_ids": [id]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    assert!(
+        !fx.executed().iter().any(|e| e == "updOtaOnline"),
+        "{:?}",
+        fx.executed()
+    );
+
+    // 升级超时（mock 延迟 2s > ctrl 超时 800ms）-> unknown/pending，不假成功不假失败
+    fx.mock.delay_next_endpoint("updOtaOnline", 2000);
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/ota/upgrade",
+            serde_json::json!({"device_ids": [id], "confirm": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["results"][0]["ok"], false, "{raw}");
+    assert_eq!(v["results"][0]["status"], "unknown", "{raw}");
+    assert_eq!(v["results"][0]["pending"], true, "{raw}");
+}
+
+#[tokio::test]
+async fn ota_upgrade_success_readback_and_latest() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    // 升级成功 + 版本回读验证
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/ota/upgrade",
+            serde_json::json!({"device_ids": [id], "confirm": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["results"][0]["ok"], true, "{raw}");
+    assert_eq!(v["results"][0]["status"], "upgraded");
+    assert_eq!(v["results"][0]["verified"], true);
+    assert_eq!(v["results"][0]["currentVer"], "1.1.0");
+    let dev = fx.state.db.get_device(id).unwrap().unwrap();
+    assert_eq!(dev.firmware_version, "1.1.0");
+
+    // 已是最新：check hasUpdate=false，upgrade 单台 latest 不下发
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/ota/check",
+            serde_json::json!({"device_ids": [id]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["results"][0]["hasUpdate"], false, "{raw}");
+    assert_eq!(v["results"][0]["status"], "latest");
+
+    let before = fx
+        .executed()
+        .iter()
+        .filter(|e| *e == "updOtaOnline")
+        .count();
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/ota/upgrade",
+            serde_json::json!({"device_ids": [id], "confirm": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["results"][0]["ok"], false);
+    assert_eq!(v["results"][0]["status"], "latest");
+    assert_eq!(v["results"][0]["error"], "已是最新版本");
+    let after = fx
+        .executed()
+        .iter()
+        .filter(|e| *e == "updOtaOnline")
+        .count();
+    assert_eq!(before, after, "已最新不得下发升级");
+
+    // check 业务失败逐台 ok:false
+    fx.mock.fail_next_endpoint("chkNewVer");
+    let (status, v, raw) = fx
+        .post(
+            "/api/devices/batch/ota/check",
+            serde_json::json!({"device_ids": [id]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["results"][0]["ok"], false, "{raw}");
+}

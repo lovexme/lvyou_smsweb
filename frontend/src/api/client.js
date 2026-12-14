@@ -1,27 +1,23 @@
+import { trackBatches } from '../stores/tasks.js'
 import axios from 'axios'
 
-// FIX(P2#1): withCredentials lets the browser attach our httpOnly auth
-// cookie on cross-origin requests when BMALLOWORIGINS is configured.
-// Same-origin (localhost-served-SPA) calls work either way, but having
-// the flag set unconditionally keeps the dev/prod CORS shape identical.
-export const api = axios.create({ baseURL: '', withCredentials: true })
+// withCredentials: 浏览器携带 httpOnly 会话 cookie（同源亦然）。
+// timeout 30s（原版无超时，请求可无限挂；frontend-deploy §2.4），
+// 长请求（批量/扫描）由 endpoints 按端点放宽覆盖。
+export const api = axios.create({ baseURL: '', withCredentials: true, timeout: 30000 })
 
-// FIX(P2#1): kept exported for backwards-compat with any code that still
-// imports these names. The cookie migration drops sessionStorage as the
-// auth boundary -- the constants are now only used to clean up legacy
-// keys left over from older builds.
+// 兼容垫片常量：仅供 api/auth.js 清理旧版浏览器残留 key。
 export const TOKEN_KEY = 'board_mgr_token'
 export const TOKEN_EXPIRES_KEY = 'board_mgr_token_expires'
 export const CSRF_COOKIE_NAME = 'board_mgr_csrf'
 export const CSRF_HEADER_NAME = 'X-CSRF-Token'
 
 export function setToken(_token) {
-  // No-op after the cookie migration. The browser handles Set-Cookie on
-  // /api/login and we never see the auth token in JS again.
+  // No-op：token 在 httpOnly cookie，JS 不接触。
 }
 
 export function clearToken() {
-  // No-op after the cookie migration. Logout clears cookies server-side.
+  // No-op：登出由服务端清 cookie。
 }
 
 function _readCookie(name) {
@@ -42,3 +38,98 @@ api.interceptors.request.use((config) => {
   }
   return config
 })
+
+// ---- F1：401 拦截不递归 ----
+// 排除端点：login（密码错 401）、logout（过期登出 401）、me（探活 401
+// 由 restore 处理）、change-password（当前口令错 401，不是会话失效）。
+// 拦截器本身不发任何请求、不 await，只同步回调 handler（main.js 注册
+// auth.handleUnauthorized：先同步置 guest + 清数据 + 跳登录），因此
+// 不存在原版「401 -> logout() -> logout 又 401 -> 无限刷」的递归。
+const _UNAUTHORIZED_EXEMPT = new Set([
+  '/api/login',
+  '/api/logout',
+  '/api/me',
+  '/api/change-password'
+])
+
+let _unauthorizedHandler = null
+
+export function setUnauthorizedHandler(handler) {
+  _unauthorizedHandler = typeof handler === 'function' ? handler : null
+}
+
+function _requestPath(error) {
+  const url = error && error.config && error.config.url
+  if (!url) return ''
+  try {
+    return new URL(url, 'http://localhost').pathname
+  } catch {
+    return String(url).split('?')[0]
+  }
+}
+
+api.interceptors.response.use(
+  response => response,
+  error => {
+    const status = error && error.response && error.response.status
+    if (status === 401 && _unauthorizedHandler && !_UNAUTHORIZED_EXEMPT.has(_requestPath(error))) {
+      try {
+        _unauthorizedHandler(error)
+      } catch {
+        // handler 异常不得吞掉原始错误
+      }
+    }
+    return Promise.reject(error)
+  }
+)
+
+// ---- 错误归一化 ----
+// detail 可能是字符串、422 数组 [{msg,...}] 或对象；不把 JSON 数组
+// 直接弹给用户（frontend-deploy §2.4）。
+export function errText(e, fallback) {
+  const data = e && e.response && e.response.data
+  const detail = data && data.detail
+  if (typeof detail === 'string' && detail) return detail
+  if (Array.isArray(detail) && detail.length) {
+    const msgs = detail
+      .map(d => (d && (d.msg || d.message)) || (typeof d === 'string' ? d : ''))
+      .filter(Boolean)
+    if (msgs.length) return msgs.join('；')
+  }
+  if (detail && typeof detail === 'object') {
+    if (typeof detail.message === 'string' && detail.message) return detail.message
+    if (typeof detail.detail === 'string' && detail.detail) return detail.detail
+  }
+  if (data && typeof data.message === 'string' && data.message) return data.message
+  if (e && e.response && e.response.status) {
+    return fallback || `请求失败（HTTP ${e.response.status}）`
+  }
+  // 无 response：网络错误/超时。e.message 多为英文 "Network Error"，
+  // 优先用调用方的中文 fallback。
+  return fallback || (e && e.message) || '网络连接失败，请检查服务是否运行'
+}
+
+// F7 双保险：HTTP 200 但 ok:false 按失败处理（抛带 detail 的 Error，
+// 调用方 catch 后保留输入、不报成功）。
+export function ensureOk(data, fallback) {
+  if (data && data.ok === false) {
+    const err = new Error(
+      (typeof data.detail === 'string' && data.detail) ||
+      (typeof data.message === 'string' && data.message) ||
+      fallback ||
+      '操作失败'
+    )
+    err.data = data
+    throw err
+  }
+  return data
+}
+
+// endpoints 既有函数多返回 axios response，个别返回 data；统一解包。
+export function unwrap(resp) {
+  return resp && typeof resp === 'object' && 'data' in resp && 'status' in resp
+    ? resp.data
+    : resp
+}
+
+trackBatches(api)

@@ -1,18 +1,14 @@
-// FIX(P2#5): device list state and the actions that mutate it (refresh,
-// rename, regroup, delete, batch delete, select toggling) extracted out
-// of App.vue. The component keeps the Vue-specific bits (search bar
-// `v-model`, click handlers) but no longer owns the data plumbing.
-//
-// FIX(P2#7): real server-side pagination + filter. The store now owns
-// `page` / `pageSize` / `total` / `pages` and sends `q` / `group` to the
-// backend. The old client-side `filteredDevices` / `filteredNumbers`
-// computed are gone -- the server returns exactly the page the user
-// sees, so a 10k-device deployment loads ~100 rows per fetch instead of
-// pulling everything into the browser.
+// 设备列表状态与动作（原版结构保留）。阶段3对齐修复：
+// - refresh 请求序号防竞态：旧响应不得覆盖新搜索/分页结果；
+// - 选择集上限 64 台提前拦截（阶段2批量上限统一 64）；
+// - 写操作查 ok 字段、失败保留选择与输入，不假成功；
+// - 批量删除逐台 results：只清已删台，失败台保留选择并报明细。
 import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 
 import {
+  BATCH_MAX,
+  apiErrorText,
   batchDeleteDevices,
   deleteDeviceById,
   fetchDeviceGroups,
@@ -22,6 +18,7 @@ import {
   setDeviceGroup
 } from '../api/endpoints'
 import { displayName } from '../utils/format'
+import { clampPage, planToggleSelectAll } from '../utils/v511'
 import { useNoticeStore } from './notice'
 
 const DEFAULT_PAGE_SIZE = 100
@@ -29,19 +26,12 @@ const DEFAULT_PAGE_SIZE = 100
 export const useDevicesStore = defineStore('devices', () => {
   const devices = ref([])
   const numbers = ref([])
-  // FIX(P2#7, Devin Review #8): the sender dropdown in MessagePanel
-  // needs *every* SIM regardless of pagination / search filter so the
-  // user can pick any card to send SMS or dial. We keep a second
-  // unfiltered list, refreshed alongside the paginated number list.
-  const allNumbers = ref([])
+  // v5.1.1 发送卡选择器改为服务端搜索（keyword+分页），不再预取前
+  // 1000 个号码维护 allNumbers。
   const groups = ref([])
 
   const devicesTotal = ref(0)
   const numbersTotal = ref(0)
-  // FIX(P2#7, Devin Review #8): online/offline computed from
-  // devices.value would only reflect the current page, drifting from
-  // devicesTotal once there are multiple pages. Backend now returns
-  // these as global counts in the response envelope.
   const devicesOnline = ref(0)
   const devicesOffline = ref(0)
   const devicesPage = ref(1)
@@ -57,59 +47,59 @@ export const useDevicesStore = defineStore('devices', () => {
   const loading = ref(false)
 
   const uniqueGroups = computed(() => {
-    // Server-side groups list keeps the dropdown stable across pages.
-    // Always include the synthetic "all" entry.
     const seen = new Set(['all'])
     groups.value.forEach(g => { if (g) seen.add(g) })
     devices.value.forEach(d => { if (d.grp) seen.add(d.grp) })
     return Array.from(seen)
   })
 
-  // Online / offline are global filtered counts coming from the backend
-  // envelope, so the StatsGrid header satisfies online + offline = total
-  // even when the visible page only shows a subset.
   const onlineCount = computed(() => devicesOnline.value)
   const offlineCount = computed(() => devicesOffline.value)
   const selectedCount = computed(() => selectedIds.value.length)
-  // O(1) membership lookups for isSelected(), which the device table calls
-  // once per visible row on every render. Rebuilt only when the selection
-  // changes, turning the per-render cost from O(n^2) (Array.includes per
-  // row) into O(n).
   const _selectedSet = computed(() => new Set(selectedIds.value))
 
-  // FIX(P2#7): preserved as identity getters so App.vue / child components
-  // keep their existing bindings. The "filtering" already happened on the
-  // server.
+  // 服务端已过滤/分页，此处为恒等 getter（原版绑定兼容）。
   const filteredDevices = computed(() => devices.value)
   const filteredNumbers = computed(() => numbers.value)
 
-  function _detail(e, fallback) {
-    return (e && e.response && e.response.data && e.response.data.detail) || fallback
+  // 请求序号：只有最新一次 refresh 可以写状态/清 loading，
+  // 快速搜索、翻页、手动刷新并发时旧响应直接丢弃。
+  let _refreshSeq = 0
+
+  // 分页夹紧（复核 10）：删除后总页数变少、当前页越界时，按新总数
+  // 夹紧页码重取末页。如 101 台每页 100 在第 2 页删 1 台剩 100，
+  // 重取第 1 页显示 100 台，而不是停在空的第 2 页显示 0 台。
+  // 设备与号码列表各自独立夹紧。
+  async function _fetchClamped(fetchFn, page, pageSize, extra) {
+    let requested = page
+    let result = await fetchFn({ page: requested, pageSize, ...extra })
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const clamped = clampPage(requested, result.total, result.pageSize || pageSize)
+      if (clamped === requested) break
+      requested = clamped
+      result = await fetchFn({ page: requested, pageSize, ...extra })
+    }
+    // 展示页码以最后实际请求的夹紧页为准，不被后端回显的越界页带偏。
+    return { ...result, page: requested }
   }
 
   async function refresh() {
     const notice = useNoticeStore()
+    const seq = ++_refreshSeq
     loading.value = true
+    const q = searchText.value.trim()
+    const group = groupFilter.value
     try {
-      const [devPage, numPage, groupList] = await Promise.all([
-        fetchDevicesPage({
-          page: devicesPage.value,
-          pageSize: devicesPageSize.value,
-          q: searchText.value.trim(),
-          group: groupFilter.value
-        }),
-        fetchNumbersPage({
-          page: numbersPage.value,
-          pageSize: numbersPageSize.value,
-          q: searchText.value.trim(),
-          group: groupFilter.value
-        }),
-        fetchDeviceGroups()
+      const [devPage, numPage] = await Promise.all([
+        _fetchClamped(fetchDevicesPage, devicesPage.value, devicesPageSize.value, { q, group }),
+        _fetchClamped(fetchNumbersPage, numbersPage.value, numbersPageSize.value, { q, group })
       ])
+      if (seq !== _refreshSeq) return false
       devices.value = devPage.items
       devicesTotal.value = devPage.total
       devicesOnline.value = devPage.onlineCount || 0
-      devicesOffline.value = devPage.offlineCount || Math.max((devPage.total || 0) - (devPage.onlineCount || 0), 0)
+      devicesOffline.value =
+        devPage.offlineCount || Math.max((devPage.total || 0) - (devPage.onlineCount || 0), 0)
       devicesPage.value = devPage.page
       devicesPageSize.value = devPage.pageSize
       devicesPages.value = devPage.pages
@@ -120,33 +110,27 @@ export const useDevicesStore = defineStore('devices', () => {
       numbersPageSize.value = numPage.pageSize
       numbersPages.value = numPage.pages
 
-      groups.value = groupList
-
-      // FIX(P2#7, Devin Review #8): the unfiltered SIM list for the
-      // sender dropdown is fetched outside the critical Promise.all so a
-      // failure (e.g. an operator setting BMDEVICESMAXPAGESIZE below the
-      // page size we ask for, or a transient backend error) only loses
-      // the dropdown -- it doesn't blank the whole dashboard. The page
-      // size matches the backend default cap.
-      try {
-        const allNumPage = await fetchNumbersPage({ page: 1, pageSize: 1000 })
-        allNumbers.value = allNumPage.items
-      } catch {
-        // Leave the previous list in place; the dropdown still works
-        // with stale-but-non-empty data better than empty data.
+      // 分组为辅助数据：失败保留旧值并提示，不拖垮主列表，
+      // 也不冒充「无分组」。
+      const [groupResult] = await Promise.allSettled([fetchDeviceGroups()])
+      if (seq !== _refreshSeq) return false
+      if (groupResult.status === 'fulfilled') {
+        groups.value = groupResult.value
+      } else if (!(groupResult.reason && groupResult.reason.response && groupResult.reason.response.status === 401)) {
+        notice.set('分组列表获取失败，已保留上次结果', 'warn')
       }
+      return true
     } catch (e) {
+      if (seq !== _refreshSeq) return false
       if (!(e && e.response && e.response.status === 401)) {
-        notice.set('获取数据失败，请检查网络连接', 'err')
+        notice.set(apiErrorText(e, '获取数据失败，请检查网络连接'), 'err')
       }
+      return false
     } finally {
-      loading.value = false
+      if (seq === _refreshSeq) loading.value = false
     }
   }
 
-  // FIX(P2#7): when the user types in the search box or changes the
-  // group dropdown we reset to page 1 and refetch. A 250ms debounce on
-  // searchText keeps us from hammering the backend on every keystroke.
   let _searchDebounce = null
   watch(searchText, () => {
     if (_searchDebounce) clearTimeout(_searchDebounce)
@@ -157,9 +141,6 @@ export const useDevicesStore = defineStore('devices', () => {
     }, 250)
   })
   watch(groupFilter, () => {
-    // FIX(P2#7, Devin Review #8): also reset numbersPage so a group
-    // change while on numbers page >1 doesn't request an out-of-range
-    // page (now that /api/numbers honours the group filter).
     devicesPage.value = 1
     numbersPage.value = 1
     refresh()
@@ -179,29 +160,45 @@ export const useDevicesStore = defineStore('devices', () => {
     refresh()
   }
 
+  // 返回是否成功选中；达上限明确拦截并提示，不静默超限等后端 400。
   function toggleSelect(id) {
+    const notice = useNoticeStore()
     const idx = selectedIds.value.indexOf(id)
     if (idx > -1) {
       selectedIds.value.splice(idx, 1)
-    } else {
-      selectedIds.value.push(id)
+      return true
     }
+    if (selectedIds.value.length >= BATCH_MAX) {
+      notice.set(`单次批量操作最多 ${BATCH_MAX} 台，已达上限，请先取消部分选择`, 'warn')
+      return false
+    }
+    selectedIds.value.push(id)
+    return true
   }
 
+  // 全选与批量上限 64 共存（复核界面容量）：每页 100 台时首点选满
+  // 64 台，再点取消本页已选的 64 台（旧逻辑因本页未全选而永远加选、
+  // 无法取消）。规则见 utils/v511.js planToggleSelectAll，有测试覆盖。
   function toggleSelectAll() {
-    // FIX(P2#7): "select all" now means the current page only. With
-    // server-side pagination we don't have IDs for off-page rows, and
-    // even if we did, asking the user to confirm a destructive batch
-    // action against thousands of unseen devices is hostile UX.
-    const list = devices.value
-    const allSelected = list.length > 0 && list.every(d => selectedIds.value.includes(d.id))
-    if (allSelected) {
-      const visible = new Set(list.map(d => d.id))
-      selectedIds.value = selectedIds.value.filter(id => !visible.has(id))
-    } else {
-      const merged = new Set(selectedIds.value)
-      list.forEach(d => merged.add(d.id))
-      selectedIds.value = Array.from(merged)
+    const notice = useNoticeStore()
+    const plan = planToggleSelectAll(
+      selectedIds.value,
+      devices.value.map(d => d.id),
+      BATCH_MAX
+    )
+    selectedIds.value = plan.selectedIds
+    if (plan.action === 'deselect-visible' && plan.removed > 0) {
+      notice.set(`已取消本页已选 ${plan.removed} 台`, 'info')
+    } else if (plan.action === 'blocked') {
+      notice.set(
+        `单次批量操作最多 ${BATCH_MAX} 台且已达上限，本页无已选可取消，请先取消其他页选择`,
+        'warn'
+      )
+    } else if (plan.skipped > 0) {
+      notice.set(
+        `单次批量操作最多 ${BATCH_MAX} 台，已选中 ${plan.selectedIds.length} 台，另有 ${plan.skipped} 台未选中；再次点击全选可取消本页已选`,
+        'warn'
+      )
     }
   }
 
@@ -213,63 +210,123 @@ export const useDevicesStore = defineStore('devices', () => {
     selectedIds.value = []
   }
 
+  function _assertOk(response, fallback) {
+    const data = (response && response.data) || {}
+    if (data.ok === false) {
+      throw new Error(data.detail || data.error || fallback)
+    }
+    return data
+  }
+
   async function rename(device, alias) {
     const notice = useNoticeStore()
     try {
-      await setDeviceAlias(device.id, alias)
+      _assertOk(await setDeviceAlias(device.id, alias), '更新别名失败')
       notice.set('已更新别名', 'ok')
       await refresh()
+      return true
     } catch (e) {
-      notice.set(_detail(e, '更新失败'), 'err')
+      notice.set(apiErrorText(e, '更新别名失败'), 'err')
+      return false
     }
   }
 
   async function regroup(device, group) {
     const notice = useNoticeStore()
     try {
-      await setDeviceGroup(device.id, group)
+      _assertOk(await setDeviceGroup(device.id, group), '更新分组失败')
       notice.set('已更新分组', 'ok')
       await refresh()
+      return true
     } catch (e) {
-      notice.set(_detail(e, '更新失败'), 'err')
+      notice.set(apiErrorText(e, '更新分组失败'), 'err')
+      return false
     }
   }
 
+  let _deleteBusy = false
   async function deleteOne(device) {
     const notice = useNoticeStore()
+    if (_deleteBusy) return false
+    _deleteBusy = true
     loading.value = true
     try {
-      await deleteDeviceById(device.id)
+      _assertOk(await deleteDeviceById(device.id), '删除失败')
+      selectedIds.value = selectedIds.value.filter(id => id !== device.id)
       notice.set('已删除', 'ok')
       await refresh()
+      return true
     } catch (e) {
-      notice.set(_detail(e, '删除失败'), 'err')
+      notice.set(apiErrorText(e, '删除失败'), 'err')
+      return false
     } finally {
+      _deleteBusy = false
       loading.value = false
     }
   }
 
-  async function batchDeleteSelected() {
+  // ids 为确认弹窗快照（确认集=执行集）；缺省用当前选择。
+  // 返回逐台 results（失败返回 null），供调用方保留明细。
+  let _batchDeleteBusy = false
+  async function batchDeleteSelected(ids) {
     const notice = useNoticeStore()
-    const total = selectedCount.value
+    if (_batchDeleteBusy) return null
+    const targetIds = Array.from(new Set(ids && ids.length ? ids : selectedIds.value))
+    if (!targetIds.length) {
+      notice.set('请先勾选设备', 'err')
+      return null
+    }
+    if (targetIds.length > BATCH_MAX) {
+      notice.set(`单次批量删除最多 ${BATCH_MAX} 台，当前选择 ${targetIds.length} 台`, 'err')
+      return null
+    }
+    _batchDeleteBusy = true
     loading.value = true
     try {
-      const response = await batchDeleteDevices(selectedIds.value)
-      const deleted = response.data && response.data.deleted ? response.data.deleted : 0
-      notice.set(`删除完成：${deleted}/${total}`, deleted ? 'ok' : 'warn')
-      selectedIds.value = []
+      const response = await batchDeleteDevices(targetIds)
+      const data = (response && response.data) || {}
+      const results = Array.isArray(data.results) ? data.results : []
+      const deletedIds = new Set(results.filter(r => r.ok).map(r => r.id))
+      const failed = results.filter(r => !r.ok)
+      // 只清已删台；失败台保留选择，方便核对/重试。
+      selectedIds.value = selectedIds.value.filter(id => !deletedIds.has(id))
+      const deleted = typeof data.deleted === 'number' ? data.deleted : deletedIds.size
+      if (failed.length) {
+        const detail = failed
+          .map(r => `#${r.id}${r.ip ? ' ' + r.ip : ''} ${r.error || '删除失败'}`)
+          .join('；')
+        notice.set(`删除完成：${deleted}/${targetIds.length}，失败 ${failed.length} 台：${detail}`, 'warn')
+      } else {
+        notice.set(`删除完成：${deleted}/${targetIds.length}`, deleted ? 'ok' : 'warn')
+      }
       await refresh()
+      return results
     } catch (e) {
-      notice.set(_detail(e, e.message || '删除失败'), 'err')
+      // 整批被拒/网络失败：选择保留，不假装已删。
+      notice.set(apiErrorText(e, '删除失败'), 'err')
+      return null
     } finally {
+      _batchDeleteBusy = false
       loading.value = false
     }
+  }
+
+  // 会话失效/登出时清全部登录后数据（含 online/groups，修陈旧残留）。
+  function reset() {
+    _refreshSeq++
+    devices.value = []; numbers.value = []; groups.value = []
+    devicesTotal.value = 0; numbersTotal.value = 0
+    devicesOnline.value = 0; devicesOffline.value = 0
+    devicesPage.value = 1; numbersPage.value = 1
+    devicesPages.value = 0; numbersPages.value = 0
+    searchText.value = ''; groupFilter.value = 'all'
+    selectedIds.value = []; loading.value = false
   }
 
   return {
+    reset,
     devices,
     numbers,
-    allNumbers,
     devicesTotal,
     numbersTotal,
     devicesPage,

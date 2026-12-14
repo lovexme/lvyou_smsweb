@@ -1,0 +1,441 @@
+//! 配置加载：环境变量优先，其次 `BMCONFIG` 指向的配置文件。
+//!
+//! 变量名与原版 `backend/config.py` 对齐（BMUIUSER/BMUIPASS/BMDB/BMSTATIC/
+//! BMTOKENTTL/BMAUTHCOOKIE/BMCSRFCOOKIE/BMCOOKIESECURE/BMCOOKIESAMESITE），
+//! 端口沿用原版 start.sh 的 `SERVER_PORT`（默认 8000）。
+//!
+//! 密码特殊字符安全（原版 P0-4）：配置文件由本进程按 `KEY=VALUE` 逐行字面
+//! 解析——不经 shell `source`、不经 sed/awk 模板替换，值中的 `$`、引号、
+//! `&`、`|`、`;`、`#`、反引号等一律按字面保留，永不执行、永不展开。
+//! 环境变量同理直接读取。因此强口令含任意特殊字符都不会注入或被改义。
+//! 唯一限制：值不能含换行（逐行格式），含换行的口令请走环境变量。
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+
+#[derive(Clone)]
+pub struct Config {
+    pub ui_user: String,
+    /// 明文口令仅在首次初始化时用于生成 argon2 哈希并落库；之后以 DB 中
+    /// 的哈希为准（改密真正生效，见 auth/db 模块说明）。进程内不长期保存
+    /// 之外的用途，日志永不打印。
+    pub ui_pass: String,
+    pub db_path: PathBuf,
+    /// BMSTATIC 外部静态目录覆盖；None=用二进制内嵌前端（阶段3）。
+    pub static_dir: Option<PathBuf>,
+    pub token_ttl_seconds: i64,
+    pub auth_cookie_name: String,
+    pub csrf_cookie_name: String,
+    pub cookie_secure: bool,
+    pub cookie_samesite: String,
+    pub port: u16,
+    /// 仅本地开发显式放行默认口令（原版同名开关）。默认 false。
+    pub insecure_default_password: bool,
+    /// 阶段1：仅开发/mock 放行回环设备地址（BMDEVALLOWLOOPBACK=1），生产默认关。
+    pub dev_allow_loopback: bool,
+    /// 阶段1：/ctrl 单请求超时毫秒（BMCTRLTIMEOUTMS，默认 8000）。
+    pub ctrl_timeout_ms: u64,
+    /// 阶段2 D路：/metrics Bearer token（BMMETRICS_TOKEN，原版同名）。
+    /// 默认空 = metrics 关闭（404）；非空才启用。建议 ≥32 字符随机串，
+    /// 经 env/配置文件传入，永不进日志/argv。Debug 输出已脱敏（见下）。
+    pub metrics_token: String,
+    /// v1.2 A路：设备推送接收密钥（BMPUSHSECRET）。空 = 推送接收
+    /// 禁用（接收端点 404，与未部署无异）；建议 ≥32 字符随机串。
+    /// 设备经 X-Push-Secret / Authorization: Bearer 头或路径
+    /// /api/push/{secret} 携带（路径形态有日志泄漏风险，见 push.rs）。
+    /// 永不进日志/argv/API 响应，Debug 已脱敏。
+    pub push_secret: String,
+    /// v1.2 A路：心跳在线窗口秒（BMHEARTBEATWINDOWSECS，默认 300，
+    /// 必须正整数）。998/100 心跳 touch lastSeen；在线派生融合
+    /// 说明见 devices::ONLINE_WINDOW_SECS 与 push status 暴露。
+    pub heartbeat_window_secs: i64,
+    /// v1.2 A路：推送事件保留天数（BMPUSHRETENTIONDAYS，默认 90；
+    /// 0 = 不自动清理，仅配置登记）。>0 时启动清理过期
+    /// push_events/sms_inbox（lib.rs AppState::new）。
+    pub push_retention_days: i64,
+}
+
+/// 手写 Debug：ui_pass / metrics_token 只报是否已设置，防日志误打明文
+/// （derive(Debug) 会把口令与 token 原样输出，阶段2 安全审查修复）。
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("ui_user", &self.ui_user)
+            .field(
+                "ui_pass",
+                &if self.ui_pass.is_empty() {
+                    "<unset>"
+                } else {
+                    "***"
+                },
+            )
+            .field("db_path", &self.db_path)
+            .field("static_dir", &self.static_dir)
+            .field("token_ttl_seconds", &self.token_ttl_seconds)
+            .field("auth_cookie_name", &self.auth_cookie_name)
+            .field("csrf_cookie_name", &self.csrf_cookie_name)
+            .field("cookie_secure", &self.cookie_secure)
+            .field("cookie_samesite", &self.cookie_samesite)
+            .field("port", &self.port)
+            .field("insecure_default_password", &self.insecure_default_password)
+            .field("dev_allow_loopback", &self.dev_allow_loopback)
+            .field("ctrl_timeout_ms", &self.ctrl_timeout_ms)
+            .field(
+                "metrics_token",
+                &if self.metrics_token.is_empty() {
+                    "<unset>"
+                } else {
+                    "***"
+                },
+            )
+            .field(
+                "push_secret",
+                &if self.push_secret.is_empty() {
+                    "<unset>"
+                } else {
+                    "***"
+                },
+            )
+            .field("heartbeat_window_secs", &self.heartbeat_window_secs)
+            .field("push_retention_days", &self.push_retention_days)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub struct ConfigError(pub String);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for ConfigError {}
+
+/// 已知占位/模板值判定（v5.2.1 P1-17）：env.example 旧占位
+/// `CHANGE_ME_STRONG_PASSWORD`、README 的 `<强口令>` 等照抄未改
+/// 即已知口令，必须拒绝启动而不是当真口令用。判定口径：
+/// - 归一化（小写、去非字母数字）后命中已知占位词表；
+/// - 整体为 `<...>` / `{{...}}` / `${...}` 模板形态。
+/// 真强口令含特殊字符不受影响（词表为完整归一化等值匹配，
+/// 不是子串匹配，如 `ChangeMe!2026#x` 归一化后不等于词表项）。
+pub fn is_placeholder_secret(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() {
+        return false;
+    }
+    if (v.starts_with('<') && v.ends_with('>') && v.len() > 2)
+        || (v.starts_with("{{") && v.ends_with("}}"))
+        || (v.starts_with("${") && v.ends_with('}'))
+    {
+        return true;
+    }
+    let normalized: String = v
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "changemestrongpassword"
+            | "changemepassword"
+            | "changeme"
+            | "replaceme"
+            | "replacewithstrongpassword"
+            | "yourpassword"
+            | "yourstrongpassword"
+            | "strongpassword"
+            | "placeholder"
+            | "placeholderpassword"
+    )
+}
+
+fn truthy(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// 解析 `KEY=VALUE` 配置文件文本。字面解析：不展开变量、不执行命令、
+/// 不处理转义；`#` 仅在行首（去空白后）作注释，值内 `#` 保留；
+/// 值两侧成对的单/双引号会被剥掉一层（便于与 env 文件习惯兼容），
+/// 引号内内容仍按字面保留。
+pub fn parse_config_text(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let mut value = value.trim().to_string();
+        if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value = value[1..value.len() - 1].to_string();
+        }
+        map.insert(key, value);
+    }
+    map
+}
+
+impl Config {
+    /// 从键值表构建（便于测试注入）。缺省值对齐原版 config.py。
+    pub fn from_map(map: &HashMap<String, String>) -> Result<Self, ConfigError> {
+        let get = |k: &str| map.get(k).cloned();
+        let ui_user = get("BMUIUSER").unwrap_or_else(|| "admin".to_string());
+        // 与原版刻意偏离（P0-2）：原版 BMUIPASS 缺省为 "admin" 且启动校验
+        // 对 "admin" 只警告不拒绝；这里缺省为空，validate() 明确拒绝启动。
+        let ui_pass = get("BMUIPASS").unwrap_or_default();
+        let token_ttl_seconds: i64 = match get("BMTOKENTTL") {
+            Some(v) => v
+                .trim()
+                .parse()
+                .map_err(|_| ConfigError(format!("BMTOKENTTL 不是合法整数: {v:?}")))?,
+            None => 2 * 60 * 60,
+        };
+        if token_ttl_seconds <= 0 {
+            return Err(ConfigError("BMTOKENTTL 必须为正整数（秒）".to_string()));
+        }
+        let port: u16 = match get("SERVER_PORT").or_else(|| get("BMPORT")) {
+            Some(v) => v
+                .trim()
+                .parse()
+                .map_err(|_| ConfigError(format!("SERVER_PORT 不是合法端口: {v:?}")))?,
+            None => 8000,
+        };
+        let mut cookie_samesite = get("BMCOOKIESAMESITE")
+            .unwrap_or_else(|| "lax".to_string())
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(cookie_samesite.as_str(), "lax" | "strict" | "none") {
+            cookie_samesite = "lax".to_string();
+        }
+        let cfg = Config {
+            ui_user,
+            ui_pass,
+            db_path: PathBuf::from(
+                get("BMDB").unwrap_or_else(|| "/opt/board-manager/data/data.db".to_string()),
+            ),
+            static_dir: get("BMSTATIC")
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from),
+            token_ttl_seconds,
+            auth_cookie_name: get("BMAUTHCOOKIE").unwrap_or_else(|| "board_mgr_auth".to_string()),
+            csrf_cookie_name: get("BMCSRFCOOKIE").unwrap_or_else(|| "board_mgr_csrf".to_string()),
+            cookie_secure: get("BMCOOKIESECURE").map(|v| truthy(&v)).unwrap_or(false),
+            cookie_samesite,
+            port,
+            insecure_default_password: get("BMINSECURE_DEFAULT_PASSWORD")
+                .map(|v| truthy(&v))
+                .unwrap_or(false),
+            dev_allow_loopback: get("BMDEVALLOWLOOPBACK")
+                .map(|v| truthy(&v))
+                .unwrap_or(false),
+            ctrl_timeout_ms: match get("BMCTRLTIMEOUTMS") {
+                Some(v) => v
+                    .trim()
+                    .parse()
+                    .map_err(|_| ConfigError(format!("BMCTRLTIMEOUTMS 不是合法整数: {v:?}")))?,
+                None => 8000,
+            },
+            // 两端空白剥除（env 文件习惯）；纯空白视为未设置=关闭。
+            metrics_token: get("BMMETRICS_TOKEN")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default(),
+            // 同 metrics_token：剥两端空白，纯空白=未设置=推送禁用。
+            push_secret: get("BMPUSHSECRET")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default(),
+            heartbeat_window_secs: match get("BMHEARTBEATWINDOWSECS") {
+                Some(v) if !v.trim().is_empty() => {
+                    let n: i64 = v.trim().parse().map_err(|_| {
+                        ConfigError(format!("BMHEARTBEATWINDOWSECS 不是合法整数: {v:?}"))
+                    })?;
+                    if n <= 0 {
+                        return Err(ConfigError(
+                            "BMHEARTBEATWINDOWSECS 必须为正整数（秒）".to_string(),
+                        ));
+                    }
+                    n
+                }
+                _ => 300,
+            },
+            push_retention_days: match get("BMPUSHRETENTIONDAYS") {
+                Some(v) if !v.trim().is_empty() => {
+                    let n: i64 = v.trim().parse().map_err(|_| {
+                        ConfigError(format!("BMPUSHRETENTIONDAYS 不是合法整数: {v:?}"))
+                    })?;
+                    if n < 0 {
+                        return Err(ConfigError(
+                            "BMPUSHRETENTIONDAYS 必须为非负整数（天，0=不自动清理）".to_string(),
+                        ));
+                    }
+                    n
+                }
+                _ => 90,
+            },
+        };
+        cfg.validate_cookie()?;
+        // P1-17：推送/metrics 密钥同理拒绝已知占位值——照抄模板
+        // 占位启用等于用公开已知密钥。空值仍为禁用（合法）。
+        // 本地开发显式放行开关与初始口令共用。
+        if !cfg.insecure_default_password {
+            if is_placeholder_secret(&cfg.push_secret) {
+                return Err(ConfigError(
+                    "拒绝启动：BMPUSHSECRET 为已知占位值。请设 >=32 字符强随机串，或留空禁用推送接收。"
+                        .to_string(),
+                ));
+            }
+            if is_placeholder_secret(&cfg.metrics_token) {
+                return Err(ConfigError(
+                    "拒绝启动：BMMETRICS_TOKEN 为已知占位值。请设 >=32 字符强随机串，或留空关闭 /metrics。"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(cfg)
+    }
+
+    fn validate_cookie(&self) -> Result<(), ConfigError> {
+        if self.cookie_samesite == "none" && !self.cookie_secure {
+            return Err(ConfigError(
+                "BMCOOKIESAMESITE=none 需要 BMCOOKIESECURE=1；浏览器会拒绝明文 HTTP 下的 SameSite=None cookie"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 首次初始化（DB 中尚无口令哈希）时校验初始口令：
+    /// 未设置、为默认口令 `admin`、或为已知占位值（P1-17，如旧
+    /// env.example 的 CHANGE_ME_STRONG_PASSWORD 照抄未改）一律
+    /// 拒绝启动，除非显式 BMINSECURE_DEFAULT_PASSWORD=1（仅本地
+    /// 开发）。DB 已有哈希时不调用此校验——改密后的哈希才是事实
+    /// 源，旧 env 不再覆盖。
+    pub fn validate_initial_password(&self) -> Result<(), ConfigError> {
+        if self.insecure_default_password {
+            return Ok(());
+        }
+        if self.ui_pass.is_empty() {
+            return Err(ConfigError(
+                "拒绝启动：未设置 BMUIPASS。首次运行必须设置非默认强口令，例如 BMUIPASS=<强口令>（含特殊字符可直接写入 env 或 BMCONFIG 配置文件，不会被 shell 执行）。仅本地开发可设 BMINSECURE_DEFAULT_PASSWORD=1 放行。"
+                    .to_string(),
+            ));
+        }
+        if is_placeholder_secret(&self.ui_pass) {
+            return Err(ConfigError(
+                "拒绝启动：BMUIPASS 为已知占位值（模板占位照抄未改等于公开已知口令）。请设置你自己的非默认强口令后重试；仅本地开发可设 BMINSECURE_DEFAULT_PASSWORD=1 放行。"
+                    .to_string(),
+            ));
+        }
+        if self.ui_pass == "admin" {
+            return Err(ConfigError(
+                "拒绝启动：BMUIPASS 为默认口令 'admin'（admin/admin）。请设置非默认强口令后重试；仅本地开发可设 BMINSECURE_DEFAULT_PASSWORD=1 放行。"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 真实加载：先读 BMCONFIG 文件（若设置），再以环境变量覆盖。
+    pub fn load() -> Result<Self, ConfigError> {
+        let mut map = HashMap::new();
+        if let Ok(path) = std::env::var("BMCONFIG") {
+            if !path.trim().is_empty() {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| ConfigError(format!("读取 BMCONFIG 配置文件 {path} 失败: {e}")))?;
+                map = parse_config_text(&text);
+            }
+        }
+        for (k, v) in std::env::vars() {
+            map.insert(k, v);
+        }
+        Self::from_map(&map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_with(pass: &str) -> Config {
+        let mut map = HashMap::new();
+        map.insert("BMUIPASS".to_string(), pass.to_string());
+        Config::from_map(&map).expect("from_map 应成功（口令校验在 validate_initial_password）")
+    }
+
+    #[test]
+    fn placeholder_password_rejected() {
+        // P1-17：旧 env.example 占位照抄、大小写/分隔符变体、
+        // README 模板形态都必须拒绝。
+        for pass in [
+            "CHANGE_ME_STRONG_PASSWORD",
+            "change_me_strong_password",
+            "Change-Me-Strong-Password",
+            "CHANGE_ME",
+            "changeme",
+            "<强口令>",
+            "{{UIPASS}}",
+            "${BMUIPASS}",
+            "your_strong_password",
+        ] {
+            let cfg = cfg_with(pass);
+            assert!(
+                cfg.validate_initial_password().is_err(),
+                "占位口令应被拒绝: {pass}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_and_admin_still_rejected() {
+        assert!(cfg_with("").validate_initial_password().is_err());
+        assert!(cfg_with("admin").validate_initial_password().is_err());
+    }
+
+    #[test]
+    fn real_passwords_accepted() {
+        // 含占位词子串但非等值的真口令不得误杀。
+        for pass in ["Str0ng!pass", "ChangeMe!2026#x", "a$b\"';rm -rf / #&| `id`"] {
+            assert!(
+                cfg_with(pass).validate_initial_password().is_ok(),
+                "真口令应放行: {pass}"
+            );
+        }
+    }
+
+    #[test]
+    fn placeholder_push_and_metrics_secret_rejected() {
+        for key in ["BMPUSHSECRET", "BMMETRICS_TOKEN"] {
+            let mut map = HashMap::new();
+            map.insert("BMUIPASS".to_string(), "Str0ng!pass".to_string());
+            map.insert(key.to_string(), "CHANGE_ME_STRONG_PASSWORD".to_string());
+            assert!(Config::from_map(&map).is_err(), "{key} 占位应拒绝");
+            // 空值 = 禁用，合法。
+            map.insert(key.to_string(), String::new());
+            assert!(Config::from_map(&map).is_ok(), "{key} 空值应放行");
+        }
+    }
+
+    #[test]
+    fn insecure_dev_flag_bypasses_placeholder() {
+        let mut map = HashMap::new();
+        map.insert(
+            "BMUIPASS".to_string(),
+            "CHANGE_ME_STRONG_PASSWORD".to_string(),
+        );
+        map.insert("BMINSECURE_DEFAULT_PASSWORD".to_string(), "1".to_string());
+        let cfg = Config::from_map(&map).expect("dev 放行开关下 from_map 应成功");
+        assert!(cfg.validate_initial_password().is_ok());
+    }
+}

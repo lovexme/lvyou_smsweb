@@ -1,10 +1,24 @@
 <script setup>
-import { onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { onMounted, watch } from 'vue'
+import { storeToRefs } from 'pinia'
+import NoticeBar from './components/NoticeBar.vue'
+import ConfirmModal from './components/ConfirmModal.vue'
+import PromptModal from './components/PromptModal.vue'
+import { useAuthStore } from './stores'
 import { useTheme } from './composables/useTheme'
+import { useDetail } from './composables/useDetail'
 
-const router = useRouter()
 const { loadTheme } = useTheme()
+const authStore = useAuthStore()
+const { status } = storeToRefs(authStore)
+const { closeDetailModal } = useDetail()
+
+// F1/F2：会话失效时关掉详情弹窗并清其数据（设备/WiFi/stat/card/
+// http-log 不残留到下一次登录）；NoticeBar/Confirm/Prompt 挂 App 根，
+// 任意页面（含登录/设置/号码页）的提示与确认框都可见可用。
+watch(status, next => {
+  if (next === 'guest') closeDetailModal()
+})
 
 onMounted(() => {
   loadTheme()
@@ -13,11 +27,14 @@ onMounted(() => {
 
 <template>
   <div class="app">
+    <NoticeBar />
     <router-view v-slot="{ Component }">
       <transition name="fade" mode="out-in">
         <component :is="Component" />
       </transition>
     </router-view>
+    <ConfirmModal />
+    <PromptModal />
   </div>
 </template>
 
