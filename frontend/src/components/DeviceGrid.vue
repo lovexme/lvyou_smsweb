@@ -26,6 +26,13 @@ const { showDetail } = useDetail()
 const dragDevice = ref(null)
 const dragOverId = ref(null)
 
+function simStatusText(sim) {
+  const st = (sim?.status || '').toLowerCase()
+  if (!st || st === 'nosim' || st === 'no_sim' || st === 'absent') return '无卡'
+  if (st.includes('pin')) return 'PIN 锁定'
+  if (st.includes('search') || st.includes('register')) return '搜网中'
+  return sim.status
+}
 function sourceLabel(d) {
   const m = { heartbeat: ' · 心跳', probe: ' · 探活', scan: ' · 扫描' }
   return m[d.lastSeenSource] || ''
@@ -131,12 +138,12 @@ function handleDrop(e, targetDevice) {
           <template v-for="slot in [1, 2]" :key="slot">
             <div v-if="d.sims['sim'+slot]" class="sim-item">
               <span class="sim-label">SIM{{ slot }}</span>
-              <span class="sim-num">{{ d.sims['sim'+slot].number || '—' }}</span>
-              <span class="sim-op">{{ d.sims['sim'+slot].operator || '—' }}</span>
+              <span class="sim-num">{{ d.sims['sim'+slot].number || simStatusText(d.sims['sim'+slot]) }}</span>
+              <span v-if="d.sims['sim'+slot].number" class="sim-op">{{ d.sims['sim'+slot].operator || '—' }}</span>
               <span v-if="d.sims['sim'+slot].signal > 0" class="sim-signal">{{ d.sims['sim'+slot].signal }}%</span>
               <span v-if="d.status === 'online' && d.sims['sim'+slot].available && d.sims['sim'+slot].number" class="sim-quick">
-                <button type="button" @click="emit('compose', d, slot, 'sms')">短信</button>
-                <button type="button" @click="emit('compose', d, slot, 'dial')">拨号</button>
+                <button type="button" :aria-label="`用 ${d.ip} SIM${slot} ${d.sims['sim'+slot].number} 发短信`" @click="emit('compose', d, slot, 'sms')">短信</button>
+                <button type="button" :aria-label="`用 ${d.ip} SIM${slot} ${d.sims['sim'+slot].number} 拨号`" @click="emit('compose', d, slot, 'dial')">拨号</button>
               </span>
             </div>
           </template>
@@ -164,9 +171,9 @@ function handleDrop(e, targetDevice) {
 
       <div class="card-ops">
         <button class="card-op-btn" @click="pingOne(d)" title="探活（成功刷新在线状态）">探活</button>
-        <button class="card-op-btn danger" :disabled="restartBusy" @click="restartOne(d)" title="重启整机（需确认）">重启</button>
-        <button type="button" class="card-op-btn danger" :disabled="restartBusy" @click="slotRestartOne(d, 1)" title="重启 SIM1 卡槽（需确认）">卡1重启</button>
-        <button type="button" class="card-op-btn danger" :disabled="restartBusy" @click="slotRestartOne(d, 2)" title="重启 SIM2 卡槽（需确认）">卡2重启</button>
+        <button class="card-op-btn danger" :disabled="restartBusy || d.status !== 'online'" :title="d.status !== 'online' ? '设备离线，无法重启' : '重启整机（需确认）'" @click="restartOne(d)">重启</button>
+        <button type="button" class="card-op-btn danger" :disabled="restartBusy || d.status !== 'online'" @click="slotRestartOne(d, 1)" title="重启 SIM1 卡槽（需确认）">卡1重启</button>
+        <button type="button" class="card-op-btn danger" :disabled="restartBusy || d.status !== 'online'" @click="slotRestartOne(d, 2)" title="重启 SIM2 卡槽（需确认）">卡2重启</button>
       </div>
 
       <div class="drag-hint" v-if="dragOverId === d.id">

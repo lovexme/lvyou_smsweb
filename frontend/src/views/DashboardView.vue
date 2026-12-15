@@ -331,6 +331,10 @@ const controls = ref(null)
 const otaGuide = ref(false)
 
 async function chooseSim(device, slot, mode) {
+  if (sending.value || dialing.value || hangingUp.value) {
+    useNoticeStore().set('正在发送或通话中，请先完成或挂机再切换卡号', 'warn')
+    return
+  }
   const sim = device.sims?.['sim' + slot]
   if (!sim?.number || !sim.available || device.status !== 'online') return
   const key = device.id + '|' + slot
@@ -519,6 +523,7 @@ useKeyboardShortcuts(shortcuts)
 
 onMounted(async () => {
   const { compose, focus } = router.currentRoute.value.query
+  if (compose || focus) router.replace({ query: {} })
   if (compose === 'sms' || compose === 'dial') {
     commMode.value = compose
     layout.collapsed = false
