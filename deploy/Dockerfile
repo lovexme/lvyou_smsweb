@@ -30,8 +30,9 @@ COPY src/ ./src/
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 # --locked 锁依赖；--bin 只构建主程序，不把 mock-device 打进镜像。
 # BuildKit cache mount 缓存 registry 与 target（需 BuildKit，现代默认开）。
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
+ARG TARGETARCH
+RUN --mount=type=cache,id=lvyou-cargo-registry-$TARGETARCH,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=lvyou-cargo-target-$TARGETARCH,target=/build/target \
     cargo build --release --locked --bin lvyou-smsweb-rust \
  && cp target/release/lvyou-smsweb-rust /tmp/lvyou-smsweb-rust \
  && strip /tmp/lvyou-smsweb-rust
