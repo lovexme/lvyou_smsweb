@@ -8,7 +8,7 @@
 :root.light-theme {
   --primary:#007b5c; --primary-dark:#00664e; --primary-glow:#dff5ec;
   --success:#078061; --warning:#a85b05; --danger:#c34c3d;
-  --bg-dark:#f3f7f6; --bg-card:#fff; --bg-input:#f5f8f7; --bg-card-hover:#edf6f2;
+  --bg-dark:#f3f7f6; --bg-surface:#eef4f2; --bg-card:#fff; --bg-input:#f5f8f7; --bg-card-hover:#edf6f2;
   --border:#dfe9e5; --border-light:#cdded7; --text-primary:#193531;
   --text-secondary:#425f59; --text-muted:#637972;
 }
@@ -59,7 +59,7 @@
 .density-row { margin-left:auto }
 .outside-count { color:var(--warning); font-size:13px }
 .dashboard .tab-bar { margin-bottom:12px }
-.dashboard .cards-grid { gap:12px; grid-template-columns:repeat(auto-fill,minmax(min(335px,100%),1fr)) }
+.dashboard .cards-grid { gap:12px; grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr)) }
 .dashboard .device-card { min-width:0; background:var(--bg-card); border:1px solid var(--border-light) }
 .dashboard .device-card.selected { border-color:var(--primary); box-shadow:0 0 0 2px var(--primary-glow) }
 .dashboard .card-header { gap:8px; padding:9px 13px; flex-wrap:wrap }
@@ -75,6 +75,7 @@
 .dashboard .device-meta { gap:6px;flex-wrap:wrap;overflow-wrap:anywhere }
 .dashboard .card-op-btn { min-height:34px }
 .cards-grid.compact .card-body,.cards-grid.compact .card-header { padding:6px 10px }
+.cards-grid:not(.detailed) .sim-op { display:none }
 .cards-grid.compact .device-mac,.cards-grid.compact .sim-signal,.cards-grid.compact .sim-op { display:none }
 .cards-grid.compact .device-name,.cards-grid.compact .device-ip { display:inline-block;max-width:100%;vertical-align:middle;margin:0 10px 0 0 }
 .cards-grid.compact .sims-info { margin:5px 0; padding:2px 6px }
@@ -88,6 +89,12 @@
 .side-links { margin-top:12px; border-top:1px solid #ffffff29; padding-top:12px }
 .side-links a { font-size:13px;padding-left:46px }
 .modern { padding-left:194px }
+@media(max-width:1100px) and (min-width:781px) {
+  .modern { padding-left:64px }
+  .workspace-nav { width:64px; padding:18px 8px }
+  .workspace-nav strong,.workspace-nav a span,.side-links { display:none }
+  .workspace-nav a { justify-content:center; padding:11px 0 }
+}
 .modern .header-nav { display:none }
 .modern .page-shell { max-width:1580px }
 .modern .header-left { margin-right:auto }
