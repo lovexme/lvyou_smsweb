@@ -188,7 +188,8 @@ async fn disabled_when_no_secret_404() {
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["enabled"], false);
     assert_eq!(v["secret_configured"], false);
-    assert_eq!(v["heartbeat_window_secs"], 300);
+    // v5.4.2：默认窗口由 300 调为 2700（45 分钟），配合 40 分钟探活间隔。
+    assert_eq!(v["heartbeat_window_secs"], 2700);
     assert_eq!(v["retention_days"], 90);
 }
 

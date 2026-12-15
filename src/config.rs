@@ -46,14 +46,19 @@ pub struct Config {
     /// /api/push/{secret} 携带（路径形态有日志泄漏风险，见 push.rs）。
     /// 永不进日志/argv/API 响应，Debug 已脱敏。
     pub push_secret: String,
-    /// v1.2 A路：心跳在线窗口秒（BMHEARTBEATWINDOWSECS，默认 300，
+    /// v1.2 A路：心跳在线窗口秒（BMHEARTBEATWINDOWSECS，默认 2700 = 45 分钟，
     /// 必须正整数）。998/100 心跳 touch lastSeen；在线派生融合
     /// 说明见 devices::ONLINE_WINDOW_SECS 与 push status 暴露。
+    /// v5.4.2 起默认由 300 调为 2700：探活间隔改为 40 分钟后，窗口必须
+    /// 大于间隔（否则设备会在两次探活之间反复掉线）；2700 = 2400 + 300，
+    /// 漏一次探活仍在线，连续漏两次才判离线。
     pub heartbeat_window_secs: i64,
-    /// v5.4.1：后台定时探活间隔秒（BMPROBEINTERVALSECS，默认 120；
+    /// v5.4.1：后台定时探活间隔秒（BMPROBEINTERVALSECS，默认 2400 = 40 分钟；
     /// 0 = 关闭探活）。Rust 版在线状态由 lastSeen 派生，但设备是被动
     /// HTTP 服务、不会自己上报，若不探活则超过 BMHEARTBEATWINDOWSECS
     /// 后全部误判离线。探活成功即 touch lastSeen（source=probe）。
+    /// 约束：本值必须 < heartbeat_window_secs，否则设备会在两次探活之间
+    /// 反复 online/offline（启动时会检查并告警）。
     pub probe_interval_secs: i64,
     /// v1.2 A路：推送事件保留天数（BMPUSHRETENTIONDAYS，默认 90；
     /// 0 = 不自动清理，仅配置登记）。>0 时启动清理过期
@@ -274,7 +279,7 @@ impl Config {
                     }
                     n
                 }
-                _ => 300,
+                _ => 2700,
             },
             probe_interval_secs: match get("BMPROBEINTERVALSECS") {
                 Some(v) if !v.trim().is_empty() => {
@@ -288,7 +293,7 @@ impl Config {
                     }
                     n
                 }
-                _ => 120,
+                _ => 2400,
             },
             push_retention_days: match get("BMPUSHRETENTIONDAYS") {
                 Some(v) if !v.trim().is_empty() => {

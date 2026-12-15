@@ -1,16 +1,20 @@
 //! 后台定时探活（v5.4.1）。
 //!
 //! 背景：Rust 版在线状态由 `lastSeen` 派生（`devices::derived_status_with_window`，
-//! 窗口 = `BMHEARTBEATWINDOWSECS`，默认 300 秒），而 `lastSeen` 只在用户主动
-//! 操作（ping/stat/readcard/扫描）成功时更新。设备是被动 HTTP 服务，不会自己
-//! 上报；未启用推送接收（`BMPUSHSECRET`）时，超过窗口后所有设备都会显示离线。
+//! 窗口 = `BMHEARTBEATWINDOWSECS`，默认 2700 秒 = 45 分钟），而 `lastSeen` 只在
+//! 用户主动操作（ping/stat/readcard/扫描）成功时更新。设备是被动 HTTP 服务，
+//! 不会自己上报；未启用推送接收（`BMPUSHSECRET`）时，超过窗口后所有设备都会
+//! 显示离线。
 //!
 //! 原 Python 版没有离线判定（`status` 只在扫描成功时写 "online"，永不复位），
 //! 所以从不出现误判，但也无法反映真实离线。
 //!
-//! 本模块补上后台探活：每 `BMPROBEINTERVALSECS`（默认 120，0=关闭）轮询一遍
-//! 全部设备，对每台调 `ping`，成功即 `touch_with_source(.., "probe")`。
+//! 本模块补上后台探活：每 `BMPROBEINTERVALSECS`（默认 2400 = 40 分钟，0=关闭）
+//! 轮询一遍全部设备，对每台调 `ping`，成功即 `touch_with_source(.., "probe")`。
 //! 失败不写库（保持原 `lastSeen` 不动），让派生判定自然过渡到 offline。
+//!
+//! **关键约束**：探活间隔必须 < 在线窗口，否则设备会在两次探活之间掉线。
+//! 默认 2400 < 2700，余量 300 秒：漏一次探活仍在线，连续漏两次才判离线。
 //!
 //! 设计约束：
 //! - 只读设备列表，不修改设备行除 `lastSeen` 外的任何字段；
@@ -99,7 +103,15 @@ pub fn start(state: Arc<AppState>, interval_secs: i64) {
         return;
     }
     let secs = interval_secs as u64;
-    println!("后台探活已启动，间隔 {secs}s，在线窗口 {}s", state.config.heartbeat_window_secs);
+    let window = state.config.heartbeat_window_secs;
+    // 一致性检查：探活间隔必须小于在线窗口，否则设备会在两次探活之间掉线。
+    if (secs as i64) >= window {
+        eprintln!(
+            "警告: BMPROBEINTERVALSECS({secs}s) >= BMHEARTBEATWINDOWSECS({window}s)，\
+             设备会在两次探活之间反复显示离线；建议探活间隔 < 窗口"
+        );
+    }
+    println!("后台探活已启动，间隔 {secs}s，在线窗口 {window}s");
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(secs));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
