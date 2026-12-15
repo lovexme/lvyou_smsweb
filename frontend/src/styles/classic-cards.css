@@ -1,0 +1,101 @@
+/* Card width determines how many devices fit without splitting the SIM controls. */
+.dashboard .classic-cards {
+  --minimum: 360px;
+  --inset: 18px;
+  --row-height: 62px;
+  grid-template-columns: repeat(auto-fill,minmax(min(var(--minimum),100%),1fr));
+  gap: 20px;
+  align-items: start;
+}
+.dashboard .classic-cards.compact {
+  --minimum: 282px;
+  --inset: 12px;
+  --row-height: 45px;
+  gap: 14px;
+}
+.dashboard .classic-cards.detailed {
+  --minimum: 420px;
+  --row-height: 68px;
+}
+.classic-cards .device-card {
+  container-type: inline-size;
+  border-color: var(--border);
+  border-radius: 16px;
+}
+.classic-cards .device-card.offline { opacity:1 }
+.classic-cards .device-card:hover { transform:none }
+.classic-cards .device-card .card-header {
+  justify-content:flex-start;
+  padding:12px var(--inset) 0 calc(var(--inset) - 8px);
+  gap:5px;
+  border:0;
+}
+.classic-cards .card-checkbox { display:grid;place-items:center;width:38px;height:38px }
+.classic-cards .card-header .device-name {
+  flex:1;min-width:64px;text-align:left;margin:0;
+  padding:7px 0;background:none;border:none;color:var(--text-primary);
+  font:inherit;font-weight:650;font-size:17px;cursor:pointer;
+}
+.classic-cards .device-name:hover { color:var(--primary) }
+.classic-cards .card-status { font-size:12px;padding:4px 10px }
+:root:not(.light-theme) .classic-cards .card-status.online { color:#7ce6b7 }
+:root:not(.light-theme) .classic-cards .card-status.offline { color:#ffaaa2 }
+.classic-cards .device-card .card-body { padding:4px var(--inset) 15px;min-width:0 }
+.classic-cards .device-ip,.classic-cards .device-mac {
+  display:inline-block;max-width:100%;margin:0 12px 0 0;line-height:1.7;
+  vertical-align:middle;overflow-wrap:anywhere;font-size:13px;
+}
+.classic-cards .device-mac { font-size:12px;margin-right:0 }
+.classic-cards .extra-info { line-height:1.7;margin:8px 0 0 }
+.classic-cards .device-card .sims-info {
+  padding:0 12px;margin:14px 0 12px;
+  border:0;border-radius:12px;
+}
+.classic-cards .sims-info .sim-item {
+  display:grid;grid-template-columns:auto minmax(0,1fr) auto;
+  gap:10px;min-height:var(--row-height);padding:6px 0;margin:0;
+}
+.classic-cards .sim-item .sim-info { display:flex;align-items:center;flex-wrap:wrap;gap:3px 8px;min-width:0 }
+.classic-cards .sim-num {
+  width:100%;font-size:15px;font-weight:600;line-height:1.4;
+  font-variant-numeric:tabular-nums;overflow-wrap:anywhere;
+}
+.classic-cards .sim-op,.classic-cards .sim-signal { font-size:12px;line-height:1.35 }
+.classic-cards .sim-signal { background:none;padding:0;margin:0;color:var(--primary) }
+.classic-cards .sim-signal::before { content:'信号 ';font-weight:400 }
+.classic-cards .sim-label { color:var(--primary);background:var(--primary-glow);font-size:11px;padding:4px 6px }
+.classic-cards .sim-quick { gap:6px }
+.classic-cards .sim-quick button {
+  font-size:13px;min-width:46px;min-height:38px;padding:6px 8px;
+  background:var(--bg-card);border:1px solid var(--border);border-radius:9px;
+}
+.classic-cards .sim-quick button:hover { border-color:var(--primary);background:var(--primary-glow) }
+.classic-cards .device-meta { align-items:center;font-size:12px;line-height:1.6 }
+.classic-cards .device-group { color:var(--text-secondary) }
+.classic-cards .device-time { margin-left:auto }
+.classic-cards .device-card :is(.card-btn,.card-op-btn) { min-height:46px;font-size:14px }
+.classic-cards button:focus-visible { outline:2px solid var(--primary);outline-offset:-2px }
+.classic-cards.compact .device-card .card-header { padding-top:5px }
+.classic-cards.compact .device-card .card-body { padding-block:0 8px }
+.classic-cards.compact .device-card .sims-info { padding:0 8px;margin:8px 0 }
+.classic-cards.compact .sim-num { font-size:14px }
+.classic-cards.compact .sims-info .sim-item { padding-block:3px;gap:6px }
+.classic-cards.compact .sim-quick button { min-height:34px;min-width:38px;padding:4px }
+@container (max-width:340px) {
+  .classic-cards .device-card .sims-info { padding-inline:7px }
+  .classic-cards .sims-info .sim-item { gap:6px }
+  .classic-cards .sim-num { font-size:14px }
+  .classic-cards .sim-quick { gap:4px }
+  .classic-cards .sim-quick button { min-width:40px;padding-inline:5px }
+}
+@container (max-width:305px) {
+  .classic-cards:not(.compact) .sims-info .sim-item { grid-template-columns:minmax(0,1fr) auto;gap:3px 6px;padding:10px 0 }
+  .classic-cards:not(.compact) .sim-label { justify-self:start;padding:1px 5px }
+  .classic-cards:not(.compact) .sim-info { grid-column:1 }
+  .classic-cards:not(.compact) .sim-quick { grid-column:2;grid-row:1/3 }
+}
+@media(max-width:780px) {
+  .app:not(.modern) .dashboard.page-shell { padding-inline:12px }
+  .dashboard .classic-cards { --inset:14px;gap:15px }
+  .classic-cards .device-card .sim-quick button { min-height:42px }
+}

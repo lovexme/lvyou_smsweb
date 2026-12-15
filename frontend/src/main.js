@@ -8,6 +8,7 @@ import { loadTheme } from './composables/useTheme'
 import './styles/app.css'
 import './styles/workspace.css'
 import './styles/modern.css'
+import './styles/classic-cards.css'
 
 const app = createApp(App)
 const pinia = createPinia()

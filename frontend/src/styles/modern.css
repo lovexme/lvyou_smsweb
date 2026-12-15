@@ -84,21 +84,6 @@
 .modern .device-card .sim-quick {gap:3px}
 .modern .device-card .sim-quick button {min-height:34px;min-width:38px}
 .modern .device-card .sim-quick button:hover {background:var(--bg-card)}
-.modern .device-card .card-actions,.modern .device-card .card-ops {display:contents}
-.modern .device-card {display:grid;grid-template-columns:repeat(12,minmax(0,1fr))}
-.modern .device-card :is(.card-header,.card-body) {grid-column:1/-1;min-width:0}
-.modern .device-card :is(.card-btn,.card-op-btn) {
-  grid-column:span 3;display:flex;align-items:center;justify-content:center;gap:5px;
-  font-weight:500;line-height:1.4;font-family:inherit;font-size:13px;min-height:42px;padding:5px 1px;
-  border:none;border-top:1px solid var(--border);color:var(--text-secondary);background:none
-}
-.modern .device-card .card-btn:first-child {color:var(--primary);font-weight:600}
-.modern .device-card .card-btn:not(:first-child),.modern .device-card .card-op-btn.danger {order:1;grid-column:span 4}
-.modern .device-card :is(.card-btn,.card-op-btn).danger {color:var(--danger)}
-.modern .device-card .card-actions:not(.expanded) .card-btn:not(:first-child),
-.modern .device-card .card-ops:not(.expanded) .danger {display:none}
-.modern .device-card :is(.card-btn,.card-op-btn):hover:not(:disabled),.modern .device-card .more-ops[aria-expanded=true] {background:var(--primary-glow);color:var(--primary)}
-.modern .device-card .danger:hover:not(:disabled) {background:var(--danger-glow);color:var(--danger)}
 @media(min-width:950px){
   .modern .dashboard .form-grid :is(.select-trigger,.form-input) {min-height:52px}
   .modern .device-controls {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:16px}
