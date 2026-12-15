@@ -4,9 +4,10 @@ import { recentPath, unreadPath } from '../utils/inboxLinks.js'
 import { listInbox } from '../api/inbox'
 import { modules, preferences, shortcuts } from '../utils/workbench'
 import { registerSessionReset } from '../utils/sessionReset'
+import DeskIcon from './DeskIcon.vue'
 import WorkbenchTrend from './WorkbenchTrend.vue'
 
-const props=defineProps({report:{type:Object,required:true},unread:Number})
+const props=defineProps({report:{type:Object,required:true},unread:Number,editing:Boolean})
 const key='lvyou.workbench.v1'
 const storageNotice=ref('')
 const pref=ref(preferences())
@@ -16,7 +17,7 @@ watch(pref,value=>{
   try {localStorage.setItem(key,JSON.stringify(value));storageNotice.value=''}
   catch {storageNotice.value='无法保存到浏览器，本页暂时使用当前设置。'}
 },{deep:true})
-const editing=ref(false)
+
 const visible=computed(()=>pref.value.order.filter(id=>!pref.value.hidden.includes(id)))
 function move(i,delta) {
   const list=pref.value.order
@@ -54,10 +55,6 @@ function time(ts) {
 
 <template>
   <div class="workbench">
-    <div class="top">
-      <h1>工作台</h1>
-      <button class="custom" :aria-expanded="editing" @click="editing=!editing">{{editing?'完成':'自定义工作台'}}</button>
-    </div>
     <p v-if="storageNotice" role="status">{{storageNotice}}</p>
     <section class="card editor" v-if="editing">
       <div>
@@ -86,11 +83,15 @@ function time(ts) {
       </div>
     </section>
     <nav class="actions" aria-label="快捷操作">
-      <router-link v-for="id in pref.quick" :key="id" :to="shortcuts[id][1]">{{shortcuts[id][0]}} <span aria-hidden="true">↗</span></router-link>
+      <router-link v-for="id in pref.quick" :key="id" :to="shortcuts[id][1]">
+        <DeskIcon class="tile" :name="id"/>{{shortcuts[id][0]}}
+        <span aria-hidden="true">↗</span>
+      </router-link>
     </nav>
     <div class="counters">
-      <router-link v-for="[label,n,path] in counters" class="card" :key="label" :to="path">
-        <span>{{label}}</span><strong>{{n}}</strong>
+      <router-link v-for="([label,n,path],index) in counters" class="card" :key="label" :to="path">
+        <div><span>{{label}}</span><strong>{{n}}</strong></div>
+        <DeskIcon :name="['devices','numbers','sms','offline'][index]"/>
       </router-link>
     </div>
     <div class="modules">
@@ -103,7 +104,8 @@ function time(ts) {
           </div>
           <p v-if="!warnings.length">{{report.total?'暂无设备告警':'暂未添加设备'}}</p>
           <router-link v-for="item in warnings" :key="item.id" :to="{path:'/dashboard',query:{deviceId:item.id}}" class="entry">
-            <div><strong>{{item.name}} · #{{item.id}}</strong><p>{{item.issues.join(' / ')}}</p></div>
+            <DeskIcon class="tile" name="devices"/>
+            <div><strong>{{item.name || '设备 #'+item.id}}</strong><p>{{item.issues.join(' / ')}}</p></div>
             <span :class="{offline:!item.online}">{{item.online?'异常':'离线'}}</span>
           </router-link>
         </template>
@@ -117,6 +119,7 @@ function time(ts) {
           <p v-else-if="!recent">正在读取消息…</p>
           <p v-else-if="!recent.length">暂无收件记录</p>
           <router-link v-for="msg in recent" :key="msg.id" :to="recentPath(msg.id)" class="entry">
+            <DeskIcon class="tile" name="sms"/>
             <div><strong><i v-if="!msg.is_read" aria-label="未读"/>{{msg.peer || '未知号码'}}</strong>
               <p>{{reveal ? msg.content : (msg.devId || '设备 '+(msg.device_id ?? '—'))+' · SIM '+(msg.slot ?? '—')}}</p>
             </div>
@@ -129,39 +132,61 @@ function time(ts) {
 </template>
 
 <style scoped>
-.workbench{container-type:inline-size;display:grid;grid-template-columns:minmax(0,1fr);gap:14px;margin:14px 0}
-h1{font-size:22px}h2{font-size:16px;line-height:1.8;margin-right:auto}
+.workbench{container-type:inline-size;display:grid;grid-template-columns:minmax(0,1fr);gap:18px;margin-bottom:18px}
+h2{font-size:16px;line-height:1.8;margin-right:auto}
 a,button{color:var(--primary);text-decoration:none;font-size:13px;font-family:inherit;font-weight:550}
 button{cursor:pointer;border:1px solid var(--border);padding:7px 10px;background:var(--bg-card);border-radius:8px}
 button:disabled{cursor:default;opacity:.48}
 button[aria-pressed=true],button:enabled:hover,.actions a:hover,.entry:hover,.counters a:hover{background:var(--primary-glow)}
-.top,.row,.entry,.module,.options{display:flex;align-items:center;gap:8px}
-.top,.row,.entry{justify-content:space-between}.row,.options{flex-wrap:wrap}
-.actions,.counters,.modules,.editor{display:grid;gap:14px}
+.row,.entry,.module,.options{display:flex;align-items:center;gap:8px}
+.row,.entry{justify-content:space-between}.row,.options{flex-wrap:wrap}
+.actions,.counters,.modules,.editor{display:grid;gap:16px}
 .actions,.counters{grid-template-columns:repeat(4,minmax(0,1fr))}
-.actions a{font-size:14px;text-align:center;padding:11px 3px;background:var(--bg-card);border:1px solid var(--border-light);border-radius:10px}
-.actions a:first-child{background:#007959;color:white}.actions a:first-child:hover{background:#00644b}
-.actions span{margin-left:4px}
-.card{color:var(--text-primary);padding:18px;min-width:0;background:var(--bg-card);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:var(--shadow-sm)}
+.actions a{display:flex;align-items:center;gap:12px;font-size:15px;color:var(--text-primary);padding:14px;background:var(--bg-card);border:1px solid var(--border);border-radius:16px}
+.actions span{margin-left:auto;color:var(--text-muted)}
+.tile{box-sizing:content-box;padding:10px;flex:none;background:var(--primary-glow);color:var(--primary);border-radius:12px}
+.actions a:nth-child(2) .tile{background:#e7eeff;color:#416ce7}
+.actions a:nth-child(3) .tile{background:#ffebd5;color:#bd5700}
+.actions a:nth-child(4) .tile{background:#efe9ff;color:#8054de}
+:global(:root:not(.light-theme) .workbench .actions a:nth-child(2) .tile){background:#263754;color:#a1bcff}
+:global(:root:not(.light-theme) .workbench .actions a:nth-child(3) .tile){background:#453325;color:#ffb76e}
+:global(:root:not(.light-theme) .workbench .actions a:nth-child(4) .tile){background:#362d50;color:#c3aaff}
+.card{color:var(--text-primary);padding:20px;min-width:0;background:var(--bg-card);border:1px solid var(--border);border-radius:16px}
 .counters span,p,time{color:var(--text-secondary);font-size:13px;font-weight:400}
-.counters strong{display:block;font-size:28px;margin-top:5px;line-height:1.25;font-variant-numeric:tabular-nums}
-.counters a:first-child strong{color:var(--primary)}.counters a:last-child strong,.offline{color:var(--danger)}
-.modules,.editor{grid-template-columns:minmax(0,1.4fr) minmax(0,1fr)}
+.counters strong{display:block;font-size:31px;margin-top:5px;line-height:1.25;font-variant-numeric:tabular-nums}
+.counters a{display:flex;align-items:center;justify-content:space-between;gap:4px;overflow-wrap:anywhere}
+.counters svg{width:32px;height:32px;flex:none;color:var(--primary);stroke-width:1.4}
+.counters a:first-child{background:#007d5b;color:white;border-color:transparent}
+.counters a:first-child:hover{background:#00684c}
+.counters a:first-child span{color:white}
+.counters a:first-child svg{color:#89efcc}
+.counters a:nth-child(3) svg{color:#658bff}
+.counters a:last-child svg{color:#ff8b3d}
+.modules,.editor{grid-template-columns:minmax(0,1.8fr) minmax(0,1fr)}
 .modules article:last-child:nth-child(odd){grid-column:1/-1}
-.entry{padding:12px 0;border-top:1px solid var(--border);margin-top:4px}
-.entry:first-of-type{margin-top:12px}
+.entry{padding:16px 0;gap:12px}
+.entry+.entry{border-top:1px solid var(--border)}
 .entry:last-child{padding-bottom:0}
-.entry>div{min-width:0}.entry p,.entry strong{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.entry>div{min-width:0;flex:1}.entry p,.entry strong{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .entry strong{color:var(--text-primary);font-size:14px}.entry span,.entry time{flex:none}
-.entry span:not(.offline){color:var(--warning)}
+.entry span{color:var(--warning);background:color-mix(in srgb,var(--warning) 12%,transparent);border-radius:6px;padding:4px 9px;font-size:12px}
 .entry i{background:var(--primary);display:inline-block;height:7px;width:7px;border-radius:50%;margin-right:7px}
 p{margin-top:10px;line-height:1.6}.entry p{margin-top:3px}
 .module,.options{margin-top:10px}.module span{margin-right:auto;font-size:14px}
+@container (max-width:900px){
+  .actions a{gap:7px;padding:10px;font-size:14px}
+  .actions span{display:none}
+  .counters a{padding:14px}
+  .counters svg{width:24px;height:24px}
+}
 @container (max-width:800px){.modules,.editor{grid-template-columns:minmax(0,1fr)}}
-@container (max-width:580px){
+@container (max-width:650px){
+  .tile{padding:7px;border-radius:9px}
+  .modules{gap:12px}
+
   .actions,.counters{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
   .card{padding:12px}.counters strong{font-size:22px}
-  .counters a{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap}
+  .counters a{padding:11px 14px}.entry .tile{margin-right:4px}
   .counters strong{margin-top:0}time{font-size:11px}.entry{gap:5px}
 }
 </style>

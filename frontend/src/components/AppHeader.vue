@@ -1,4 +1,5 @@
 <template>
+  <slot>
   <header class="header">
     <div class="header-left">
       <div class="logo" aria-hidden="true">
@@ -62,6 +63,7 @@
       <button type="button" class="header-btn logout" @click="emit('logout')">退出</button>
     </div>
   </header>
+  </slot>
 </template>
 
 <script setup>
