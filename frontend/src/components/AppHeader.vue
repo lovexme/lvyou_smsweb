@@ -2,14 +2,13 @@
   <header class="header">
     <div class="header-left">
       <div class="logo" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="currentColor">
-          <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z" />
-          <path d="M12 6a2 2 0 100 4 2 2 0 000-4zm-4 8a4 4 0 118 0v1H8v-1z" />
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <rect x="2" y="5" width="20" height="14" rx="3"/>
+          <path d="m3 7 9 6 9-6"/>
         </svg>
       </div>
       <div class="header-title">
-        <h1>控制台</h1>
-        <p>管理中心</p>
+        <h1>绿邮</h1><p>设备控制台</p>
       </div>
     </div>
     <!-- v1.2 D 路：全站导航。收件箱未读角标调 /api/inbox?page_size=1
@@ -25,6 +24,7 @@
       <router-link class="header-nav-link" to="/push-setup">推送接入</router-link>
       <router-link class="header-nav-link" to="/operations">运维</router-link>
     </nav>
+    <LayoutPicker />
     <div class="header-right">
       <span v-if="scanning && scanStatus" class="scan-progress" aria-live="polite">
         扫描中：已探测 {{ scanStatus.probed ?? scanStatus.scanned ?? 0 }}/{{ scanStatus.total ?? scanStatus.total_ips ?? 0 }}，
@@ -65,7 +65,8 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import LayoutPicker from './LayoutPicker.vue'
+import { watch, computed, onMounted, onUnmounted, ref } from 'vue'
 import { startVisiblePoll } from '../utils/inbox54'
 
 import { api } from '../api/client'
@@ -84,7 +85,7 @@ const props = defineProps({
   showRefresh: { type: Boolean, default: true }
 })
 
-const emit = defineEmits(['scan', 'cancel-scan', 'refresh', 'logout', 'toggle-theme', 'open-settings'])
+const emit = defineEmits(['scan', 'cancel-scan', 'refresh', 'logout', 'toggle-theme', 'open-settings', 'unread'])
 
 const badgeCount = ref(null)
 const unreadCount = computed(() => props.unreadTotal ?? badgeCount.value)
@@ -94,6 +95,7 @@ const unreadBadge = computed(() => {
   return n > 99 ? '99+' : String(n)
 })
 
+watch(unreadCount, n => emit('unread', n), { immediate: true })
 let unreadSeq = 0
 let busy = false
 async function loadUnread() {

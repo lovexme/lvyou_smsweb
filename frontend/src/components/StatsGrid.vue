@@ -34,6 +34,9 @@
         <div class="stat-label">SIM卡</div>
       </div>
     </div>
+    <router-link class="stat-card unread" to="/inbox">
+      <div class="stat-info"><div class="stat-value">{{ unread ?? '—' }}</div><div class="stat-label">未读短信</div></div>
+    </router-link>
   </div>
 </template>
 
@@ -43,6 +46,7 @@
 defineOptions({ inheritAttrs: false })
 
 defineProps({
+  unread: { type: Number, default: null },
   online: { type: Number, default: 0 },
   offline: { type: Number, default: 0 },
   total: { type: Number, default: 0 },

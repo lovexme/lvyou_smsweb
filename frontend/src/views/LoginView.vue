@@ -48,6 +48,7 @@
 </template>
 
 <script setup>
+import { useLayout } from '../composables/useLayout'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
@@ -72,7 +73,7 @@ async function recheck() {
   checking.value = true
   try {
     if (await authStore.restore(true)) {
-      router.push('/dashboard')
+      router.push(useLayout().mode === 'modern' ? '/operations' : '/dashboard')
     }
   } finally {
     checking.value = false
@@ -88,7 +89,7 @@ async function handleLogin() {
     if (ok) {
       password.value = ''
       await devicesStore.refresh()
-      router.push('/dashboard')
+      router.push(useLayout().mode === 'modern' ? '/operations' : '/dashboard')
     }
   } finally {
     loading.value = false
@@ -101,7 +102,7 @@ onMounted(async () => {
   // 等用户点重新检测，避免对已确认的网络故障连环探活。
   if (status.value === 'unknown' && route.query.reason !== 'offline') {
     if (await authStore.restore()) {
-      router.push('/dashboard')
+      router.push(useLayout().mode === 'modern' ? '/operations' : '/dashboard')
     }
   }
 })

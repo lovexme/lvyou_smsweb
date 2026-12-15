@@ -19,6 +19,8 @@
     <div class="settings-grid">
       <div class="settings-card">
         <h3>外观</h3>
+        <div class="setting-item"><span class="setting-label">页面布局</span><LayoutPicker /></div>
+        <div class="setting-item"><span class="setting-label">卡片密度</span><LayoutPicker density /></div>
         <div class="setting-item">
           <div class="setting-info">
             <span class="setting-label">主题模式</span>
@@ -154,6 +156,7 @@
 </template>
 
 <script setup>
+import LayoutPicker from '../components/LayoutPicker.vue'
 import { onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores'

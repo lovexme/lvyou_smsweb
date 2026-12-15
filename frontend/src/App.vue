@@ -1,6 +1,8 @@
 <script setup>
 import { onMounted, watch } from 'vue'
 import { storeToRefs } from 'pinia'
+import WorkspaceNav from './components/WorkspaceNav.vue'
+import { useLayout } from './composables/useLayout'
 import NoticeBar from './components/NoticeBar.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
 import PromptModal from './components/PromptModal.vue'
@@ -9,6 +11,7 @@ import { useTheme } from './composables/useTheme'
 import { useDetail } from './composables/useDetail'
 
 const { loadTheme } = useTheme()
+const layout = useLayout()
 const authStore = useAuthStore()
 const { status } = storeToRefs(authStore)
 const { closeDetailModal } = useDetail()
@@ -26,7 +29,8 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="app">
+  <div class="app" :class="{ modern: status === 'authed' && layout.mode === 'modern' }">
+    <WorkspaceNav v-if="status === 'authed' && layout.mode === 'modern'" />
     <NoticeBar />
     <router-view v-slot="{ Component }">
       <transition name="fade" mode="out-in">

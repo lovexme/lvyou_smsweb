@@ -5,11 +5,13 @@ import { useAuthStore, useDevicesStore } from '../stores'
 import { api } from '../api/client'
 import { useTheme } from '../composables/useTheme'
 import { registerSessionReset } from '../utils/sessionReset'
+import { useLayout } from '../composables/useLayout'
 import AppHeader from '../components/AppHeader.vue'
 import BackupPanel from '../components/BackupPanel.vue'
 import DatabasePanel from '../components/DatabasePanel.vue'
 import TaskPanel from '../components/TaskPanel.vue'
 
+const layout = useLayout()
 const { isDark, toggleTheme } = useTheme()
 const auth = useAuthStore(), devices = useDevicesStore()
 const route = useRoute(), router = useRouter()
@@ -102,6 +104,12 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
   <div class="page-shell">
     <AppHeader :show-scan="false" :loading="busy" :is-dark="isDark" @refresh="load"
       @open-settings="router.push('/settings')" @toggle-theme="toggleTheme" @logout="logout" />
+    <div v-if="layout.mode === 'modern' && tab === 'overview'" class="desk-tools">
+      <router-link to="/dashboard?compose=sms">发短信</router-link>
+      <router-link to="/dashboard?compose=dial">拨号</router-link>
+      <router-link to="/dashboard?focus=ota">OTA 升级</router-link>
+      <router-link to="/dashboard">设备管理</router-link>
+    </div>
     <nav class="tab-bar ops-tabs" aria-label="运维">
       <router-link v-for="(name,key) in tabs" :key="key" :to="{path:'/operations',query:{tab:key}}"
         class="tab-btn" :class="{active:key===tab}">

@@ -6,6 +6,7 @@ import { useAuthStore } from './stores'
 import { setUnauthorizedHandler } from './api/client'
 import { loadTheme } from './composables/useTheme'
 import './styles/app.css'
+import './styles/workspace.css'
 
 const app = createApp(App)
 const pinia = createPinia()

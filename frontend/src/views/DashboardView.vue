@@ -1,6 +1,7 @@
 <template>
   <div class="dashboard page-shell">
     <AppHeader
+      @unread="unread = $event"
       :loading="devicesStore.loading"
       :scanning="scanning"
       :cancelling="scanStore.cancelling"
@@ -15,6 +16,7 @@
     />
 
     <StatsGrid
+      :unread="unread"
       :online="onlineCount"
       :offline="offlineCount"
       :total="devicesStore.devicesTotal"
@@ -22,6 +24,7 @@
     />
 
     <MessagePanel
+      ref="composer"
       v-model:mode="commMode"
       v-model:sender="fromSelected"
       v-model:dial-sender="dialSender"
@@ -44,53 +47,61 @@
       @hangup="hangup"
     />
 
-    <div class="toolbar">
-      <div class="toolbar-left">
-        <input v-model="searchText" class="search-input" placeholder="搜索设备/IP/MAC/号码..." />
-        <select v-model="groupFilter" class="filter-select">
-          <option value="all">全部分组</option>
-          <option v-for="g in uniqueGroups.filter(x => x !== 'all')" :key="g" :value="g">{{ g }}</option>
-        </select>
+    <div ref="controls" class="device-controls">
+      <div v-if="otaGuide" class="ota-guide">
+        勾选目标设备，再点 OTA 检查版本。升级需要单独确认。
+        <button type="button" class="fold" @click="otaGuide = false">知道了</button>
       </div>
-      <div class="toolbar-right">
-        <button class="toolbar-btn" @click="openWifiModal" :disabled="selectedCount === 0 || wifiBusy">WiFi</button>
-        <button class="toolbar-btn" @click="openOtaModal" :disabled="selectedCount === 0 || otaChecking || otaUpgrading">OTA</button>
-        <button class="toolbar-btn" @click="openConfigModal" :disabled="selectedCount === 0 || configBusy">配置</button>
-        <button class="toolbar-btn" @click="openSimModal" :disabled="selectedCount === 0 || simBusy">SIM</button>
-        <button class="toolbar-btn" @click="openForwardModal" :disabled="selectedCount === 0 || forwardBusy">转发</button>
-        <button class="toolbar-btn danger" @click="batchRestartSelected" :disabled="selectedCount === 0 || restartBusy">
-          {{ restartBusy ? '重启下发中...' : '重启' }}
-        </button>
-        <span class="slot-restart-group">
-          <select v-model.number="batchSlot" class="filter-select slot-select" :disabled="restartBusy" title="批量卡槽重启的卡槽">
-            <option :value="1">SIM1</option>
-            <option :value="2">SIM2</option>
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input v-model="searchText" class="search-input" placeholder="搜索设备/IP/MAC/号码..." />
+          <select v-model="groupFilter" class="filter-select">
+            <option value="all">全部分组</option>
+            <option v-for="g in uniqueGroups.filter(x => x !== 'all')" :key="g" :value="g">{{ g }}</option>
           </select>
-          <button class="toolbar-btn danger" @click="batchSlotRestartSelected(batchSlot)" :disabled="selectedCount === 0 || restartBusy">
-            卡槽重启
+        </div>
+        <div class="toolbar-right">
+          <button class="toolbar-btn" @click="openWifiModal" :disabled="selectedCount === 0 || wifiBusy">WiFi</button>
+          <button class="toolbar-btn" @click="openOtaModal" :disabled="selectedCount === 0 || otaChecking || otaUpgrading">OTA</button>
+          <button class="toolbar-btn" @click="openConfigModal" :disabled="selectedCount === 0 || configBusy">配置</button>
+          <button class="toolbar-btn" @click="openSimModal" :disabled="selectedCount === 0 || simBusy">SIM</button>
+          <button class="toolbar-btn" @click="openForwardModal" :disabled="selectedCount === 0 || forwardBusy">转发</button>
+          <button class="toolbar-btn danger" @click="batchRestartSelected" :disabled="selectedCount === 0 || restartBusy">
+            {{ restartBusy ? '重启下发中...' : '重启' }}
           </button>
-        </span>
-        <button class="toolbar-btn danger" @click="batchDeleteSelected" :disabled="selectedCount === 0">删除</button>
+          <span class="slot-restart-group">
+            <select v-model.number="batchSlot" class="filter-select slot-select" :disabled="restartBusy" title="批量卡槽重启的卡槽">
+              <option :value="1">SIM1</option>
+              <option :value="2">SIM2</option>
+            </select>
+            <button class="toolbar-btn danger" @click="batchSlotRestartSelected(batchSlot)" :disabled="selectedCount === 0 || restartBusy">
+              卡槽重启
+            </button>
+          </span>
+          <button class="toolbar-btn danger" @click="batchDeleteSelected" :disabled="selectedCount === 0">删除</button>
+        </div>
       </div>
-    </div>
 
-    <div class="select-bar">
-      <label class="select-all-label">
-        <span :class="['checkbox', { checked: currentPageSelectedCount > 0 && currentPageSelectedCount === filteredDevices.length }]">
-          {{ currentPageSelectedCount > 0 && currentPageSelectedCount === filteredDevices.length ? '✓' : (currentPageSelectedCount > 0 ? '−' : '') }}
-        </span>
-        <input
-          type="checkbox"
-          :checked="currentPageSelectedCount === filteredDevices.length && filteredDevices.length > 0"
-          :indeterminate="currentPageSelectedCount > 0 && currentPageSelectedCount < filteredDevices.length"
-          @change="toggleSelectAll"
-          style="display: none"
-        />
-        <span class="select-text">
-          {{ selectAllText }}
-        </span>
-      </label>
-      <button v-if="selectedCount > 0" class="batch-cancel" @click="devicesStore.clearSelection()">取消选择</button>
+      <div class="select-bar">
+        <label class="select-all-label">
+          <span :class="['checkbox', { checked: currentPageSelectedCount > 0 && currentPageSelectedCount === filteredDevices.length }]">
+            {{ currentPageSelectedCount > 0 && currentPageSelectedCount === filteredDevices.length ? '✓' : (currentPageSelectedCount > 0 ? '−' : '') }}
+          </span>
+          <input
+            type="checkbox"
+            :checked="currentPageSelectedCount === filteredDevices.length && filteredDevices.length > 0"
+            :indeterminate="currentPageSelectedCount > 0 && currentPageSelectedCount < filteredDevices.length"
+            @change="toggleSelectAll"
+            style="display: none"
+          />
+          <span class="select-text">
+            {{ selectAllText }}
+          </span>
+        </label>
+        <span v-if="selectedCount > currentPageSelectedCount" class="outside-count">含本页外 {{ selectedCount - currentPageSelectedCount }} 台</span>
+        <button v-if="selectedCount > 0" class="batch-cancel" @click="devicesStore.clearSelection()">取消选择</button>
+        <div class="density-row"><LayoutPicker density /></div>
+      </div>
     </div>
 
     <div class="tab-bar">
@@ -103,6 +114,7 @@
     </div>
 
     <DeviceGrid
+      @compose="chooseSim"
       v-if="activeTab === 'devices'"
       :devices="filteredDevices"
       :selected-ids="selectedIds"
@@ -276,7 +288,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { nextTick, ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import {
@@ -288,6 +300,9 @@ import {
 } from '../stores'
 import { BATCH_MAX } from '../api/endpoints'
 import { forwardResultKind, forwardResultLabel } from '../utils/v511'
+import LayoutPicker from '../components/LayoutPicker.vue'
+import { useLayout } from '../composables/useLayout'
+import { rememberSenderLabel } from '../utils/senderLabelCache'
 import AppHeader from '../components/AppHeader.vue'
 import StatsGrid from '../components/StatsGrid.vue'
 import MessagePanel from '../components/MessagePanel.vue'
@@ -308,6 +323,25 @@ import { useDetail } from '../composables/useDetail'
 import { useKeyboardShortcuts } from '../composables/useKeyboardShortcuts'
 import { useTheme } from '../composables/useTheme'
 import { registerSessionReset } from '../utils/sessionReset'
+
+const layout = useLayout()
+const unread = ref(null)
+const composer = ref(null)
+const controls = ref(null)
+const otaGuide = ref(false)
+
+async function chooseSim(device, slot, mode) {
+  const sim = device.sims?.['sim' + slot]
+  if (!sim?.number || !sim.available || device.status !== 'online') return
+  const key = device.id + '|' + slot
+  rememberSenderLabel(key, sim.number + ' (' + device.ip + ' · SIM' + slot + ')')
+  if (mode === 'sms') fromSelected.value = key
+  else dialSender.value = key
+  commMode.value = mode
+  layout.collapsed = false
+  await nextTick()
+  composer.value?.focusNumber()
+}
 
 const router = useRouter()
 const authStore = useAuthStore()
@@ -484,6 +518,17 @@ const shortcuts = {
 useKeyboardShortcuts(shortcuts)
 
 onMounted(async () => {
+  const { compose, focus } = router.currentRoute.value.query
+  if (compose === 'sms' || compose === 'dial') {
+    commMode.value = compose
+    layout.collapsed = false
+    await nextTick()
+    composer.value?.focusNumber()
+  } else if (focus === 'ota') {
+    otaGuide.value = true
+    await nextTick()
+    controls.value?.scrollIntoView({ block: 'start' })
+  }
   // restore 三态：authed 拉数据；guest 跳登录；unknown（断网/5xx）
   // 不销毁会话、不踢登录，提示后仍尝试拉数据核对。
   const ok = await authStore.restore()

@@ -1,9 +1,10 @@
+import { useLayout } from '../composables/useLayout'
 import { createRouter, createWebHistory } from 'vue-router'
 
 const routes = [
   {
     path: '/',
-    redirect: '/dashboard'
+    redirect: () => useLayout().mode === 'modern' ? '/operations' : '/dashboard'
   },
   {
     path: '/login',
@@ -58,7 +59,7 @@ const routes = [
   {
     // 深链兜底：未知前端路径回 dashboard，再由守卫判会话
     path: '/:pathMatch(.*)*',
-    redirect: '/dashboard'
+    redirect: () => useLayout().mode === 'modern' ? '/operations' : '/dashboard'
   }
 ]
 
@@ -86,7 +87,7 @@ router.beforeEach(async (to) => {
     if (store.status === 'unknown' && to.query.reason !== 'offline') {
       await store.restore()
     }
-    if (store.status === 'authed') return '/dashboard'
+    if (store.status === 'authed') return useLayout().mode === 'modern' ? '/operations' : '/dashboard'
     return true
   }
   if (to.meta.requiresAuth) {

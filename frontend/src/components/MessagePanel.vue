@@ -1,13 +1,16 @@
 <template>
-  <div class="sms-section">
+  <div ref="panel" class="sms-section" :class="{ folded: layout.collapsed }">
     <div class="section-header">
       <h2>消息发送</h2>
       <div class="mode-tabs" role="tablist" aria-label="发送模式">
-        <button type="button" role="tab" :aria-selected="mode === 'sms'" :class="['mode-tab', { active: mode === 'sms' }]" @click="emit('update:mode', 'sms')">短信</button>
-        <button type="button" role="tab" :aria-selected="mode === 'dial'" :class="['mode-tab', { active: mode === 'dial' }]" @click="emit('update:mode', 'dial')">拨号</button>
+        <button type="button" role="tab" :aria-selected="mode === 'sms'" :class="['mode-tab', { active: mode === 'sms' }]" @click="layout.collapsed = false; emit('update:mode', 'sms')">短信</button>
+        <button type="button" role="tab" :aria-selected="mode === 'dial'" :class="['mode-tab', { active: mode === 'dial' }]" @click="layout.collapsed = false; emit('update:mode', 'dial')">拨号</button>
       </div>
+      <button type="button" class="fold" :aria-expanded="!layout.collapsed" @click="layout.collapsed = !layout.collapsed">
+        {{ layout.collapsed ? '展开 ▾' : '收起 ▴' }}
+      </button>
     </div>
-
+    <div v-show="!layout.collapsed" class="compose-fields">
     <div v-show="mode === 'sms'" class="form-grid">
       <SenderSelect :value="sender" @update:value="emit('update:sender', $event)" />
       <input :value="toPhone" class="form-input" placeholder="收件人号码" inputmode="tel" @input="emit('update:toPhone', $event.target.value)" />
@@ -69,10 +72,21 @@
         {{ hangupStatusText }}
       </p>
     </div>
+    </div>
   </div>
 </template>
 
 <script setup>
+import { ref } from 'vue'
+import { useLayout } from '../composables/useLayout'
+const layout = useLayout()
+const panel = ref(null)
+function focusNumber() {
+  panel.value?.scrollIntoView({ block: 'center' })
+  const inputs = panel.value?.querySelectorAll('input[inputmode="tel"]')
+  Array.from(inputs || []).find(el => el.getClientRects().length)?.focus({ preventScroll: true })
+}
+defineExpose({ focusNumber })
 import SenderSelect from './SenderSelect.vue'
 
 defineProps({
