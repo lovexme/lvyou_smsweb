@@ -1,14 +1,14 @@
-# 从 5.4 迁移至 5.5.0
+# 从 5.4 或 5.5.0 迁移至 5.5.1
 
-基于 lovexme/lvyou_smsweb 提交 9e1c56fb14c0ab9a77192a8161de5e972a15df41。源码目录包含部署脚本和测试。交付包另附 Linux x86_64 程序，需要 glibc 2.39 或更新版本。其他架构请在目标环境从源码构建。
+适用于本仓库的源码和 Docker 部署。具体命令见 [部署说明](../deploy/README.md)。
 
 ## 升级前
 
-1. 解压到新目录，在交付包根目录执行 `sha256sum -c SHA256SUMS`。用 `ldd --version` 确认系统兼容性。
+1. 确认目标平台和版本。预构建镜像需先确认对应版本已发布。源码部署请先在独立目录完成前后端编译。
 2. 暂停写操作，记录当前服务工作目录和 BMDB 的实际路径，保留旧程序、原环境文件和数据库独立备份。SQLite 可用 `sqlite3 /实际路径/data.db ".backup /独立目录/pre55.db"`。检查备份的 `PRAGMA integrity_check` 返回 ok。不要在数据库仍运行时只复制主文件。
 3. 停止旧服务。单程序部署替换原程序，沿用环境和同一个数据库。systemd 和 Docker 详见源码 deploy/README.md。若配置 BMSTATIC，请取消覆盖或同步更新 frontend/dist。
-4. Docker 用户先查旧容器挂载到 /var/lib/lvyou-smsweb 的实际卷名。保留 deploy/.env，加入 LVYOU_DATA_VOLUME=原卷名。不要为升级另建空卷。使用本版源码在源码根目录执行 `docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build`。本包未发布远程镜像。
-5. 启动后检查 /api/health 返回版本 5.5.0 和 db 为 ok，核对设备及未读数。确认单台设备收发、回执、配置对比与恢复结果后再批量操作。先前明确设定的在线窗口仍会生效，保留旧参数时注意窗口与检查周期匹配。
+4. Docker 用户先查旧容器挂载到 /var/lib/lvyou-smsweb 的实际卷名。保留 deploy/.env，加入 LVYOU_DATA_VOLUME=原卷名。不要为升级另建空卷。使用本版源码在源码根目录执行 `docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build`。如使用宿主目录，请保留原挂载，不要改用新卷。
+5. 启动后检查 /api/health 返回版本 5.5.1 和 db 为 ok，核对设备及未读数。确认单台设备收发、回执、配置对比与恢复结果后再批量操作。先前明确设定的在线窗口仍会生效，保留旧参数时注意窗口与检查周期匹配。
 
 ## 运维页面
 

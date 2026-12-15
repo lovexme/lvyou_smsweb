@@ -37,8 +37,7 @@ const LOGIN_USER_PERIOD: i64 = 600;
 /// 均为 5.1）；v5.1.1 起 health 返回完整三段版本，与 Cargo.toml、
 /// frontend/package.json 三处对齐。原版前端设置页写死 v5.2.0 与
 /// 后端不一致（F-24），前端已改为展示 /api/health 的 version。
-/// 升版时只改此常量并同步 Cargo.toml/package.json/契约/测试，
-/// 禁止各写一份。
+/// 直接使用 Cargo 包版本。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const PLACEHOLDER_INDEX: &str =
@@ -476,6 +475,21 @@ pub async fn change_password(
     let mut resp = json_ok(json!({ "ok": true }));
     clear_auth_cookies(&state, &mut resp);
     Ok(resp)
+}
+
+/// 仅显示部署声明，不推断实际网络拓扑，不向公开健康接口添加运行环境信息。
+pub async fn deployment(State(state): State<Arc<AppState>>) -> Response {
+    let mode = match std::env::var("BMNETWORKMODE").as_deref() {
+        Ok("host") => Some("host"),
+        Ok("bridge") => Some("bridge"),
+        _ => None,
+    };
+    json_ok(json!({
+        "ok": true,
+        "port": state.config.port,
+        "container": std::env::var("BMCONTAINER").as_deref() == Ok("1"),
+        "networkMode": mode,
+    }))
 }
 
 pub async fn health(State(state): State<Arc<AppState>>) -> Response {

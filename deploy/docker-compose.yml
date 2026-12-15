@@ -1,5 +1,4 @@
-# lvyou-smsweb (Rust) v5.5.0 compose — 未实跑（本机无 docker，见
-# deploy/README.md 验证状态；有 docker 的机器先跑下面 config 核验）。
+# lvyou-smsweb v5.5.1，源码构建或使用外部数据卷部署。面板新装见 compose.panel.yml。
 # env 文件统一为 deploy/.env（与本文件同目录）：env_file 的相对路径
 # 按 Compose 文件所在目录解析，故下方 `.env` 即 deploy/.env；而
 # ${...} 插值读的是 --env-file 指定的文件（不给则找项目目录 .env，
@@ -19,21 +18,20 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     # 生产钉版本 tag（与 Cargo.toml version 对齐），不要用 latest。
-    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.5.0}"
+    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.5.1}"
     container_name: lvyou-smsweb
-    restart: unless-stopped
-    # host 网络：扫描局域网设备必需（与原版一致）——容器与宿主同网段，
-    # `ip` 猜网段、/proc/net/arp、TCP 探测才看得到真实 LAN。
-    # 代价：ports 映射无效，服务直接监听宿主 8000（SERVER_PORT），
-    # 暴露面完全由宿主防火墙控制，勿在不可信网络裸奔。
+    # 首次部署限制失败重试，验证后可改为 unless-stopped 并重建容器。
+    restart: "${LVYOU_RESTART:-on-failure:3}"
+    # Linux host 网络直接监听宿主 SERVER_PORT，无需 ports。仅在可信内网使用。
     network_mode: host
     # 相对路径按本 Compose 文件所在目录解析：.env = deploy/.env。
     # 与 --env-file deploy/.env（插值来源）是同一份文件，勿改成
     # deploy/.env（那会解析成 deploy/deploy/.env）。
     env_file:
-      - path: .env
-        required: true
+      - .env
     environment:
+      # 仅供设置页展示。切换网络模式时请同步更新或移除。
+      BMNETWORKMODE: "host"
       SERVER_PORT: "${SERVER_PORT:-8000}"
       BMUIUSER: "${BMUIUSER:-admin}"
       # 未设直接报错退出，禁止 :-admin 式默认口令（原版 P0-2）；
@@ -54,12 +52,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${SERVER_PORT:-8000}/api/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
+    # 沿用镜像内随 SERVER_PORT 调整的健康检查。
 
 volumes:
   lvyou-data:

@@ -218,12 +218,17 @@ impl Config {
             return Err(ConfigError("BMTOKENTTL 必须为正整数（秒）".to_string()));
         }
         let port: u16 = match get("SERVER_PORT").or_else(|| get("BMPORT")) {
-            Some(v) => v
-                .trim()
+            Some(v) if v.bytes().all(|b| b.is_ascii_digit()) => v
                 .parse()
-                .map_err(|_| ConfigError(format!("SERVER_PORT 不是合法端口: {v:?}")))?,
+                .map_err(|_| ConfigError("SERVER_PORT 须为 1 到 65535 的整数".to_string()))?,
+            Some(_) => return Err(ConfigError("SERVER_PORT 仅允许数字，请移除空格或符号".to_string())),
             None => 8000,
         };
+        if port == 0 {
+            return Err(ConfigError(
+                "SERVER_PORT（或 BMPORT）须为 1 到 65535，不能使用随机端口 0".to_string(),
+            ));
+        }
         let mut cookie_samesite = get("BMCOOKIESAMESITE")
             .unwrap_or_else(|| "lax".to_string())
             .trim()
@@ -397,6 +402,22 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("BMUIPASS".to_string(), pass.to_string());
         Config::from_map(&map).expect("from_map 应成功（口令校验在 validate_initial_password）")
+    }
+
+    #[test]
+    fn port_range_and_precedence() {
+        let mut map = HashMap::new();
+        assert_eq!(Config::from_map(&map).unwrap().port, 8000);
+        map.insert("BMPORT".to_string(), "0".to_string());
+        assert!(Config::from_map(&map).is_err());
+        for port in ["0", "65536", "-1", "abc", "+18080", " 18080", ""] {
+            map.insert("SERVER_PORT".to_string(), port.to_string());
+            assert!(Config::from_map(&map).is_err());
+        }
+        for port in [1u16, 18080, 65535] {
+            map.insert("SERVER_PORT".to_string(), port.to_string());
+            assert_eq!(Config::from_map(&map).unwrap().port, port);
+        }
     }
 
     #[test]

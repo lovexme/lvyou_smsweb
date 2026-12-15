@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+version=${1:?expected package version}
+port=18080
+
+check_app() {
+  local url health html asset
+  url="http://$(docker port "$name" "$port/tcp")"
+  for _ in {1..90}; do
+    [[ $(docker inspect -f '{{.State.Running}}' "$name") == true ]] || break
+    if health=$(curl -fs --max-time 3 "$url/api/health"); then
+      jq -e --arg expected "$version" \
+        '.db == "ok" and .status == "ok" and .version == $expected' <<< "$health"
+      html=$(curl -fsS --max-time 10 "$url/")
+      grep -F 'id="app"' <<< "$html"
+      asset=$(grep -oE '/static/assets/[A-Za-z0-9_.-]+[.]js' <<< "$html" | head -n 1)
+      curl -fsS --max-time 15 -o /dev/null "$url$asset"
+      docker exec "$name" test -s /var/lib/lvyou-smsweb/data.db
+      return 0
+    fi
+    sleep 1
+  done
+  docker logs --tail 30 "$name"
+  return 1
+}
+
+for arch in amd64 arm64; do
+  echo "Testing linux/$arch"
+  name="lvyou-test-$arch-$$"
+  image="lvyou-smoke:$arch"
+  docker buildx build --platform "linux/$arch" --load -t "$image" -f deploy/Dockerfile .
+  [[ $(docker image inspect -f '{{.Architecture}}' "$image") == "$arch" ]]
+  volume=$(docker volume create)
+  trap 'docker rm -f "$name" >/dev/null 2>&1 || true; docker volume rm "$volume" >/dev/null' EXIT
+  args=(--platform "linux/$arch" --name "$name" --read-only --tmpfs /tmp
+        --cap-drop ALL --security-opt no-new-privileges:true
+        -v "$volume:/var/lib/lvyou-smsweb" -e "SERVER_PORT=$port" -p "127.0.0.1::$port")
+  BMUIPASS=$(openssl rand -hex 24) docker run -d "${args[@]}" -e BMUIPASS "$image"
+  check_app
+  docker restart -t 3 "$name"
+  check_app
+  # An empty volume cannot initialize without a password. Reuse the existing DB.
+  docker rm -f "$name"
+  docker run -d "${args[@]}" "$image"
+  check_app
+  docker rm -f "$name"
+  docker volume rm "$volume"
+  trap - EXIT
+done

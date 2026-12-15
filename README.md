@@ -2,11 +2,30 @@
 
 绿邮 X 系列开发板的局域网群控管理台：扫描发现同网段设备，统一管理双卡号码、短信收发、拨号、WiFi、SIM、OTA 与转发配置。后端 Rust（axum + tokio + SQLite）单进程单二进制，前端 Vue 构建后内嵌进二进制，部署只需一个文件加一份 env 配置。
 
-当前版本 **v5.5.0**。新增批量任务记录持久化、设备状态时间线、离线和恢复提醒、可选浏览器通知、配置恢复前对比及 SQLite 在线备份。设备配置版本与整库备份分开管理。任务历史记录不代表后台会重试或续跑中断的指令。
-[5.5 升级、整库备份与恢复说明](docs/upgrade-5.5.md)
+当前源码 **v5.5.1**，本次改进 Docker 安装和启动诊断。5.5 系列支持批量任务记录持久化、设备状态时间线、离线和恢复提醒、可选浏览器通知、配置恢复前对比及 SQLite 在线备份。设备配置版本与整库备份分开管理。任务历史记录不代表后台会重试或续跑中断的指令。
 
+**已有数据请先看 [升级与回退](deploy/README.md#升级与回退)**，沿用原来的卷和数据库路径。另见 [5.5 整库备份与恢复](docs/upgrade-5.5.md#恢复或回退)。
 
-[从 v5.4 升级前请先核对数据库和数据卷](deploy/README.md#从-v54-升级)。更换镜像前请保留旧版本和独立数据库副本。
+## 自定义端口与登录账号密码
+
+| 环境变量 | 默认值 | 安装时怎么填 |
+|---|---|---|
+| `SERVER_PORT` | `8000` | 填空闲端口，例如 `18080`。Host 网络下直接使用宿主端口，无需设置映射 |
+| `BMUIUSER` | `admin` | 管理台登录用户名，每次启动重新读取 |
+| `BMUIPASS` | 无 | 新库首次启动前设置自己的随机强密码。空值、`admin` 和已知占位值会被拒绝 |
+| `BMDB` | Docker 和 systemd 使用 `/var/lib/lvyou-smsweb/data.db` | 通常无需改。Docker 要持久挂载整个数据目录 |
+
+访问 `http://<服务器内网IP>:18080`（如未改端口则用 `8000`）。改环境变量后，Docker 需要用新配置**重建容器并保留原卷**，systemd 需要重启服务。已有数据库的密码在 UI「设置」中修改，改完重新登录。修改 `BMUIPASS` 不会重置已初始化的密码。
+
+## Docker 快速安装
+
+面向 Linux x86-64（AMD64）和 ARM64。以下方式选一种，首次安装前确认对应版本镜像已发布。只在可信内网使用。
+
+- **直接创建容器**。在 NAS、1Panel 等面板填写镜像 `lovexme/lvyou-smsweb:5.5.1`，选择 Host 网络，填写上表前三项。将可写的持久卷挂载到 `/var/lib/lvyou-smsweb`，保留镜像启动命令。首次先关闭自动重启。
+- **面板编排**。复制 [纯镜像 Compose](deploy/compose.panel.yml)，按 [面板安装说明](deploy/README.md#面板安装) 配置项目变量。
+- **源码部署**。未发布或无法拉取指定标签时，可按 [本地构建步骤](deploy/README.md#docker) 在仓库根目录构建。
+
+启动后打开 `/api/health`，检查 `version` 为 `5.5.1`、`db` 为 `ok`，再打开首页登录。若容器退出或显示不健康，见 [故障排查](deploy/README.md#故障排查)。
 
 ## 界面预览
 
@@ -31,38 +50,9 @@
 - **运维**：运维中心、告警、七日趋势、配置备份、审计日志、HTTP 日志只读查看、OTA 检查与升级
 - **安全**：默认口令拒绝启动、argon2id 口令哈希、会话 + CSRF、登录限流、敏感信息脱敏、非 root 运行
 
-## 安装方式
+## 二进制安装
 
-### 方式一：Docker（推荐）
-
-发布流程面向 Linux AMD64 和 ARM64。当前源码包可直接本地构建，无需等待镜像发布。下列命令用于**全新安装**，在本版源码根目录运行。使用 Linux 主机、Docker Compose 2.24 或更高版本和 host 网络。
-
-```bash
-test -e deploy/.env || (umask 077 && cp deploy/env.example deploy/.env)
-# 编辑 deploy/.env，设置 BMUIPASS。新装默认卷名为 lvyou-data
-docker volume create lvyou-data
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
-curl -fsS http://127.0.0.1:8000/api/health
-```
-
-如果仓库已经发布对应平台的 5.5.0 镜像，可按 [预编译镜像部署说明](deploy/README.md#docker) 拉取并用 `--no-build` 启动。Docker Hub 默认使用 `lovexme/lvyou-smsweb:5.5.0`。使用 GHCR 时在 `deploy/.env` 设置 `LVYOU_IMAGE=ghcr.io/lovexme/lvyou_smsweb:5.5.0`。
-
-也可在确认镜像及卷名后直接运行以下命令。两种方式只选一种，避免多个服务同时写入同一数据库。
-
-```bash
-volume=$(sed -n 's/^LVYOU_DATA_VOLUME=//p' deploy/.env)
-image=$(sed -n 's/^LVYOU_IMAGE=//p' deploy/.env)
-docker volume inspect "$volume" >/dev/null && \
-docker run -d --name lvyou-smsweb --restart unless-stopped \
-  --network host --env-file deploy/.env \
-  -v "$volume:/var/lib/lvyou-smsweb" \
-  "${image:-lovexme/lvyou-smsweb:5.5.0}"
-```
-
-> host 网络下容器与宿主同网段，`-p` 端口映射无效，服务直接监听宿主的 `SERVER_PORT`；暴露面由宿主防火墙控制，不要把管理台裸露到公网。
-
-### 方式二：二进制 + systemd
+### systemd 服务
 
 从源码构建（需要 Rust stable、Node/pnpm；前端必须先构建，后端编译期嵌入）：
 
@@ -82,34 +72,15 @@ curl -fsS http://127.0.0.1:8000/api/health
 
 升级、回滚、卸载与备份见 [deploy/README.md](deploy/README.md)。
 
-### 方式三：直接运行二进制（试用）
+### 直接运行二进制（试用）
 
 ```bash
-BMUIUSER=admin BMUIPASS='换成你的强口令' BMDB=./data/data.db SERVER_PORT=8000 \
-  ./target/release/lvyou-smsweb-rust
+test -e deploy/.env || (umask 077 && cp deploy/env.example deploy/.env)
+# 先在 deploy/.env 设置 BMUIPASS。此处 BMCONFIG 不做变量插值。
+BMCONFIG=deploy/.env BMDB=./data/data.db ./target/release/lvyou-smsweb-rust
 ```
 
-启动后浏览器打开 `http://<服务器IP>:8000`，用上面设置的账号密码登录。
-
-## 自定义端口与登录账号密码
-
-所有配置走环境变量或 env 文件（`KEY=VALUE` 一行一个，字面解析、特殊字符不会被 shell 执行），完整模板见 [deploy/env.example](deploy/env.example)。常用项：
-
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `SERVER_PORT` | `8000` | 管理台监听端口（`BMPORT` 为别名）。Docker host 网络下改它即改宿主端口 |
-| `BMUIUSER` | `admin` | UI 登录用户名 |
-| `BMUIPASS` | （空，拒绝启动） | UI 登录密码，仅首次启动初始化用；为空、为 `admin` 或已知占位值一律拒绝启动 |
-| `BMDB` | `/opt/board-manager/data/data.db`（镜像/unit 已给默认值） | SQLite 数据库路径 |
-| `BMPUSHSECRET` | （空=禁用） | 设备推送接收共享密钥，启用需 ≥32 字符随机串 |
-| `BMHEARTBEATWINDOWSECS` | `2700` | 在线判定窗口（秒） |
-| `BMPROBEINTERVALSECS` | `2400` | 后台探活间隔（秒，0=关闭，须小于在线窗口） |
-
-**改端口**：改 env 里的 `SERVER_PORT` 后重启服务（Docker 重新 `up -d`，systemd `systemctl restart lvyou-smsweb`）。例如 `SERVER_PORT=18080` 后访问 `http://<服务器IP>:18080`。
-
-**改登录密码**：`BMUIPASS` 只在首次启动（数据库尚无口令哈希）时生效，之后改 env 不会改已初始化的密码。日常改密在 UI「设置」页操作（或 `POST /api/change-password`），改密后全部会话失效、需重新登录。忘记密码时停服务后删除数据库中 `settings` 表的口令哈希行（`DELETE FROM settings WHERE key='ui_password_hash';`），再用新的 `BMUIPASS` 启动即可重新初始化（操作前先备份数据库）。
-
-**改用户名**：`BMUIUSER` 每次启动读取，改 env 后重启生效。
+启动后按配置的端口访问管理台。更多设置见 [配置模板](deploy/env.example)。`BMHEARTBEATWINDOWSECS` 默认 2700 秒，`BMPROBEINTERVALSECS` 默认 2400 秒，设为 0 关闭后台探活。启用时建议探活间隔小于在线判定窗口。
 
 ## 注意事项
 
@@ -119,7 +90,9 @@ BMUIUSER=admin BMUIPASS='换成你的强口令' BMDB=./data/data.db SERVER_PORT=
 
 ---
 
-以下为历史版本开发记录。
+<details>
+<summary>历史开发记录（截至 v5.2.1，旧版本的默认值与验证结论不适用于当前部署）</summary>
+
 
 # lvyou_smsweb Rust 重写（v5.2.1）
 
@@ -158,29 +131,6 @@ OTA 检查与升级区分、末页删除分页），另统一 Docker env 到
 技术栈：axum + tokio（单进程双监听 0.0.0.0 + [::]，替代原版双 uvicorn
 进程）、rusqlite（bundled，WAL）、argon2id 口令哈希、HMAC-SHA256 CSRF。
 
-## 构建与运行
-
-需要 Rust stable（rustup minimal 即可）、C 编译器（rusqlite bundled 编译
-SQLite 源码）与 Node/pnpm（前端构建）。顺序不可颠倒：rust-embed 在
-编译期嵌入 `frontend/dist`，先构建前端再构建后端。一条命令复现：
-
-```bash
-cd frontend && npx -y pnpm@10.34.10 install --frozen-lockfile && npx -y pnpm@10.34.10 run build && cd .. && cargo build --release
-# 有 corepack 的环境可把 npx -y pnpm@10.34.10 换成 corepack pnpm（packageManager 已钉版）
-cargo test             # 全量测试（180 passed，v5.2.1）
-```
-
-首次运行必须设置非默认强口令（默认 `admin/admin` 拒绝启动）：
-
-```bash
-BMUIPASS='<强口令>' BMDB=./data/data.db SERVER_PORT=8000 \
-  ./target/release/lvyou-smsweb-rust
-curl http://127.0.0.1:8000/api/health
-```
-
-首次启动把口令以 argon2id 哈希写入 DB `settings` 表；此后以 DB 哈希为
-事实源，重启时可不再传 `BMUIPASS`，旧 env 口令也不会覆盖改密结果。
-
 ## 配置
 
 环境变量优先，其次 `BMCONFIG` 指向的 `KEY=VALUE` 配置文件。变量名与原版
@@ -205,12 +155,6 @@ curl http://127.0.0.1:8000/api/health
 | `BMPUSHSECRET` | （空=禁用） | 推送接收共享密钥，>=32 字符随机串，只内网 |
 | `BMHEARTBEATWINDOWSECS` | `300` | 在线派生窗口（秒） |
 | `BMPUSHRETENTIONDAYS` | `90` | 事件/已读收件箱保留天数，0=不清理 |
-
-**密码特殊字符**：配置文件由进程按 `KEY=VALUE` 逐行**字面解析**——不经
-shell `source`、不经 sed/awk 模板替换，值中的 `$`、引号、`&`、`|`、`;`、
-`#`、反引号、`$(...)` 一律按字面保留，永不执行、永不展开（原版 P0-4
-注入面在此消除）。环境变量同理直接读取。唯一限制：配置文件值不能含换行，
-含换行口令走环境变量。
 
 ## 已实现接口（阶段 0）
 
@@ -296,31 +240,6 @@ BMDEVALLOWLOOPBACK=1 BMUIPASS='<强口令>' ./target/debug/lvyou-smsweb-rust
 自 v5.1.1 起为完整三段，与原版 "5.1" 不同，见上）、
 登录/me 响应字段、错误 `detail` 形状、限流阈值默认值、DB 默认路径。
 
-## 未实现清单（后续阶段）
-
-- **推送接收端/短信收件箱/事件中心：v1.1**（用户决定 2026-12-14，
-  `docs/roadmap.md` §3），本阶段不实现、只留设计占位；smskwft、
-  usrarg、querysms/querytel、转发结构化配置等同属 v1.1 候选。
-- 不做清单（差距分析 §5，roadmap §4）：恢复出厂、改 token 规则、
-  写 AES、清空日志/本地库、批量关 WiFi/关电、setapn/setplmn 批量、
-  管道全量模拟器等，不提供入口。
-- 后端对等、前端迁移、单二进制嵌入与部署文件已在阶段1-3 实现
-  （mock/本地验证）；剩余为真机校准、Docker 实跑、多架构发布。
-- 前端已知缺口：enhanced-forward 仅 endpoints 透传无完整 UI（原版
-  亦无入口）；发送卡号下拉受 page_size≤1000 截断（原版同）；扫描无
-  CIDR/凭据输入 UI（原版同）。浏览器 UI 实测未做（本机无浏览器）。
-- 部署：`deploy/install.sh` 装到 /opt/lvyou-smsweb（systemd 非 root+
-  沙箱，密码只进 /etc/lvyou-smsweb/env 0600，未设/默认口令拒绝
-  启动；改密走 UI，BMUIPASS 仅首次初始化）或 Docker compose
-  （host 网络，env 统一放 `deploy/.env` 并必填 BMUIPASS，命令带
-  `--env-file deploy/.env`，见 deploy/README.md）。升级原地保留 env/DB 并备份旧
-  二进制可回滚。详见 deploy/README.md。验证程度：install 临时前缀
-  冒烟+systemd-analyze verify/security(1.5) 已实测；Docker 与真机
-  沙箱扫描未实跑。多架构/musl 发布矩阵未建。
-- 配置面：原版其余 `BM*` 调参（扫描并发、批量上限、限流 env 等）待
-  对应业务阶段引入；CORS（`BMALLOWORIGINS`）未实现（同源部署不需要）。
-- 会话滑动续期、多用户、TLS（建议反代终止）均未做，与原版同等缺失。
-
 ## 架构规划（后续阶段，非阶段 0 依赖）
 
 - **设备 HTTP + Digest**：引入 `reqwest`（rustls、禁重定向）+ 自研
@@ -361,3 +280,5 @@ BMSTATIC 外部覆盖保留。部署：install.sh（临时前缀全流程冒烟�
 systemd 非 root 沙箱（verify 过、security 1.5）、Dockerfile/compose
 （本机无 docker 未实跑）。cargo test 101 passed。未验证：真机、
 浏览器 UI 实测、Docker 构建。详见阶段3报告。
+
+</details>

@@ -92,7 +92,14 @@
           <p><strong>绿邮群控系统</strong></p>
           <p>版本：{{ versionText }}</p>
           <p v-if="healthStatus">服务状态：{{ healthStatus }}</p>
-          <p>技术栈：Vue 3 + Pinia + vue-router</p>
+          <template v-if="deployment">
+            <p>服务监听端口：{{ deployment.port }}</p>
+            <template v-if="deployment.container">
+              <p>容器网络（部署声明）：{{ deployment.networkMode || '未声明' }}</p>
+              <p class="setting-desc">以容器管理面板的实际配置为准。Host 模式直接使用 SERVER_PORT，桥接模式的对外端口由面板映射决定。</p>
+            </template>
+          </template>
+          <p v-else-if="deploymentError" class="setting-desc">暂时无法获取部署信息</p>
           <p>License: MIT</p>
         </div>
       </div>
@@ -223,6 +230,16 @@ async function handleChangePassword() {
 const versionText = ref('加载中...')
 const healthStatus = ref('')
 
+const deployment = ref(null)
+const deploymentError = ref(false)
+async function loadDeployment() {
+  try {
+    deployment.value = ensureOk(unwrap(await api.get('/api/deployment')), '读取部署信息失败')
+  } catch {
+    deploymentError.value = true
+  }
+}
+
 async function loadHealth() {
   try {
     const data = ensureOk(unwrap(await healthApi()), '健康检查失败')
@@ -301,6 +318,7 @@ onUnmounted(_unregisterSessionReset)
 onMounted(() => {
   // 会话判定归路由守卫（F6），此处不再 restore 后跳登录
   loadHealth()
+  loadDeployment()
   loadAudit(1)
 })
 </script>

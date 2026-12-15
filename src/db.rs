@@ -606,13 +606,36 @@ pub struct DeviceIdentity {
     pub port: i64,
 }
 
+const DB_WRITE_HINT: &str = "请检查 BMDB 路径、数据卷读写模式和目录权限（官方镜像默认 UID/GID 1000:1000），保留原数据库";
+
+/// SQLite WAL 需要在数据库同目录创建、删除旁路文件。独占创建空白临时文件，
+/// 不用现有数据库文件测试写入，也不覆盖其他进程创建的文件。
+fn check_db_directory(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("创建数据库目录 {} 失败: {e}。{DB_WRITE_HINT}", parent.display()))?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let probe = parent.join(format!(".lvyou-write-{}-{stamp}", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|e| format!("数据库目录 {} 无法写入: {e}。{DB_WRITE_HINT}", parent.display()))?;
+    std::fs::remove_file(&probe)
+        .map_err(|e| format!("无法删除临时文件 {}: {e}。{DB_WRITE_HINT}", probe.display()))
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建数据库目录 {} 失败: {e}", parent.display()))?;
-            }
+        check_db_directory(path)?;
+        if path.is_dir() {
+            return Err(format!("BMDB 必须是数据库文件路径，不能是目录 {}", path.display()));
         }
         // 阶段2集成（D路安全审查 P2）：先以 0600 预建空 DB 文件，
         // 使 SQLite 随后创建的 -wal/-shm 尽量继承紧权限；打开后再
@@ -633,7 +656,10 @@ impl Db {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
         let conn = Connection::open(path)
-            .map_err(|e| format!("打开数据库 {} 失败: {e}", path.display()))?;
+            .map_err(|e| format!("打开数据库 {} 失败: {e}。{DB_WRITE_HINT}", path.display()))?;
+        if conn.is_readonly(rusqlite::DatabaseName::Main).map_err(|e| e.to_string())? {
+            return Err(format!("数据库 {} 仅可读。{DB_WRITE_HINT}", path.display()));
+        }
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA busy_timeout=5000;
@@ -1532,6 +1558,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("data.db")
+    }
+
+    #[test]
+    fn directory_check_preserves_existing_data() {
+        let path = temp_db_path("directory");
+        let parent = path.parent().unwrap();
+        std::fs::write(&path, b"original").unwrap();
+        check_db_directory(&path).unwrap();
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+        assert!(Db::open(parent).err().unwrap().contains("BMDB"));
+        let err = Db::open(&path.join("nested.db")).err().unwrap();
+        assert!(err.contains("1000:1000"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
