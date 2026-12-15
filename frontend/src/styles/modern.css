@@ -1,0 +1,141 @@
+.desk-head {display:flex;align-items:center;gap:10px;margin-bottom:24px}
+.desk-head h1 {font-size:26px;margin-right:auto}
+.desk-head details,.desk-head>a {position:relative}
+.desk-head>button,.desk-head>a,.desk-head summary {
+  display:flex;align-items:center;justify-content:center;gap:8px;height:42px;min-width:42px;
+  border-radius:10px;background:var(--bg-card);border:1px solid var(--border);cursor:pointer;
+  color:var(--text-primary);font:inherit;font-size:14px
+}
+.desk-head>button {padding:0 13px}
+.desk-head summary::-webkit-details-marker {display:none}
+.desk-head i {position:absolute;right:10px;top:9px;background:#ff8840;width:7px;height:7px;border-radius:50%}
+.desk-menu {position:absolute;right:0;top:50px;z-index:25;display:grid;gap:2px;min-width:185px;
+  padding:12px;border-radius:14px;border:1px solid var(--border);background:var(--bg-card);
+  box-shadow:0 10px 36px #102f2c20;max-height:calc(100dvh - 192px);overflow:auto}
+.desk-menu>a,.desk-menu>button {color:var(--text-primary);text-decoration:none;cursor:pointer;
+  font:inherit;font-size:14px;background:none;border:0;text-align:left;padding:9px;border-radius:8px}
+.desk-head :is(a,button,summary):hover,.desk-head>button[aria-expanded=true] {background:var(--primary-glow);color:var(--primary)}
+@media(min-width:781px){
+  .app.modern .page-shell {padding:28px clamp(22px,3.6vw,54px) 48px}
+}
+@media(max-width:580px){
+  .desk-head {margin:5px 0 18px;gap:7px}
+  .desk-head h1 {font-size:23px}
+  .desk-head>button {padding:0 9px}
+}
+
+/* Shared controls in the modern shell */
+.modern :is(button,a,summary,select):focus-visible {outline:2px solid var(--primary);outline-offset:2px}
+.desk-head {flex-wrap:wrap}
+.desk-head>button:has(svg:only-child) {padding:0}
+.desk-head .scan-primary {color:white;background:#007959;border-color:transparent}
+.desk-head .scan-primary:hover {background:#00684e;color:white}
+.desk-head button:disabled {opacity:.55;cursor:wait}
+.desk-head+.scan-progress {display:block;margin-bottom:16px}
+.desk-menu .logout {color:var(--danger)}
+.desk-menu .layout-picker button {flex:1}
+@media(prefers-reduced-motion:no-preference){
+  .rotating {animation:desk-spin 1s linear infinite}
+  @keyframes desk-spin {to{transform:rotate(360deg)}}
+}
+.modern .settings-card .setting-item {gap:12px;flex-wrap:wrap}
+.modern .settings-card .setting-item+.setting-item {border-top:1px solid var(--border);padding-top:14px;margin-top:14px}
+.modern .page-shell:has(.settings-grid) .header {flex-wrap:nowrap;border:0;padding:0;margin-bottom:22px}
+.modern .page-shell:has(.settings-grid) .header-right {width:auto}
+.modern .settings-card .layout-picker button {min-height:34px}
+.modern .page-head h2 {display:none}
+.modern .ops-tabs {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));width:100%}
+.modern .ops-tabs .tab-btn {min-height:40px;padding:8px 3px;justify-content:center}
+.modern .page-shell>.toolbar .toolbar-left {min-width:0}
+.modern .page-shell>.toolbar :is(.search-input,.filter-select) {min-height:44px}
+
+/* Device list */
+.modern .dashboard :is(.stat-card,.sms-section,.device-controls,.device-card) {border-radius:16px;box-shadow:none}
+.modern .dashboard .stat-card.online {background:#007d5b;border-color:transparent}
+.modern .stat-card.online :is(.stat-label,.stat-value) {color:white}
+.modern .stat-card.online .stat-icon {background:#ffffff20}
+.modern .stat-card.online .stat-dot {background:#95ffce}
+.modern .dashboard .section-header .fold {min-height:38px;padding:6px 10px}
+.modern .dashboard .section-header .template-toggle {background:var(--primary-glow);color:var(--primary)}
+.modern .dashboard .section-header .mode-tab {min-height:34px}
+.modern .dashboard .device-controls {padding:14px 16px}
+.modern .device-controls .toolbar {flex-direction:column;align-items:stretch;gap:12px;margin-bottom:10px}
+.modern .device-controls .toolbar-left {flex:auto}
+.modern .device-controls .toolbar-right {flex-wrap:wrap;overflow:visible;gap:8px;justify-content:flex-start}
+.modern .device-controls .toolbar-right>* {flex-shrink:1}
+.modern .device-controls :is(.toolbar-btn,.filter-select,.search-input) {min-height:42px;font-size:14px}
+.modern .device-controls .toolbar-btn {padding:8px 15px;border-radius:10px}
+.modern .device-controls .danger {color:var(--danger)}
+.modern .device-controls .toolbar-btn.danger:hover:not(:disabled) {background:var(--danger-glow)}
+.modern .device-controls .select-all-label {min-height:38px}
+.modern .device-controls .batch-cancel {min-height:36px;padding:6px 10px}
+.modern .dashboard .cards-grid {gap:16px;align-items:start}
+.modern .device-card:hover {transform:none}
+.modern .dashboard .device-card {border-color:var(--border)}
+.modern .dashboard .device-card.selected {border-color:var(--primary);box-shadow:0 0 0 2px var(--primary-glow)}
+.modern .device-card.offline {opacity:1}
+.modern .device-card .card-header {gap:5px;padding:8px 14px 0 7px;border:0}
+.modern .device-card .card-checkbox {display:grid;place-items:center;width:36px;height:36px}
+.modern .device-card button.device-name {min-width:0;flex:1;text-align:left;margin:0;background:none;color:var(--text-primary);border:none;font-weight:650;padding:6px 0;cursor:pointer}
+.modern .device-card button.device-name:hover {color:var(--primary)}
+.modern .device-card .card-body {padding:6px 15px 14px}
+.modern .device-card .device-ip,.modern .device-card .device-mac {display:inline-block;margin:0 8px 0 0}
+.modern .device-card .sims-info {border:0;margin:12px 0}
+.modern .device-card .sim-quick {gap:3px}
+.modern .device-card .sim-quick button {min-height:34px;min-width:38px}
+.modern .device-card .sim-quick button:hover {background:var(--bg-card)}
+.modern .device-card .card-actions,.modern .device-card .card-ops {display:contents}
+.modern .device-card {display:grid;grid-template-columns:repeat(12,minmax(0,1fr))}
+.modern .device-card :is(.card-header,.card-body) {grid-column:1/-1;min-width:0}
+.modern .device-card :is(.card-btn,.card-op-btn) {
+  grid-column:span 3;display:flex;align-items:center;justify-content:center;gap:5px;
+  font-weight:500;line-height:1.4;font-family:inherit;font-size:13px;min-height:42px;padding:5px 1px;
+  border:none;border-top:1px solid var(--border);color:var(--text-secondary);background:none
+}
+.modern .device-card .card-btn:first-child {color:var(--primary);font-weight:600}
+.modern .device-card .card-btn:not(:first-child),.modern .device-card .card-op-btn.danger {order:1;grid-column:span 4}
+.modern .device-card :is(.card-btn,.card-op-btn).danger {color:var(--danger)}
+.modern .device-card .card-actions:not(.expanded) .card-btn:not(:first-child),
+.modern .device-card .card-ops:not(.expanded) .danger {display:none}
+.modern .device-card :is(.card-btn,.card-op-btn):hover:not(:disabled),.modern .device-card .more-ops[aria-expanded=true] {background:var(--primary-glow);color:var(--primary)}
+.modern .device-card .danger:hover:not(:disabled) {background:var(--danger-glow);color:var(--danger)}
+@media(min-width:950px){
+  .modern .dashboard .form-grid :is(.select-trigger,.form-input) {min-height:52px}
+  .modern .device-controls {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:16px}
+  .modern .device-controls .toolbar {display:contents}
+  .modern .device-controls :is(.toolbar-right,.ota-guide) {grid-column:1/-1}
+  .modern .device-controls .toolbar-right {order:2}
+}
+@media(max-width:780px){
+  .app.modern .dashboard {padding:12px 11px 32px}
+  .modern .dashboard .device-controls {padding:10px}
+  .modern .dashboard .device-controls .toolbar-btn {padding:8px 11px}
+  .modern .dashboard .section-header h2 {display:none}
+  .modern .dashboard .section-header .mode-tab {padding:6px 12px}
+  .modern .dashboard .stat-card {border-radius:12px}
+  .modern .ops-tabs {grid-template-columns:repeat(3,minmax(0,1fr))}
+  .modern .device-card .sim-quick button {min-height:40px;min-width:42px}
+  .modern .device-card :is(.card-btn,.card-op-btn) {min-height:44px}
+}
+.modern .dashboard .sim-item {min-height:34px}
+.modern .device-controls .toolbar-right {padding-top:12px;border-top:1px solid var(--border)}
+@media(min-width:781px){ .modern .device-controls .toolbar-right .toolbar-btn:not(.danger)+.danger {margin-left:auto} }
+.modern .dashboard .device-controls:has(.batch-cancel) {box-shadow:0 5px 20px #102f2c0d}
+@media(max-width:780px) {
+  .modern .dashboard .device-controls .toolbar-right {
+    display:grid;grid-template-columns:repeat(20,minmax(0,1fr));gap:6px;padding:10px 0 0
+  }
+  .modern .dashboard .device-controls .toolbar-right>.toolbar-btn {grid-column:span 4;padding-inline:2px}
+  .modern .dashboard .device-controls .toolbar-right>.danger {grid-column:span 5}
+  .modern .dashboard .device-controls .slot-restart-group {grid-column:span 10;gap:4px}
+  .modern .dashboard .device-controls .slot-restart-group .toolbar-btn {flex:1;padding-inline:0;font-size:13px}
+  .modern .dashboard .device-controls .slot-select {min-width:0;width:45%;padding:6px 1px;font-size:13px}
+}
+@media(max-width:780px) and (max-height:680px){
+  .modern .dashboard .device-controls:has(.batch-cancel) {position:static}
+}
+@media(max-width:370px){
+  .modern .dashboard .device-controls .layout-picker button {padding-inline:6px}
+  .desk-head h1 {font-size:20px}
+  .modern .dashboard .section-header .mode-tab {padding-inline:9px}
+}

@@ -41,7 +41,7 @@
     </div>
 
     <div class="toolbar">
-      <div class="toolbar-left ev-filters">
+      <div class="toolbar-left ev-filters" :class="{ 'for-calls': tab === 'calls' }">
         <input
           v-model="q"
           class="search-input"
@@ -505,5 +505,49 @@ onMounted(async () => {
 }
 .ev-state-failed {
   color: var(--danger, #ef4444);
+}
+
+.modern .ev-filters {
+  display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); align-items:center;
+  padding:14px; background:var(--bg-card); border:1px solid var(--border); border-radius:15px
+}
+.modern .ev-filters :is(input,select,button) { width:100%; max-width:none; min-width:0; height:42px }
+.modern .ev-device { background-image:none; padding-left:12px }
+.modern .ev-filters:not(.for-calls) .search-input:first-child { grid-column:span 2 }
+.modern .ev-time { min-width:0; white-space:nowrap; color:var(--text-secondary) }
+.modern .ev-time .ev-dt { flex:1; background:var(--bg-input); font-size:13px }
+.modern .ev-filters button:first-of-type,.modern .new-dial { color:white; background:#007959; border-color:transparent }
+.modern .ev-filters button:first-of-type:hover:enabled,.modern .new-dial:hover:enabled { background:#00634b }
+.modern .ev-list { gap:10px }
+.modern .ev-item { padding:16px; border-radius:15px; background:var(--bg-card); font-size:14px }
+.modern .ev-device-text,.modern .ev-time-text { color:var(--text-secondary); font-size:12px; opacity:1; white-space:normal; overflow-wrap:anywhere }
+.modern .ev-badge,.modern .callback { color:var(--primary); background:var(--primary-glow); padding:5px 9px; border-radius:8px; font-size:13px }
+.modern .callback { min-height:40px; padding-inline:17px; border-color:transparent }
+.modern .callback:hover { border-color:var(--primary) }
+.modern .ev-main { line-height:1.65 }
+@media(min-width:1061px) {
+  .modern .ev-filters { grid-template-columns:repeat(8,minmax(0,1fr)) }
+  .modern .ev-filters .search-input:first-child { grid-column:span 4 }
+  .modern .ev-device,.modern .ev-filters:not(.for-calls) select { grid-column:span 2 }
+  .modern .ev-time { grid-column:span 3 }
+}
+@media(max-width:1060px) {
+  .modern .ev-filters { grid-template-columns:repeat(2,minmax(0,1fr)); padding:12px }
+  .modern .ev-filters .search-input:first-child { grid-column:span 2 }
+  .modern .ev-filters.for-calls .ev-device { grid-column:span 2 }
+}
+@media(max-width:780px) {
+  .modern .tab-bar { display:flex; margin-bottom:12px }
+  .modern .tab-btn { flex:1; padding:6px 2px; font-size:13px; min-height:40px }
+  .modern .call-filters { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:5px; width:100% }
+  .modern .call-filters button { padding:6px 0; min-height:40px }
+  .modern .new-dial { width:100%; min-height:42px }
+  .modern .call-tools p { font-size:12px; line-height:1.6 }
+  .modern .ev-time { grid-column:span 2 }
+  .modern .ev-filters select { padding-inline:7px }
+  .modern .ev-item { padding:14px; gap:9px }
+  .modern .ev-time-text { order:-1; margin-left:auto }
+  .modern .ev-badge { order:-2 }
+  .modern .ev-item .ev-main { flex:1 0 100%; min-width:0 }
 }
 </style>

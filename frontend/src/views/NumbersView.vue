@@ -24,7 +24,7 @@
       </div>
     </div>
 
-    <div class="tab-bar">
+    <div v-if="layout.mode!=='modern'" class="tab-bar">
       <button type="button" class="tab-btn" @click="$router.push('/dashboard')">
         设备列表 ({{ devicesStore.devicesTotal }})
       </button>
@@ -47,6 +47,8 @@
 </template>
 
 <script setup>
+import { useLayout } from '../composables/useLayout'
+const layout = useLayout()
 import { onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'

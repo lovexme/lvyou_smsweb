@@ -54,13 +54,13 @@
       </div>
       <div class="toolbar">
         <div class="toolbar-left">
-          <input v-model="searchText" class="search-input" placeholder="搜索设备/IP/MAC/号码..." />
-          <select v-model="groupFilter" class="filter-select">
+          <input v-model="searchText" class="search-input" aria-label="搜索设备" placeholder="搜索设备/IP/MAC/号码..." />
+          <select v-model="groupFilter" aria-label="筛选设备分组" class="filter-select">
             <option value="all">全部分组</option>
             <option v-for="g in uniqueGroups.filter(x => x !== 'all')" :key="g" :value="g">{{ g }}</option>
           </select>
         </div>
-        <div class="toolbar-right">
+        <div v-if="layout.mode!=='modern' || selectedCount" class="toolbar-right">
           <button class="toolbar-btn" @click="openWifiModal" :disabled="selectedCount === 0 || wifiBusy">WiFi</button>
           <button class="toolbar-btn" @click="openOtaModal" :disabled="selectedCount === 0 || otaChecking || otaUpgrading">OTA</button>
           <button class="toolbar-btn" @click="openConfigModal" :disabled="selectedCount === 0 || configBusy">配置</button>
@@ -92,7 +92,7 @@
             :checked="currentPageSelectedCount === filteredDevices.length && filteredDevices.length > 0"
             :indeterminate="currentPageSelectedCount > 0 && currentPageSelectedCount < filteredDevices.length"
             @change="toggleSelectAll"
-            style="display: none"
+            class="select-native"
           />
           <span class="select-text">
             {{ selectAllText }}
@@ -104,7 +104,7 @@
       </div>
     </div>
 
-    <div class="tab-bar">
+    <div v-if="layout.mode!=='modern'" class="tab-bar">
       <button :class="['tab-btn', { active: activeTab === 'devices' }]" @click="activeTab = 'devices'">
         设备列表 ({{ devicesStore.devicesTotal }})
       </button>
@@ -604,4 +604,6 @@ onMounted(async () => {
   color: var(--warning, #f59e0b);
   font-weight: 600;
 }
+.select-native {position:absolute;opacity:0;width:1px;height:1px}
+.select-all-label:focus-within {outline:2px solid var(--primary);outline-offset:3px}
 </style>

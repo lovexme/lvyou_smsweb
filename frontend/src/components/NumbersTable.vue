@@ -9,7 +9,7 @@ const { filteredNumbers } = storeToRefs(devicesStore)
 </script>
 
 <template>
-  <div class="numbers-table">
+  <div class="numbers-table" :class="{ populated: filteredNumbers.length }">
     <div v-if="filteredNumbers.length === 0" class="empty-state compact">
       <div class="empty-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V6c0-1.11-.89-2-2-2zm0 14H4v-6h16v6zm0-10H4V6h16v2z"/></svg>
@@ -32,9 +32,9 @@ const { filteredNumbers } = storeToRefs(devicesStore)
         >
           <td class="mono">{{ n.number }}</td>
           <td>{{ n.operator || '-' }}</td>
-          <td>{{ n.alias || n.deviceName }}</td>
+          <td data-label="设备">{{ n.alias || n.deviceName }}</td>
           <td class="mono">{{ n.ip }}</td>
-          <td>{{ n.grp || 'auto' }}</td>
+          <td data-label="分组">{{ n.grp || 'auto' }}</td>
           <td>SIM{{ n.slot }}</td>
           <td>
             <span :class="['status-badge', isNumberAvailable(n) ? 'online' : 'warn']">
@@ -51,5 +51,64 @@ const { filteredNumbers } = storeToRefs(devicesStore)
 <style scoped>
 .number-unavailable {
   opacity: 0.55;
+}
+@media (max-width: 780px) {
+  .modern .numbers-table.populated {
+    background: none;
+    border: 0;
+    overflow: visible;
+  }
+  .modern .numbers-table table { display: block; }
+  .modern .numbers-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+  .modern .numbers-table tbody {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+    gap: 12px;
+  }
+  .modern .numbers-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas: "number status" "carrier slot" "device group" "ip ip";
+    align-items: center;
+    gap: 5px 8px;
+    padding: 14px 16px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    opacity: 1;
+  }
+  .modern .numbers-table td {
+    padding: 0;
+    border: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .modern .numbers-table td:nth-child(1) {
+    grid-area: number;
+    color: var(--text-primary);
+    font-size: 16px;
+    font-weight: 650;
+  }
+  .modern .numbers-table td:nth-child(2) { grid-area: carrier; }
+  .modern .numbers-table td:nth-child(3) { grid-area: device; }
+  .modern .numbers-table td:nth-child(4) { grid-area: ip; color: var(--text-muted); }
+  .modern .numbers-table td:nth-child(5) { grid-area: group; text-align: right; }
+  .modern .numbers-table td:nth-child(6) { grid-area: slot; text-align: right; }
+  .modern .numbers-table td:nth-child(7) { grid-area: status; text-align: right; }
+  .modern .numbers-table td[data-label]::before {
+    content: attr(data-label);
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-right: 6px;
+  }
 }
 </style>

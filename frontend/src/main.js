@@ -7,6 +7,7 @@ import { setUnauthorizedHandler } from './api/client'
 import { loadTheme } from './composables/useTheme'
 import './styles/app.css'
 import './styles/workspace.css'
+import './styles/modern.css'
 
 const app = createApp(App)
 const pinia = createPinia()

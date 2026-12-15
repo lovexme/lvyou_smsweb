@@ -7,7 +7,6 @@ import { useTheme } from '../composables/useTheme'
 import { registerSessionReset } from '../utils/sessionReset'
 import { useLayout } from '../composables/useLayout'
 import DeskIcon from '../components/DeskIcon.vue'
-import LayoutPicker from '../components/LayoutPicker.vue'
 import AppHeader from '../components/AppHeader.vue'
 import BackupPanel from '../components/BackupPanel.vue'
 import DatabasePanel from '../components/DatabasePanel.vue'
@@ -23,12 +22,6 @@ const tabs = { overview: '运行概览', alerts: '设备告警', tasks: '批量�
 const tab = computed(() => Object.hasOwn(tabs, route.query.tab) ? route.query.tab : 'overview')
 const modernHome = computed(() => layout.mode === 'modern' && tab.value === 'overview')
 const editing = ref(false)
-const menu = ref(null)
-function dismiss(event) {
-  if (menu.value && !menu.value.contains(event.target)) menu.value.open=false
-}
-onMounted(()=>document.addEventListener('click',dismiss))
-onUnmounted(()=>document.removeEventListener('click',dismiss))
 const details = ref(false)
 const busy = ref(false), report = ref(null), error = ref('')
 const metric = ref('incoming'), filter = ref('all'), page = ref(1)
@@ -114,32 +107,16 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
 </script>
 
 <template>
-  <div class="page-shell" :class="{home:modernHome}">
-    <AppHeader :show-scan="false" :loading="busy" @unread="unread=$event" :is-dark="isDark" @refresh="load"
+  <div class="page-shell">
+    <AppHeader :page-title="modernHome?'工作台':'运维中心'" :show-scan="false" :loading="busy" @unread="unread=$event" :is-dark="isDark" @refresh="load"
       @open-settings="router.push('/settings')" @toggle-theme="toggleTheme" @logout="logout">
       <template v-if="modernHome" #default>
-        <header class="desk-head">
-          <h1>工作台</h1>
           <button v-if="report" :aria-expanded="editing" :aria-label="editing?'完成':'自定义工作台'" @click="editing=!editing">
             <DeskIcon name="edit"/><span>{{editing?'完成':'自定义'}}</span>
           </button>
           <router-link to="/operations?tab=alerts" aria-label="设备告警" title="设备告警">
             <DeskIcon name="alerts"/><i v-if="report?.warnings.length"/>
           </router-link>
-          <details ref="menu" @keydown.esc="menu.open=false">
-            <summary aria-label="更多操作" title="更多操作"><DeskIcon name="more"/></summary>
-            <div class="desk-menu" @click="menu.open=false">
-              <LayoutPicker/>
-              <button @click="toggleTheme">{{isDark?'浅色':'深色'}}模式</button>
-              <button :disabled="busy" @click="load">刷新数据</button>
-              <router-link v-for="(name,key) in tabs" :key="key" v-show="key!=='overview'" :to="{path:'/operations',query:{tab:key}}">{{name}}</router-link>
-              <router-link to="/events?tab=calls">通话中心</router-link>
-              <router-link to="/push-setup">推送接入</router-link>
-              <router-link to="/settings">设置</router-link>
-              <button class="header-btn logout" @click="logout">退出</button>
-            </div>
-          </details>
-        </header>
       </template>
     </AppHeader>
     <nav v-if="!modernHome" class="tab-bar ops-tabs" aria-label="运维">
@@ -254,29 +231,4 @@ button[aria-expanded]{white-space:normal}
 .ops-track i{display:block;width:100%;background:var(--primary);border-radius:5px 5px 0 0}
 @media(max-width:760px){.ops-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.ops-grid>*,.ops-card{padding:12px}.ops-bars{gap:2px;font-size:11px}.ops-tabs .tab-btn{font-size:13px;padding:10px 5px}.ops-grid span{font-size:12px}}
 
-.desk-head {display:flex;align-items:center;gap:10px;margin-bottom:24px}
-.desk-head h1 {font-size:26px;margin-right:auto}
-.desk-head details,.desk-head>a {position:relative}
-.desk-head>button,.desk-head>a,.desk-head summary {
-  display:flex;align-items:center;justify-content:center;gap:8px;height:42px;min-width:42px;
-  border-radius:10px;background:var(--bg-card);border:1px solid var(--border);cursor:pointer;
-  color:var(--text-primary);font:inherit;font-size:14px
-}
-.desk-head>button {padding:0 13px}
-.desk-head summary::-webkit-details-marker {display:none}
-.desk-head i {position:absolute;right:10px;top:9px;background:#ff8840;width:7px;height:7px;border-radius:50%}
-.desk-menu {position:absolute;right:0;top:50px;z-index:25;display:grid;gap:2px;min-width:185px;
-  padding:12px;border-radius:14px;border:1px solid var(--border);background:var(--bg-card);
-  box-shadow:0 10px 36px #102f2c20;max-height:calc(100dvh - 192px);overflow:auto}
-.desk-menu>a,.desk-menu>button {color:var(--text-primary);text-decoration:none;cursor:pointer;
-  font:inherit;font-size:14px;background:none;border:0;text-align:left;padding:9px;border-radius:8px}
-.desk-head :is(a,button,summary):hover,.desk-head>button[aria-expanded=true] {background:var(--primary-glow);color:var(--primary)}
-@media(min-width:781px){
-  .app .home {padding:28px clamp(22px,3.6vw,54px) 48px}
-}
-@media(max-width:580px){
-  .desk-head {margin:5px 0 18px;gap:7px}
-  .desk-head h1 {font-size:23px}
-  .desk-head>button {padding:0 9px}
-}
 </style>

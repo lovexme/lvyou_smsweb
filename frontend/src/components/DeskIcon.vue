@@ -14,6 +14,7 @@ const paths = {
   events:'M2 12h5l3-8 4 16 3-8h5',
   push:'M3 18Q4 8 15 9V4l7 8-7 7v-5Q8 13 3 18Z',
   edit:'M3 8h5m4 0h9M3 16h10m4 0h4M8 5h4v6H8zM13 13h4v6h-4z',
+  refresh:'M20 10a8 8 0 1 0-.8 6M20 4v6h-6',
   more:'M5 12h.4m6.4 0h.4m6.4 0h.4',
   offline:'M2 2l20 20M2 9q2-2 4-2m4-2q7-1 12 4M5 13q3-3 6-2m5 0 3 2M9 17q3-3 6 0M12 20h.1'
 }

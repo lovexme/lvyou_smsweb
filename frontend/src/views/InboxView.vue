@@ -61,7 +61,7 @@
         >
           全部已读
         </button>
-        <button class="toolbar-btn" :disabled="loading" @click="reload(page)">刷新</button>
+        <button class="toolbar-btn local-refresh" :disabled="loading" @click="reload(page)">刷新</button>
       </div>
     </div>
 
@@ -489,5 +489,37 @@ onMounted(() => {
   .toolbar-btn { min-height: 44px; padding: 6px 12px; }
   .toolbar-left, .toolbar-right { width: 100%; }
   .search-input { flex: 1; min-width: 0; }
+}
+
+.modern .local-refresh { display:none }
+.modern .unread-toggle { color:var(--text-secondary); cursor:pointer; min-height:42px }
+.modern .unread-toggle input { width:16px; height:16px; accent-color:var(--primary) }
+.modern .toolbar-left { align-items:center }
+.modern .toolbar :is(input.search-input,select,button) { min-height:42px }
+.modern .compose-btn { color:white; background:#007959 }
+.modern .compose-btn:hover:enabled { background:#00634b }
+.modern .msg-item { border-radius:15px; padding:16px 18px; align-items:center; border-left-width:1px }
+.modern .msg-item:focus-within { border-color:var(--primary) }
+.modern .msg-main { gap:7px }
+.modern .msg-head { width:100% }
+.modern .msg-time { width:auto; margin-left:auto; font-variant-numeric:tabular-nums }
+.modern .msg-content { line-height:1.65 }
+.modern .msg-actions button { min-height:40px }
+.modern .msg-actions { flex-shrink:0 }
+.modern .reply-btn:hover:enabled { border-color:var(--primary) }
+@media(max-width:780px) {
+  .modern .tab-bar { display:flex; margin-bottom:12px }
+  .modern .tab-btn { flex:1; min-height:40px; padding:6px }
+  .modern .toolbar { gap:8px; margin-bottom:10px }
+  .modern .toolbar-left { gap:8px; flex-wrap:nowrap }
+  .modern .search-input { min-width:0; padding-right:6px }
+  .modern .unread-toggle { flex:none; font-size:13px }
+  .modern .toolbar-right button { flex:1 }
+  .modern .msg-item { padding:14px }
+}
+@media(max-width:640px) {
+  .modern .msg-actions { gap:8px }
+  .modern .msg-actions button { min-width:76px }
+  .modern .msg-actions button:not(.reply-btn) { border-color:transparent; color:var(--text-secondary) }
 }
 </style>

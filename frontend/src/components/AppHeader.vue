@@ -1,6 +1,39 @@
 <template>
-  <slot>
-  <header class="header">
+  <template v-if="layout.mode==='modern'">
+    <header class="desk-head">
+      <h1>{{ pageTitle || titles[$route.name] || '绿邮' }}</h1>
+      <slot>
+        <template v-if="showScan">
+          <button v-if="!scanning" type="button" class="scan-primary" @click="emit('scan')">扫描</button>
+          <button v-else type="button" class="header-btn" :disabled="cancelling" @click="emit('cancel-scan')">
+            <span class="spinner spinner-sm" aria-hidden="true"></span>
+            {{ cancelling ? '取消中...' : '取消扫描' }}
+          </button>
+        </template>
+        <button v-if="showRefresh" :disabled="loading" title="刷新" aria-label="刷新" @click="emit('refresh')">
+          <DeskIcon name="refresh" :class="{rotating:loading}"/>
+        </button>
+      </slot>
+      <details ref="menu" @keydown.esc="closeMenu">
+        <summary aria-label="更多操作" title="更多操作"><DeskIcon name="more"/></summary>
+        <div class="desk-menu" @click="closeMenu">
+          <LayoutPicker/>
+          <button @click="emit('toggle-theme')">{{isDark?'浅色':'深色'}}模式</button>
+          <button v-if="$slots.default && showRefresh" :disabled="loading" @click="emit('refresh')">刷新数据</button>
+          <router-link v-for="(name,key) in tabs" :key="key" :to="{path:'/operations',query:{tab:key}}">{{name}}</router-link>
+          <router-link to="/events?tab=calls">通话中心</router-link>
+          <router-link to="/push-setup">推送接入</router-link>
+          <router-link to="/settings">设置</router-link>
+          <button class="header-btn logout" @click="emit('logout')">退出</button>
+        </div>
+      </details>
+    </header>
+    <span v-if="scanning && scanStatus" class="scan-progress" aria-live="polite">
+      扫描中：已探测 {{ scanStatus.probed ?? scanStatus.scanned ?? 0 }}/{{ scanStatus.total ?? scanStatus.total_ips ?? 0 }}，
+      发现 {{ scanStatus.found || 0 }} 台，失败 {{ scanStatus.failed || 0 }}
+    </span>
+  </template>
+  <header v-else class="header">
     <div class="header-left">
       <div class="logo" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -63,7 +96,6 @@
       <button type="button" class="header-btn logout" @click="emit('logout')">退出</button>
     </div>
   </header>
-  </slot>
 </template>
 
 <script setup>
@@ -74,7 +106,23 @@ import { startVisiblePoll } from '../utils/inbox54'
 import { api } from '../api/client'
 import { registerSessionReset } from '../utils/sessionReset'
 
+import DeskIcon from './DeskIcon.vue'
+import { useLayout } from '../composables/useLayout'
+const layout = useLayout()
+const titles = {Dashboard:'设备管理',Numbers:'号码管理',Inbox:'短信中心',Events:'事件中心',PushSetup:'推送接入'}
+const tabs = {overview:'工作台',alerts:'设备告警',tasks:'批量任务',backups:'配置备份',database:'数据库备份',timeline:'设备时间线'}
+const menu = ref(null)
+function closeMenu() {
+  if (menu.value) menu.value.open=false
+}
+function dismiss(event) {
+  if (menu.value && !menu.value.contains(event.target)) menu.value.open=false
+}
+onMounted(()=>document.addEventListener('click',dismiss))
+onUnmounted(()=>document.removeEventListener('click',dismiss))
+
 const props = defineProps({
+  pageTitle: String,
   unreadTotal: { type: Number, default: null },
   loading: { type: Boolean, default: false },
   scanning: { type: Boolean, default: false },
