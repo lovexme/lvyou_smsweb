@@ -394,7 +394,7 @@ onMounted(() => {
 .shortcuts-note { margin-top: 12px; }
 .about-info { display: flex; flex-direction: column; gap: 8px; font-size: 14px; color: var(--text-secondary); }
 .about-info strong { color: var(--text-primary); font-size: 16px; }
-.audit-card { grid-column: 1 / -1; }
+.audit-card { grid-column: 1 / -1; min-width: 0; }
 .audit-head { display: flex; justify-content: space-between; align-items: center; }
 .audit-head h3 { flex: 1; }
 .audit-head .btn-sm { margin-bottom: 18px; margin-left: 12px; }
