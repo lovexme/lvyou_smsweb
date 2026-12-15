@@ -1,6 +1,5 @@
-# lvyou-smsweb (Rust) Dockerfile — 阶段3定稿，未实跑（本机无 docker，见
-# deploy/README.md 验证清单）。构建上下文为仓库根：
-#   docker build -f deploy/Dockerfile -t lovexme/lvyou-smsweb:5.5.0 .
+# lvyou-smsweb (Rust) Dockerfile，构建上下文为仓库根目录。
+#   docker build -f deploy/Dockerfile -t lovexme/lvyou-smsweb:5.5.1 .
 # 三阶段：node 构建前端 -> rust 构建二进制 -> slim runtime（非 root）。
 # 基础镜像已钉版本 tag；发布时再钉 digest（name:tag@sha256:...），
 # digest 须在有网环境实取，本文不编造。
@@ -56,11 +55,12 @@ RUN groupadd --system --gid 1000 lvyou \
 COPY --from=rust-builder /tmp/lvyou-smsweb-rust /usr/local/bin/lvyou-smsweb-rust
 # 非敏感默认值可进镜像；BMUIPASS 绝不设默认——未设/默认口令后端拒绝启动，
 # 运行时经 compose 的 deploy/.env（0600）注入，永不进镜像层/argv。
-ENV BMDB=/var/lib/lvyou-smsweb/data.db \
+ENV BMCONTAINER=1 \
+    BMDB=/var/lib/lvyou-smsweb/data.db \
     SERVER_PORT=8000
 EXPOSE 8000
 VOLUME ["/var/lib/lvyou-smsweb"]
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:${SERVER_PORT:-8000}/api/health" || exit 1
+  CMD curl --noproxy "*" -fsS "http://127.0.0.1:${SERVER_PORT:-8000}/api/health" || exit 1
 USER lvyou:lvyou
 ENTRYPOINT ["/usr/local/bin/lvyou-smsweb-rust"]

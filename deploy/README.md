@@ -1,8 +1,89 @@
-# 部署说明（systemd / Docker）— v5.5.0
+# 绿邮管理台部署指南 · v5.5.1
 
-单进程单二进制 `lvyou-smsweb-rust`（双栈监听 0.0.0.0 + [::]），非 root
-运行，密码只进 0600 的 env 文件，永不进 unit/argv/镜像。变量全集见
-`env.example`（与 `src/config.rs` 对齐）。
+[面板安装](#面板安装) · [升级与回退](#升级与回退) · [故障排查](#故障排查) · [Docker 构建与外部卷部署](#docker) · [systemd](#systemd-安装生产)
+
+## 安装前确认
+
+| 设置 | 取值 |
+|---|---|
+| Web 端口 `SERVER_PORT` | 默认 `8000`。可选 1–65535，非 root 容器建议用未占用的高位端口，例如 `18080` |
+| 登录账号 `BMUIUSER` | 默认 `admin`，每次启动读取 |
+| 登录密码 `BMUIPASS` | 自行生成随机强密码，拒绝空值、`admin` 和已知占位值。两份 Compose 文件每次解析都要求填写，程序仅在首次初始化时采用。已有库在 UI「设置」里改密 |
+| 数据卷 | 容器内挂载目录为 `/var/lib/lvyou-smsweb`，默认库为其中的 `data.db`。挂载整个目录以保留 SQLite 辅助文件和快照 |
+
+仅在可信内网部署。程序监听所有 IPv4 接口，有条件时同时监听 IPv6。Linux Host 网络直接使用宿主端口，端口映射不生效。环境变量变更后需保留原卷、重建容器。单击“重启”不会应用新配置。
+
+配置模板见 [env.example](env.example)。配置文件权限设为 0600，不提交，不用 `source` 执行。Compose 的 `.env` 对未加引号和双引号的值会做变量插值，含 `$` 的值可用单引号。面板的普通环境变量输入框直接填原值。程序读取 `BMCONFIG` 时剥离一层成对的单引号或双引号，不做变量插值。`docker run --env-file` 会保留引号，不要照搬 Compose 引号。跨方式部署可选长随机字母数字密码。
+
+## 面板安装
+
+适合在 Linux NAS、1Panel 等平台**全新安装**，支持哪些架构以镜像清单为准。发布目标为 Linux AMD64 和 ARM64。只选下面一种方式。升级请跳过新建卷，先看[升级与回退](#升级与回退)。
+
+1. **直接拉取镜像**。填写 `lovexme/lvyou-smsweb:5.5.1` 或 `ghcr.io/lovexme/lvyou_smsweb:5.5.1`，选择 Host，设置上表三个环境变量。创建独立持久卷并挂到上表目录。若用宿主机文件夹，确保容器 UID/GID 1000:1000 对该目录有读写和进入权限。保留默认入口与运行用户，初次关闭自动重启。
+2. **纯镜像编排**。将 [compose.panel.yml](compose.panel.yml) 粘贴至面板编排页面。先在项目环境变量中设置 `BMUIPASS`，按需设置 `BMUIUSER`、`SERVER_PORT`、`LVYOU_IMAGE`。这份文件不依赖源码或 `env_file`，默认自动创建或复用 `lvyou-panel-data`。新装前确认该卷名未被其他实例占用。附加应用变量需在服务的 `environment` 中显式声明。面板若不支持项目变量插值，请改用直接拉取方式。
+
+安装完成后，用浏览器访问 `http://<服务器内网IP>:18080/api/health`（使用默认端口时换成 `8000`）。确认 `version` 为 `5.5.1`、`db` 为 `ok`，再去首页登录。重建并保留卷后，复核原数据仍在。
+
+两份 Compose 模板默认 `on-failure:3`，异常退出最多重试三次，Docker 服务重启后不会自动拉起。确认运行正常且需要开机启动时，设置 `LVYOU_RESTART=unless-stopped`，重建容器。面板直接创建的容器则修改面板的重启策略。
+
+## 升级与回退
+
+1. 核实原数据库路径 `BMDB` 和原部署配置。停写并备份数据库，保存到独立目录，保留原镜像或原程序及环境文件。SQLite 正在使用 WAL 时，请用[在线备份说明](../docs/upgrade-5.5.md#升级前)或停服后复制完整数据目录。
+2. systemd 用户保留旧环境和数据目录，按下文更新程序。若设置了 `BMSTATIC`，请同步更新外部前端或移除覆盖。若以前显式设置过在线判定窗口，检查它与新版本的默认值是否相符。
+3. Docker 用户在停掉原容器前运行以下命令，确认挂载类型及数据卷名。过去的 Compose 默认通常是 `deploy_lvyou-data`，项目名不同则前缀不同。旧版直接运行通常是 `lvyou-data`。以实际输出为准。
+
+```sh
+docker inspect --format '{{range .Mounts}}{{println .Type .Name .Source .Destination}}{{end}}' lvyou-smsweb
+```
+
+4. 使用源码版 Compose 时，如挂载类型是 `volume`，在保留的 `deploy/.env` 中填写 `LVYOU_DATA_VOLUME=原卷名`。用 `docker volume inspect 原卷名` 核实。5.5 将已有卷作为外部卷使用，找不到卷时停止启动。升级不要创建新卷。若为 `bind`，沿用原有的宿主目录挂载，替换 Compose 的服务挂载并移除文件底部的外部卷声明。保留原有的自定义数据库路径。
+5. 停止旧服务。使用原 Compose 项目名重建容器。若从直接运行切换到 Compose，可先重命名已停止的同名旧容器以免冲突。按下文 Docker 章节只执行构建或拉取和启动步骤，跳过新装初始化。不要执行带 `-v` 的清理操作。
+6. 检查健康接口返回 `5.5.1`，核对设备、收件箱和配置历史。若出现空库，立即停止服务并检查挂载及数据库路径。回退前另存升级后的数据库，恢复旧镜像、原配置和升级前独立数据库副本。升级后的新增数据不在旧副本中。
+
+面板原地更新时沿用原部署的卷名、路径和环境。若从外部卷切换到面板模板，务必先核实卷名，取消底部 `external: true` 的注释并设置 `LVYOU_DATA_VOLUME` 为原卷名，防止拼错名称时自动创建空卷。一次只运行一个写入该库的实例。
+
+## 故障排查
+
+先看面板日志或运行 `docker logs --tail 80 lvyou-smsweb`，按实际容器名替换。区分部署前报错、进程退出和健康检查失败。
+
+| 现象 | 先检查 |
+|---|---|
+| 找不到镜像或没有匹配架构 | 确认版本与平台已发布。不要继续使用旧缓存，可改为本地构建 |
+| Compose 报缺少变量或外部卷 | 面板要填项目变量，源码版要核实 `deploy/.env` 和已有卷。此时容器可能尚未创建 |
+| 容器退出或反复重启 | 暂停面板自动重启，核实首次密码、端口占用和数据路径，修正配置后重建 |
+| 无法打开数据库 | 检查挂载目标、目录权限、剩余空间及卷是否只读。不要通过删除原库解决 |
+| 容器运行但不健康 | 检查实际端口与 `/api/health` 返回。健康状态本身不会让普通 Docker Engine 自动重启容器 |
+| 能打开页面但无法登录 | 确认用户名和原数据卷，旧库仍使用此前密码。检查 Compose 变量插值是否改变了首次密码 |
+| 管理台可访问但没有设备 | 页面正常只表示管理服务可访问，不能证明宿主环境中的设备连接正常。记录平台、网络模式及错误信息供排查 |
+
+## Docker
+
+以下命令在本版源码根目录执行。使用 Linux 和 Docker Compose v2。host 网络直接监听宿主端口，默认 8000。两种镜像来源共用 `deploy/.env` 与同一外部卷。
+
+仅全新安装需要初始化文件和数据卷。
+
+```sh
+test -e deploy/.env || (umask 077 && cp deploy/env.example deploy/.env)
+# 编辑 deploy/.env，填写 BMUIPASS，核实 LVYOU_DATA_VOLUME
+docker volume create lvyou-data  # 如已改 LVYOU_DATA_VOLUME，用对应新卷名
+```
+
+**本地构建**适用于随包源码，构建时需要能够下载依赖。
+
+```sh
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+```
+
+**预编译镜像**需要先确认 5.5.1 已发布且包含目标平台。默认地址为 `lovexme/lvyou-smsweb:5.5.1`。如用 GHCR，在 `deploy/.env` 设置 `LVYOU_IMAGE=ghcr.io/lovexme/lvyou_smsweb:5.5.1` 并同步替换以下第一条命令中的镜像地址。拉取失败时不要继续运行旧镜像。
+
+```sh
+docker buildx imagetools inspect lovexme/lvyou-smsweb:5.5.1
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml pull && \
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --no-build
+```
+
+启动后执行 `curl -fsS http://127.0.0.1:8000/api/health`。如自行设置了端口，请按实际值替换。外部卷由用户管理，Compose 停止服务时保留数据。
 
 ## systemd 安装（生产）
 
@@ -39,7 +120,7 @@ curl -fsS http://127.0.0.1:8000/api/health
 （`POST /api/change-password`），改 env 不改已初始化口令。
 改端口等其他变量：改 env 后 `systemctl restart lvyou-smsweb`。
 
-## 升级与回滚
+## systemd 升级与回滚
 
 ```sh
 sudo deploy/install.sh --binary /path/to/new/lvyou-smsweb-rust
@@ -79,92 +160,17 @@ sudo userdel lvyou
 # 另行检查自己放的 DB 备份文件并删除
 ```
 
-## 从 v5.4 升级
+## 推送接收部署（可选）
 
-1. 核实原数据库路径 `BMDB` 和原部署配置。停写并备份数据库，保存到独立目录，保留原镜像或原程序及环境文件。SQLite 正在使用 WAL 时，请用上文的在线备份命令或停服后复制完整数据目录。
-2. systemd 用户保留旧环境和数据目录，按上文更新程序。若设置了 `BMSTATIC`，请同步更新外部前端或移除覆盖。若以前显式设置过在线判定窗口，检查它与新版本的默认值是否相符。
-3. Docker 用户在停掉原容器前运行以下命令，确认挂载类型及数据卷名。过去的 Compose 默认通常是 `deploy_lvyou-data`，项目名不同则前缀不同。旧版直接运行通常是 `lvyou-data`。以实际输出为准。
-
-```sh
-docker inspect --format '{{range .Mounts}}{{println .Type .Name .Source .Destination}}{{end}}' lvyou-smsweb
-```
-
-4. 如挂载类型是 `volume`，在保留的 `deploy/.env` 中填写 `LVYOU_DATA_VOLUME=原卷名`。用 `docker volume inspect 原卷名` 核实。5.5 将已有卷作为外部卷使用，找不到卷时停止启动。升级不要创建新卷。若为 `bind`，沿用原有的宿主目录挂载，替换 Compose 的服务挂载并移除文件底部的外部卷声明。保留原有的自定义数据库路径。
-5. 停止旧服务。使用原 Compose 项目名重建容器。若从直接运行切换到 Compose，可先重命名已停止的同名旧容器以免冲突。下节只执行构建或拉取步骤，跳过新装初始化。不要执行带 `-v` 的清理操作。
-6. 检查健康接口返回 `5.5.0`，核对设备、收件箱和配置历史。若出现空库，立即停止服务并检查挂载及数据库路径。回退前另存升级后的数据库，恢复旧镜像、原配置和升级前独立数据库副本。升级后的新增数据不在旧副本中。
-
-## Docker
-
-以下命令在本版源码根目录执行。使用 Linux Docker Compose 2.24 或更高版本。host 网络直接监听宿主端口，默认 8000。两种镜像来源共用 `deploy/.env` 与同一外部卷。
-
-仅全新安装需要初始化文件和数据卷。
-
-```sh
-test -e deploy/.env || (umask 077 && cp deploy/env.example deploy/.env)
-# 编辑 deploy/.env，填写 BMUIPASS，核实 LVYOU_DATA_VOLUME
-docker volume create lvyou-data
-```
-
-**本地构建**适用于随包源码，构建时需要能够下载依赖。
-
-```sh
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
-```
-
-**预编译镜像**需要先确认 5.5.0 已发布且包含目标平台。默认地址为 `lovexme/lvyou-smsweb:5.5.0`。如用 GHCR，在 `deploy/.env` 设置 `LVYOU_IMAGE=ghcr.io/lovexme/lvyou_smsweb:5.5.0` 并同步替换以下第一条命令中的镜像地址。拉取失败时不要继续运行旧镜像。
-
-```sh
-docker buildx imagetools inspect lovexme/lvyou-smsweb:5.5.0
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml pull && \
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --no-build
-```
-
-启动后执行 `curl -fsS http://127.0.0.1:8000/api/health`。如自行设置了端口，请按实际值替换。外部卷由用户管理，Compose 停止服务时保留数据。
-
-以下为历史版本说明。
-
-## v5.1.1 修复摘要与升级说明
-
-v5.1.1 是针对 v5.1.0 独立复核 10 项已复现问题的修复版（占位清单，
-以集成验证报告为准；**真机未验证**，先单机联调、暂缓批量写入）：
-
-1. WiFi 预览绑定设备实例身份：设备被替换/消失后旧预览失效，不会写到另一台。
-2. 短信结果不明时原样重试复用原请求号，丢响应不重复发送；明确再发才分配新号。
-3. 拨号/挂机区分已受理、执行完成、明确失败、结果未知，不再把受理显示为完成。
-4. 转发配置空响应/无成功证据标未确认，不再报成功。
-5. 双槽无卡（NOSIM）号码移出发送候选并标不可用，历史号码保留。
-6. 设备详情补齐当前 WiFi、信号、固件、运营商（型号与固件、PLMN 与运营商名分开）。
-7. 删除已存 WiFi 后回读核对，仍存在提示未确认，不再假报已删除。
-8. HTTP 日志读到末尾返回无记录，不再误报网关错误。
-9. OTA 仅检查超时不再解释为升级已触发，检查/下发/回读分开显示。
-10. 删掉最后一页唯一设备后夹紧页码重取，不再显示 0 台。
-
-另：Docker env 路径统一到 `deploy/.env`（见上）；`/api/health` 的
-`version` 改为完整三段版本 `"5.1.1"`（v5.1.0 为原版 `"5.1"`）。
-
-升级（systemd 与 Docker 通用）：
-
-- 旧数据库首次启动自动迁移，无需手工改库；升级前仍建议按上文
-  备份 DB，迁移后旧版二进制回滚不保证兼容新 schema。
-- 升级前生成的 WiFi/批量配置预览一律失效，升级后重新生成再执行。
-- env 不动：systemd 仍 `/etc/lvyou-smsweb/env`；Docker 按上文把
-  `.env` 放到 `deploy/.env`。已初始化口令仍以 DB 哈希为准。
-- 监控脚本若写死 health `version=="5.1"`，改为 `"5.1.1"`。
-
-## v5.2.0 推送接收部署（可选）
-
-默认禁用。启用：在 env（0600）设 `BMPUSHSECRET=<>=32字符随机串>` 后
-重启，设备侧上报地址填 `http://<服务器内网IP>:8000/api/push/device`
+默认禁用。启用：在 env（0600）设置至少 32 字符的随机 `BMPUSHSECRET` 后
+重建容器或重启 systemd 服务，设备侧上报地址填 `http://<服务器内网IP>:8000/api/push/device`
 并配请求头 `X-Push-Secret`（推荐）或路径 `/api/push/{secret}`。
 只许内网，勿做公网端口映射；来源非私网一律拒绝。
 与第三方转发二选一：setinf 多 URL 轮询分流不能并行，clean 模板与
 标准字段解析互斥，切换前记录原配置。消息开关下发未真机验证，
 向导（UI「推送接入」）只生成指引，不自动改设备配置。
-可选 `BMHEARTBEATWINDOWSECS`（默认300）、`BMPUSHRETENTIONDAYS`
+可选 `BMHEARTBEATWINDOWSECS`（默认2700）、`BMPUSHRETENTIONDAYS`
 （默认90，只删超期已读，0=不清理）。轮换密钥=改 env 并同步设备侧。
-升级自动迁移 schema v4（v5.2.1：devices AUTOINCREMENT +
-identity_unconfirmed），升级前备份 DB；当前 health version 为 "5.5.0"。
 v5.2.1 推送 GET 形态亦可接收（FORM query 或 ?p={JSON}，鉴权同
 POST），但密钥与正文进 URL 日志，能用 POST+请求头就不要用 GET；
 旧预览升级后失效需重新生成；普通转发/SIM 批量/批量删除 API
@@ -178,18 +184,7 @@ POST），但密钥与正文进 URL 日志，能用 POST+请求头就不要用 G
   能力全清、AF_NETLINK 保留）。
 - 密码：env 0600；模板与 install.sh 生成的 env 中 BMUIPASS 均
   留空，人工填强口令后才可启动；空/admin/已知占位值后端拒绝
-  启动（P1-17，BMPUSHSECRET/BMMETRICS_TOKEN 占位同理）。env 值
-  字面解析，特殊字符不会被 shell 执行；不要 `source` 这个文件。
+  启动（P1-17，BMPUSHSECRET/BMMETRICS_TOKEN 占位同理）。请遵守上面的引号规则；不要 `source` 这个文件。
 - 前端：rust-embed 内嵌单二进制，install/Docker 不再随包 static，
   unit/镜像不设 BMSTATIC（P1-16）；BMSTATIC 仅经 env 文件作
   外部目录覆盖（install.sh --static 热替换 UI/调试）。
-
-## 验证状态（2026-12-14，阶段3 D路）
-
-已实测：install.sh 临时前缀安装/启动 health/升级保留/幂等、
-systemd-analyze verify（临时路径副本）。细节见阶段3 D路报告。
-未实测：Docker 构建与 compose（含 v5.1.1 的 `config --quiet` 核验，
-本机无 docker，未实跑）、真机 systemd 下
-沙箱内扫描（PrivateDevices/ProtectProc/SystemCallFilter 等为代码
-推理安全，目标机须跑一次扫描 + `systemd-analyze security` 复核）、
-release 二进制（冒烟用 target/debug 构建）。

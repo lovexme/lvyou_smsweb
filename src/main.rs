@@ -21,6 +21,20 @@ async fn main() -> ExitCode {
         );
     }
     let port = config.port;
+    // 先占用必需的 IPv4 端口，避免端口冲突时触发数据库初始化、迁移或后台任务。
+    let v4_addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let v4 = match tokio::net::TcpListener::bind(v4_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            let hint = match e.kind() {
+                std::io::ErrorKind::AddrInUse => "端口已被占用，请检查重复实例或更改 SERVER_PORT",
+                std::io::ErrorKind::PermissionDenied => "无权绑定该端口，请尝试大于 1024 的 SERVER_PORT",
+                _ => "请检查 SERVER_PORT 和宿主机网络配置",
+            };
+            eprintln!("监听 {v4_addr} 失败: {e}。{hint}");
+            return ExitCode::FAILURE;
+        }
+    };
     let state = match AppState::new(config) {
         Ok(s) => s,
         Err(e) => {
@@ -35,14 +49,6 @@ async fn main() -> ExitCode {
     lvyou_smsweb_rust::probe::start(state.clone(), state.config.probe_interval_secs);
     let app = build_app(state);
 
-    let v4_addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let v4 = match tokio::net::TcpListener::bind(v4_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("监听 {v4_addr} 失败: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
     println!("listening on http://0.0.0.0:{port} (IPv4)");
     let app_v4 = app.clone();
     let serve_v4 = tokio::spawn(async move {

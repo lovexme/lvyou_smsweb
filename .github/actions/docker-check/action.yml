@@ -1,0 +1,58 @@
+name: Docker release checks
+description: Validate version, build and run both architectures before publishing
+inputs:
+  requested-version:
+    description: Optional version assertion for manual releases
+    required: false
+    default: ''
+outputs:
+  version:
+    description: Validated container version
+    value: ${{ steps.release.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - id: release
+      shell: bash
+      env:
+        REQUESTED: ${{ inputs.requested-version }}
+      run: |
+        set -euo pipefail
+        version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release version"; exit 1; }
+        if [[ -n "$REQUESTED" && "$REQUESTED" != "$version" ]] ||
+           [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+          echo "Requested version or release tag disagrees with Cargo.toml ($version)"
+          exit 1
+        fi
+        [[ "$(python3 -c 'import json; print(json.load(open("frontend/package.json"))["version"])')" == "$version" ]]
+        for file in deploy/docker-compose.yml deploy/compose.panel.yml; do
+          grep -Fq 'image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:'"$version"'}"' "$file"
+        done
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    - name: Validate both Compose definitions
+      shell: bash
+      run: |
+        set -euo pipefail
+        project=$(mktemp -d)
+        trap 'rm -rf "$project"' EXIT
+        mkdir "$project/deploy"
+        cp deploy/{docker-compose.yml,compose.panel.yml,env.example} "$project/deploy/"
+        cd "$project/deploy"
+        sed "s/^BMUIPASS=.*/BMUIPASS=$(openssl rand -hex 24)/" env.example > .env
+        docker compose --env-file .env -f docker-compose.yml config --quiet
+        docker compose --env-file .env -f compose.panel.yml config --quiet
+
+    # Warm the same Buildx builder used for local loads and the final push.
+    - name: Build both platforms without publishing
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        file: deploy/Dockerfile
+        platforms: linux/amd64,linux/arm64
+        outputs: type=cacheonly
+        cache-from: type=gha
+    - name: Verify container startup and persistence
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/smoke.sh" "${{ steps.release.outputs.version }}"

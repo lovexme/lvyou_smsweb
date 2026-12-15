@@ -104,6 +104,7 @@ impl AppState {
 pub fn build_app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(routes::health))
+        .route("/api/deployment", get(routes::deployment))
         .route("/api/operations", get(operations::overview))
         .route("/api/database", get(snapshots::index).post(snapshots::manual))
         .route("/api/database/policy", post(snapshots::save))

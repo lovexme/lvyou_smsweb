@@ -94,7 +94,8 @@ export const useScanStore = defineStore('scan', () => {
           completed = true
           const saveFailed = st.save_failed ? `，入库失败 ${st.save_failed} 台` : ''
           notice.set(
-            `扫描完成：${_countsText(st)}${saveFailed}`,
+            `扫描完成：${_countsText(st)}${saveFailed}` +
+              (st.found === 0 ? '。未发现设备不代表设备离线，请核对网络环境。容器部署信息见「设置 → 关于」。' : ''),
             st.found && !st.save_failed ? 'ok' : 'warn'
           )
           await devicesStore.refresh()

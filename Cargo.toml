@@ -1,9 +1,7 @@
 [package]
 name = "lvyou-smsweb-rust"
-# 版本单一源：与 frontend/package.json version、/api/health version
-# （src/routes.rs VERSION）三处同为 5.2.0（v5.2.0 起 health 返回完整
-# 三段版本，不再是原版的 "5.1"），升版三处同改。
-version = "5.5.0"
+# /api/health 自动使用此版本，发布时同步 frontend/package.json 和 Cargo.lock。
+version = "5.5.1"
 edition = "2021"
 description = "lovexme/lvyou_smsweb Rust 重写"
 license = "MIT"
