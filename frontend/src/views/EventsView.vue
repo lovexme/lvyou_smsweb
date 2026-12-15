@@ -30,6 +30,16 @@
       <button class="tab-btn" @click="$router.push('/dashboard')">设备列表</button>
     </div>
 
+    <div v-if="tab === 'calls'" class="call-tools">
+      <div role="group" aria-label="快速筛选通话" class="call-filters">
+        <button v-for="filter in callFilters" :key="filter.label" class="toolbar-btn"
+          :aria-pressed="directionFilter === filter.direction && stateFilter === filter.state"
+          @click="filterCalls(filter)">{{ filter.label }}</button>
+      </div>
+      <button class="toolbar-btn new-dial" :disabled="dialBusy" @click="prepareDial()">新建拨号</button>
+      <p>回拨只带入对方号码，进入拨号页后请手动选择 SIM 卡并确认拨出。</p>
+    </div>
+
     <div class="toolbar">
       <div class="toolbar-left ev-filters">
         <input
@@ -93,11 +103,16 @@
         <span class="ev-time-text">{{ formatTs(e.event_ts || e.received_ts) }}</span>
         <span class="ev-badge">{{ e.msg_type }} {{ eventTypeLabel(e.msg_type) }}</span>
         <span class="ev-main">
-          {{ e.summary || '-' }}
+          <template v-if="e.sim_issue">
+            <strong>{{ e.sim_issue.title }}</strong>
+            <span v-if="e.sim_issue.note != null" class="ev-sub">note={{ e.sim_issue.note }}</span>
+          </template>
+          <template v-else>{{ e.summary || '-' }}</template>
           <span v-if="e.peer" class="ev-sub">对方 {{ e.peer }}</span>
           <span v-if="e.slot" class="ev-sub">SIM{{ e.slot }}</span>
           <span v-if="e.sub_type != null" class="ev-sub">subType {{ e.sub_type }}</span>
           <span v-if="e.code != null" class="ev-sub">code {{ e.code }}</span>
+          <span v-if="e.sim_issue" class="ev-issue-hint">{{ e.sim_issue.hint }}</span>
         </span>
         <span class="ev-device-text">
           {{ e.devId || (e.device_id ? '#' + e.device_id : '未知设备') }}
@@ -125,6 +140,9 @@
         <span :class="['ev-state', `ev-state-${c.state}`]">
           {{ callStateLabel(c.state) }}
         </span>
+        <button v-if="callbackNumber(c)" class="toolbar-btn callback" :disabled="dialBusy"
+          :aria-label="'回拨 ' + callbackNumber(c) + '，打开拨号页'"
+          @click="prepareDial(c)">回拨</button>
       </div>
     </div>
 
@@ -139,10 +157,12 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
-import { useAuthStore, useNoticeStore, useScanStore } from '../stores'
+import { useMessaging } from '../composables/useMessaging'
+import { callbackNumber, callFilters, eventTab } from '../utils/callCenter'
+import { useAuthStore, useDialogStore, useNoticeStore, useScanStore } from '../stores'
 import AppHeader from '../components/AppHeader.vue'
 import Pagination from '../components/Pagination.vue'
 import { useDeviceActions } from '../composables/useDeviceActions'
@@ -167,7 +187,17 @@ const { scanning } = storeToRefs(scanStore)
 const { isDark, toggleTheme } = useTheme()
 const { startScanAdd, cancelScanAdd } = useDeviceActions()
 
-const tab = ref('events')
+const route = useRoute()
+const dialog = useDialogStore()
+const notices = useNoticeStore()
+const {
+  dialSender, dialPhone, ttsText, dialing, hangingUp, sending,
+  dialStatusText, hangupStatusText, hangupTarget
+} = useMessaging()
+const preparing = ref(false)
+const dialBusy = computed(() => preparing.value || sending.value || dialing.value || hangingUp.value)
+let session = 0
+const tab = ref(eventTab(route.query.tab))
 const items = ref([])
 const total = ref(0)
 const page = ref(1)
@@ -238,9 +268,57 @@ async function reload() {
 
 function switchTab(next) {
   if (tab.value === next) return
-  tab.value = next
-  page.value = 1
-  reload()
+  const query = { ...route.query }
+  if (next === 'calls') query.tab = 'calls'
+  else delete query.tab
+  router.push({ path: '/events', query })
+}
+
+watch(() => route.query.tab, value => {
+  if (route.path !== '/events' || tab.value === eventTab(value)) return
+  tab.value = eventTab(value)
+  items.value = []
+  resetFilters()
+})
+
+function filterCalls({ direction, state }) {
+  directionFilter.value = direction
+  stateFilter.value = state
+  applyFilters()
+}
+
+async function prepareDial(record = null) {
+  if (dialBusy.value || authStore.status !== 'authed') return
+  const phone = record ? callbackNumber(record) : ''
+  if (record && !phone) return
+  const generation = session
+  preparing.value = true
+  try {
+    if (dialSender.value || dialPhone.value || ttsText.value) {
+      const accepted = await dialog.confirm({
+        title: '替换当前拨号草稿？',
+        message: '将清除原号码、已选卡和 TTS 内容。若仍在通话，请先返回设备页挂机。',
+        confirmText: '替换并编辑',
+        cancelText: '保留草稿'
+      })
+      if (!accepted) return
+    }
+    if (generation !== session || tab.value !== 'calls' || authStore.status !== 'authed' ||
+        sending.value || dialing.value || hangingUp.value) return
+    const failure = await router.push({ path: '/dashboard', query: { compose: 'dial' } })
+    if (failure || generation !== session || authStore.status !== 'authed' ||
+        router.currentRoute.value.path !== '/dashboard') return
+    dialSender.value = ''
+    dialStatusText.value = ''
+    hangupStatusText.value = ''
+    hangupTarget.value = null
+    ttsText.value = ''
+    dialPhone.value = phone
+  } catch {
+    if (generation === session) notices.set('无法打开拨号页，请重试', 'err')
+  } finally {
+    preparing.value = false
+  }
 }
 
 function applyFilters() {
@@ -272,6 +350,7 @@ async function handleLogout() {
 
 // P1-14：会话失效/登出清事件/通话缓存与筛选；在途响应作废。
 const _unregisterSessionReset = registerSessionReset(() => {
+  session++
   loadSeq++
   tab.value = 'events'
   items.value = []
@@ -317,6 +396,29 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.call-tools, .call-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.call-tools { margin: 12px 0; }
+.call-tools p { margin: 0; width: 100%; color: var(--text-secondary); font-size: 13px; }
+.call-tools .new-dial { margin-left: auto; }
+.call-filters button[aria-pressed="true"], .new-dial {
+  color: var(--on-primary);
+  background: var(--primary);
+  border-color: var(--primary);
+}
+@media (max-width: 600px) {
+  .call-tools button, .callback { min-height: 40px; padding: 8px 11px; }
+  .ev-item .ev-main { min-width: 0; flex: 1 0 100%; }
+  .ev-item .ev-device-text { white-space: normal; overflow-wrap: anywhere; }
+  .ev-filters .ev-time, .ev-filters .ev-dt { min-width: 0; max-width: 100%; }
+  .ev-filters .ev-dt { flex: 1; }
+  .callback { margin-left: auto; }
+}
+
 .ev-filters {
   flex-wrap: wrap;
   gap: 8px;
@@ -371,6 +473,13 @@ onMounted(async () => {
   flex: 1;
   min-width: 200px;
   word-break: break-all;
+}
+.ev-issue-hint {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
 }
 .ev-sub {
   opacity: 0.7;

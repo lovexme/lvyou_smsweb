@@ -42,6 +42,8 @@
           <button class="btn-confirm" :disabled="loading" @click="emit('save')">保存卡号</button>
         </div>
 
+        <LedSchedule v-if="device.id" :key="device.id" :device="device" />
+
         <!-- Top5：已存 WiFi（真数据 wifilist；wifi_error 区分拉取失败与无 WiFi） -->
         <section class="detail-section">
           <div class="detail-section-head">
@@ -180,6 +182,7 @@
 </template>
 
 <script setup>
+import LedSchedule from './LedSchedule.vue'
 import { computed, onBeforeUnmount, onMounted } from 'vue'
 import { useDetail, wifiSsid, isCurrentWifi } from '../composables/useDetail'
 import { useDialogStore } from '../stores/dialog'

@@ -25,11 +25,13 @@ const otaPhaseText = ref('')
 const otaUpgradeLaunched = ref(false)
 // 检查快照设备集：升级/复查以此为准，选择集事后变更不串台。
 const _checkIds = ref([])
+const otaTargetLabel = ref('')
 let _checkSeq = 0
 
 // P1-14 会话失效/登出统一清理：OTA 结果/阶段/检查快照清并关
 // 弹窗；在途检查响应作废。
 export function resetOtaSession() {
+  otaTargetLabel.value = ''
   _checkSeq++
   showOtaModal.value = false
   otaResults.value = []
@@ -57,7 +59,18 @@ export function useOta() {
   const dialogStore = useDialogStore()
   const { selectedIds, selectedCount } = storeToRefs(devicesStore)
 
+  function openOtaSingle(device) {
+    if (showOtaModal.value || otaChecking.value || otaUpgrading.value || device?.status !== 'online' ||
+        !Number.isSafeInteger(device.id) || device.id < 1) return
+    resetOtaSession()
+    _checkIds.value = [device.id]
+    otaTargetLabel.value = [device.alias, device.ip, '#' + device.id].filter(Boolean).join(' · ')
+    showOtaModal.value = true
+  }
+
   function openOtaModal() {
+    if (showOtaModal.value || otaChecking.value || otaUpgrading.value) return
+    otaTargetLabel.value = ''
     if (!selectedCount.value) {
       setNotice('请先勾选设备', 'err')
       return
@@ -67,7 +80,7 @@ export function useOta() {
       return
     }
     otaResults.value = []
-    _checkIds.value = []
+    _checkIds.value = [...selectedIds.value]
     otaUpgradeLaunched.value = false
     _setPhase('idle')
     showOtaModal.value = true
@@ -137,7 +150,7 @@ export function useOta() {
     // 已升级确认/结果未确认的台不重复下发；升级后回读检查若仍显示
     // 可升级（新检查结果无 pending/upgraded 状态）才可再次升级。
     const targets = otaResults.value.filter(
-      r => r.ok && r.hasUpdate && r.status !== 'upgraded' &&
+      r => _checkIds.value.includes(r.id) && r.ok && r.hasUpdate && r.status !== 'upgraded' &&
         r.status !== 'pending' && r.status !== 'unknown'
     )
     if (!targets.length) {
@@ -145,6 +158,7 @@ export function useOta() {
       return
     }
     const targetIds = targets.map(r => r.id)
+    const ticket = _checkSeq
     const ok = await dialogStore.confirm({
       title: '确认 OTA 升级',
       message:
@@ -153,7 +167,7 @@ export function useOta() {
       confirmText: '升级',
       danger: true
     })
-    if (!ok) return
+    if (!ok || ticket !== _checkSeq || !showOtaModal.value || otaChecking.value || otaUpgrading.value) return
     otaUpgrading.value = true
     // 记录是否实际发起：请求发出即置 true；被 4xx 明确拒绝时改回
     // false（未下发到设备）；超时/断网/5xx 保持 true（结果未确认）。
@@ -206,6 +220,8 @@ export function useOta() {
     otaPhase,
     otaPhaseText,
     otaUpgradeLaunched,
+    openOtaSingle,
+    otaTargetLabel,
     openOtaModal,
     closeOtaModal,
     checkOta,

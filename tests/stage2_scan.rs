@@ -545,6 +545,12 @@ async fn groups_and_numbers_search_pagination() {
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["items"], serde_json::json!(["office", "shop"]));
 
+    let (status, one, _) = fx.get(&format!("/api/numbers?device_id={b}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["total"], 1);
+    assert_eq!(one["items"][0]["deviceId"], b);
+    assert_eq!(fx.get("/api/numbers?device_id=0").await.0, StatusCode::BAD_REQUEST);
+
     // 分页信封 + SQL 真分页
     let (status, v, raw) = fx.get("/api/numbers?page=1&page_size=2").await;
     assert_eq!(status, StatusCode::OK, "{raw}");

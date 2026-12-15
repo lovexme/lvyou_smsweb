@@ -52,6 +52,7 @@
         </label>
       </div>
       <div class="toolbar-right">
+        <button class="toolbar-btn compose-btn" :disabled="composing" @click="composeSms()">发短信</button>
         <button
           v-if="tab === 'inbox'"
           class="toolbar-btn"
@@ -93,10 +94,11 @@
       <p>{{ emptyText }}</p>
     </div>
 
-    <ul v-else class="msg-list">
+    <ul v-else ref="msgList" class="msg-list">
       <li
         v-for="item in items"
         :key="item.id"
+        :data-message-id="item.id"
         :class="['msg-item', { unread: tab === 'inbox' && !item.is_read }]"
       >
         <button class="msg-main" :aria-expanded="expandedId === item.id" @click="toggleItem(item)">
@@ -127,13 +129,23 @@
             </template>
           </span>
         </button>
-        <button
-          v-if="tab === 'inbox' && !item.is_read"
-          class="toolbar-btn mark-read-btn" :disabled="marking"
-          @click="updateRead(item)"
-        >
-          标为已读
-        </button>
+        <div class="msg-actions">
+          <button
+            v-if="makeReplyDraft(tab, item)"
+            class="toolbar-btn reply-btn"
+            :disabled="composing || sending"
+            :title="tab === 'inbox' ? '前往短信编辑，核对原卡槽后再发送' : '复制到编辑框，手动确认后再发送'"
+            @click="composeSms(item)"
+          >{{ tab === 'inbox' ? '回复' : '再编辑' }}</button>
+          <span v-else class="msg-meta">号码不可用</span>
+          <button
+            v-if="tab === 'inbox' && !item.is_read"
+            class="toolbar-btn" :disabled="marking"
+            @click="updateRead(item)"
+          >
+            标为已读
+          </button>
+        </div>
       </li>
     </ul>
 
@@ -153,12 +165,15 @@
 // v5.2.1 P1-15：接 AppHeader + page-shell，与其他页导航一致
 // （非设备页同 PushSetup 隐藏扫描，刷新=重取当前页）。
 // P1-14：列表/搜索/计数缓存注册会话清理，401/登出即清。
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { inboxTarget } from '../utils/inboxLinks.js'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { fetchVisiblePage, segmentMeta, segmentLabel, startVisiblePoll } from '../utils/inbox54'
 import { useRouter } from 'vue-router'
 import AppHeader from '../components/AppHeader.vue'
 import Pagination from '../components/Pagination.vue'
-import { useAuthStore } from '../stores'
+import { useAuthStore, useDialogStore, useNoticeStore } from '../stores'
+import { useMessaging } from '../composables/useMessaging'
+import { makeReplyDraft, stageReplyDraft } from '../utils/replyDraft.js'
 import { useTheme } from '../composables/useTheme'
 import { registerSessionReset } from '../utils/sessionReset'
 import {
@@ -173,6 +188,10 @@ import {
 
 const router = useRouter()
 const authStore = useAuthStore()
+const dialog = useDialogStore()
+const notices = useNoticeStore()
+const { sending, toPhone, content, smsPending } = useMessaging()
+const composing = ref(false)
 const { isDark, toggleTheme } = useTheme()
 
 const tab = ref('inbox')
@@ -182,7 +201,10 @@ const page = ref(1)
 const pageSize = ref(20)
 const pages = ref(0)
 const keyword = ref('')
-const unreadOnly = ref(false)
+const initialTarget = inboxTarget(router.currentRoute.value.query)
+const unreadOnly = ref(initialTarget.unread)
+const msgList = ref(null)
+let requestedId = initialTarget.messageId
 const statusFilter = ref('')
 const unreadCount = ref(0)
 const unmatchedCount = ref(0)
@@ -245,6 +267,20 @@ async function reload(targetPage = 1, quiet = false) {
     if (!items.value.some(row => row.id === expandedId.value)) expandedId.value = null
     error.value = ''
     stale.value = false
+    if (requestedId !== null) {
+      const id = requestedId
+      requestedId = null
+      // 工作台显示最新四条。只展开准确匹配的消息，不自动提交已读。
+      if (inbox && targetPage === 1 && !keyword.value && !unreadOnly.value) {
+        if (items.value.some(row => row.id === id)) {
+          expandedId.value = id
+          await nextTick()
+          if (current()) msgList.value?.querySelector('[data-message-id="' + id + '"]')?.scrollIntoView({ block: 'center' })
+        } else {
+          notices.set('该消息已不在首页，请通过搜索查找', 'warn')
+        }
+      }
+    }
   } catch (e) {
     if (!current()) return
     if (quiet && items.value.length) { stale.value = true; return }
@@ -259,6 +295,7 @@ async function reload(targetPage = 1, quiet = false) {
 
 function switchTab(next) {
   if (tab.value === next) return
+  requestedId = null
   items.value = []
   expandedId.value = null
   tab.value = next
@@ -273,6 +310,36 @@ watch(keyword, () => {
   if (authStore.status === 'guest') return
   searchTimer = setTimeout(() => reload(1), 400)
 })
+
+async function composeSms(item = null) {
+  if (composing.value || authStore.status !== 'authed') return
+  const draft = item ? makeReplyDraft(tab.value, item) : null
+  if (item && (!draft || sending.value)) return
+  const generation = session
+  composing.value = true
+  let cancel = () => {}
+  try {
+    if (draft && (toPhone.value || content.value)) {
+      const replace = await dialog.confirm({
+        title: '替换当前短信草稿？',
+        message: smsPending.value === 'unknown'
+          ? '上一条发送结果未确认。替换草稿前建议先核对发送记录，避免重复发送。'
+          : '将替换编辑框中的收件人和正文。进入编辑后，仍需手动点击发送。',
+        confirmText: '替换并编辑',
+        cancelText: '保留草稿'
+      })
+      if (!replace || generation !== session || sending.value) return
+    }
+    cancel = stageReplyDraft(draft)
+    const failure = await router.push({ path: '/dashboard', query: { compose: 'sms' } })
+    if (failure || router.currentRoute.value.path !== '/dashboard') cancel()
+  } catch {
+    cancel()
+    if (generation === session) notices.set('暂时无法打开短信编辑，请重试', 'err')
+  } finally {
+    composing.value = false
+  }
+}
 
 async function handleLogout() {
   await authStore.logout(true)
@@ -295,6 +362,7 @@ const _unregisterSessionReset = registerSessionReset(() => {
   pages.value = 0
   keyword.value = ''
   unreadOnly.value = false
+  requestedId = null
   statusFilter.value = ''
   unreadCount.value = 0
   unmatchedCount.value = 0
@@ -339,6 +407,12 @@ async function toggleItem(item) {
 }
 
 onMounted(() => {
+  if (initialTarget.unread || requestedId !== null) {
+    const query = { ...router.currentRoute.value.query }
+    delete query.unread
+    delete query.messageId
+    router.replace({ path: '/inbox', query })
+  }
   reload(1)
   stopPoll = startVisiblePoll(() => {
     if (!inFlight && !marking.value) reload(page.value, true)
@@ -398,7 +472,10 @@ onMounted(() => {
 .status-pill.tone-err { color: var(--danger, #dc2626); border-color: var(--danger, #dc2626); }
 .status-pill.tone-warn { color: var(--warning, #d97706); border-color: var(--warning, #d97706); }
 .status-pill.tone-info { color: var(--primary); border-color: var(--primary); }
-.mark-read-btn { flex: none; }
+.msg-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.toolbar-btn.compose-btn { color: var(--on-primary); background: var(--primary); border-color: transparent; }
+.toolbar-btn.compose-btn:hover:not(:disabled) { background: var(--primary-dark); }
+.reply-btn { color: var(--primary); background: var(--primary-glow); border-color: transparent; }
 .part-list { display: flex; flex-wrap: wrap; gap: 6px; max-width: 100%; }
 .part-summary { color: var(--text-muted); font-size: 13px; }
 .part-list .status-pill { white-space: normal; overflow-wrap: anywhere; }
@@ -406,7 +483,10 @@ onMounted(() => {
 .retention-hint span { color: var(--warning); }
 @media (max-width: 640px) {
   .msg-time { margin-left: 0; width: 100%; }
-  .mark-read-btn { min-height: 44px; padding: 6px 8px; font-size: 12px; }
+  .msg-item { flex-direction: column; }
+  .msg-main { width: 100%; }
+  .msg-actions { width: 100%; justify-content: flex-end; }
+  .toolbar-btn { min-height: 44px; padding: 6px 12px; }
   .toolbar-left, .toolbar-right { width: 100%; }
   .search-input { flex: 1; min-width: 0; }
 }

@@ -6,15 +6,20 @@
         <button type="button" role="tab" :aria-selected="mode === 'sms'" :class="['mode-tab', { active: mode === 'sms' }]" @click="layout.collapsed = false; emit('update:mode', 'sms')">短信</button>
         <button type="button" role="tab" :aria-selected="mode === 'dial'" :class="['mode-tab', { active: mode === 'dial' }]" @click="layout.collapsed = false; emit('update:mode', 'dial')">拨号</button>
       </div>
+      <button v-if="mode === 'sms' && auth.authed && auth.username" type="button"
+        class="fold template-toggle" :aria-expanded="templatesOpen && !layout.collapsed"
+        aria-label="常用短信模板" @click="toggleTemplates">模板</button>
       <button type="button" class="fold" :aria-expanded="!layout.collapsed" @click="layout.collapsed = !layout.collapsed">
         {{ layout.collapsed ? '展开 ▾' : '收起 ▴' }}
       </button>
     </div>
     <div v-show="!layout.collapsed" class="compose-fields">
+    <SmsTemplates v-if="templatesOpen && mode === 'sms' && auth.authed && auth.username"
+      :key="auth.username" :user="auth.username" :content="content" :sending="sending" @insert="insertTemplate" />
     <div v-show="mode === 'sms'" class="form-grid">
       <SenderSelect :value="sender" @update:value="emit('update:sender', $event)" />
       <input :value="toPhone" class="form-input" placeholder="收件人号码" inputmode="tel" @input="emit('update:toPhone', $event.target.value)" />
-      <textarea :value="content" class="form-textarea" placeholder="短信内容（最多500字）..." rows="2" @input="emit('update:content', $event.target.value)"></textarea>
+      <textarea ref="smsInput" :value="content" class="form-textarea" placeholder="短信内容（最多500字）..." rows="2" @input="emit('update:content', $event.target.value)"></textarea>
       <div v-if="smsPending" :class="['sms-pending', smsPending === 'unknown' ? 'tone-warn-box' : 'tone-err-box']" role="alert">
         <span v-if="smsPending === 'unknown'">
           上次发送结果未确认（可能已下发）。查询结果只读取发送记录，不会重复下发；
@@ -77,10 +82,30 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { nextTick, ref } from 'vue'
+import { useAuthStore } from '../stores'
+import SmsTemplates from './SmsTemplates.vue'
 import { useLayout } from '../composables/useLayout'
 const layout = useLayout()
 const panel = ref(null)
+const auth = useAuthStore()
+const templatesOpen = ref(false)
+const smsInput = ref(null)
+
+function toggleTemplates() {
+  templatesOpen.value = layout.collapsed || !templatesOpen.value
+  layout.collapsed = false
+}
+
+function insertTemplate(text) {
+  emit('update:content', text)
+  templatesOpen.value = false
+  nextTick(() => {
+    smsInput.value?.focus()
+    smsInput.value?.setSelectionRange(text.length, text.length)
+  })
+}
+
 function focusNumber() {
   panel.value?.scrollIntoView({ block: 'center' })
   const inputs = panel.value?.querySelectorAll('input[inputmode="tel"]')
@@ -128,6 +153,11 @@ const emit = defineEmits([
 </script>
 
 <style scoped>
+.template-toggle { color:var(--primary) }
+.template-toggle[aria-expanded="true"] { background:var(--primary-glow) }
+@media (max-width: 480px) {
+  .section-header .mode-tab,.section-header .fold { padding:8px; font-size:12px }
+}
 .dial-actions {
   display: flex;
   gap: 10px;

@@ -12,11 +12,12 @@ const links = [
 <template>
   <nav class="workspace-nav" aria-label="现代导航">
     <strong>绿邮 <small>控制台</small></strong>
-    <router-link v-for="[path,label,icon] in links" :key="path" :to="path">
+    <router-link v-for="[path,label,icon] in links"  :key="path" :to="path" :aria-label="label" :title="label">
       <svg width="19" height="19" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path :d="icon"/></svg>
-      {{ label }}
+      <span>{{ label }}</span>
     </router-link>
     <div class="side-links">
+      <router-link to="/events?tab=calls" :class="{current:$route.path==='/events' && $route.query.tab==='calls'}">通话中心</router-link>
       <router-link v-for="(label,tab) in {alerts:'设备告警',tasks:'批量任务',backups:'配置备份',database:'数据库备份',timeline:'设备时间线'}"
         :key="tab" :to="{path:'/operations',query:{tab}}"
         :class="{current:$route.path==='/operations' && $route.query.tab===tab}">{{ label }}</router-link>

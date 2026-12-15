@@ -115,6 +115,7 @@
 
     <DeviceGrid
       @compose="chooseSim"
+      @ota-one="openOtaSingle"
       v-if="activeTab === 'devices'"
       :devices="filteredDevices"
       :selected-ids="selectedIds"
@@ -153,6 +154,7 @@
     <OtaModal
       v-if="showOtaModal"
       :results="otaResults"
+      :target-label="otaTargetLabel"
       :loading="otaChecking"
       :upgrading="otaUpgrading"
       :phase-text="otaPhaseText"
@@ -302,6 +304,8 @@ import { BATCH_MAX } from '../api/endpoints'
 import { forwardResultKind, forwardResultLabel } from '../utils/v511'
 import LayoutPicker from '../components/LayoutPicker.vue'
 import { useLayout } from '../composables/useLayout'
+import { takeReplyDraft } from '../utils/replyDraft.js'
+import { fetchNumbersPage } from '../api/endpoints'
 import { rememberSenderLabel } from '../utils/senderLabelCache'
 import AppHeader from '../components/AppHeader.vue'
 import StatsGrid from '../components/StatsGrid.vue'
@@ -451,6 +455,8 @@ const {
   otaPhaseText,
   otaUpgradeLaunched,
   openOtaModal,
+  openOtaSingle,
+  otaTargetLabel,
   closeOtaModal,
   checkOta,
   upgradeOta
@@ -470,7 +476,10 @@ function openEnhancedForward() {
 
 // P1-14：会话失效/登出关增强转发弹窗（卸载即清其表单密钥）并
 // 复位页签/卡槽选择；其余模块级状态由各 composable 自行清理。
+let active = true
+onUnmounted(() => { active = false })
 const _unregisterSessionReset = registerSessionReset(() => {
+  active = false
   showEnhancedForward.value = false
   activeTab.value = 'devices'
   batchSlot.value = 1
@@ -521,9 +530,35 @@ const shortcuts = {
 }
 useKeyboardShortcuts(shortcuts)
 
+async function restoreOriginalSender(draft) {
+  let sender
+  if (draft.deviceId && draft.slot) {
+    try {
+      const result = await fetchNumbersPage({ deviceId: draft.deviceId, pageSize: 2 })
+      sender = result.items.find(item => item.deviceId === draft.deviceId &&
+        item.slot === draft.slot && item.available === true && item.number)
+    } catch { /* Leave the selector empty when the original slot cannot be verified. */ }
+  }
+  if (!active || fromSelected.value || commMode.value !== 'sms' || toPhone.value !== draft.phone) return
+  if (!sender) {
+    useNoticeStore().set('原卡不可用或无法确认，请手动选择发送卡', 'warn')
+    return
+  }
+  const key = sender.deviceId + '|' + sender.slot
+  rememberSenderLabel(key, sender.number + ' (' + sender.ip + ' · SIM' + sender.slot + ')')
+  fromSelected.value = key
+}
+
 onMounted(async () => {
-  const { compose, focus } = router.currentRoute.value.query
-  if (compose || focus) router.replace({ query: {} })
+  const { compose, focus, deviceId } = router.currentRoute.value.query
+  if (compose || focus || deviceId) router.replace({ query: {} })
+  const draft = compose === 'sms' ? takeReplyDraft() : null
+  if (draft && !sending.value) {
+    fromSelected.value = ''
+    toPhone.value = draft.phone
+    content.value = draft.content
+    restoreOriginalSender(draft)
+  }
   if (compose === 'sms' || compose === 'dial') {
     commMode.value = compose
     layout.collapsed = false
@@ -537,7 +572,11 @@ onMounted(async () => {
   // restore 三态：authed 拉数据；guest 跳登录；unknown（断网/5xx）
   // 不销毁会话、不踢登录，提示后仍尝试拉数据核对。
   const ok = await authStore.restore()
+  if (!active) return
   if (ok) {
+    if (typeof deviceId === 'string' && /^[1-9]\d*$/.test(deviceId) && Number.isSafeInteger(+deviceId)) {
+      showDetail({ id: +deviceId })
+    }
     await devicesStore.refresh()
   } else if (authStore.status === 'guest') {
     router.push('/login')

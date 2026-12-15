@@ -14,6 +14,7 @@ pub mod devices;
 pub mod error;
 pub mod events_routes;
 pub mod inbox_routes;
+pub mod led;
 pub mod mock_device;
 pub mod operations;
 pub mod platform;
@@ -113,6 +114,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/logout", post(routes::logout))
         .route("/api/change-password", post(routes::change_password))
         .merge(device_routes::router())
+        .route("/api/devices/{id}/led", get(led::read).post(led::write))
         .merge(scan_routes::router())
         .merge(comm_routes::router())
         .merge(config_routes::router())

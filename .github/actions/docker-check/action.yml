@@ -19,14 +19,21 @@ runs:
       run: |
         set -euo pipefail
         version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
-        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release version"; exit 1; }
+        # Validate beta pull requests without publishing prereleases to stable channels.
+        files=(deploy/docker-compose.yml deploy/compose.panel.yml)
+        if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ && "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          files=(deploy/docker-compose.yml)
+        elif ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "Invalid release version or beta publication attempt"
+          exit 1
+        fi
         if [[ -n "$REQUESTED" && "$REQUESTED" != "$version" ]] ||
            [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
           echo "Requested version or release tag disagrees with Cargo.toml ($version)"
           exit 1
         fi
         [[ "$(python3 -c 'import json; print(json.load(open("frontend/package.json"))["version"])')" == "$version" ]]
-        for file in deploy/docker-compose.yml deploy/compose.panel.yml; do
+        for file in "${files[@]}"; do
           grep -Fq 'image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:'"$version"'}"' "$file"
         done
         echo "version=$version" >> "$GITHUB_OUTPUT"

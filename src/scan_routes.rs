@@ -1678,6 +1678,13 @@ async fn numbers(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<Resp
     )";
     let mut where_sql = String::from(" WHERE 1=1");
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    // Resolve the original sender from the local numbers table, independent of pagination.
+    if let Some(value) = query_get(&params, "device_id") {
+        let id = value.parse::<i64>().ok().filter(|id| *id > 0)
+            .ok_or_else(|| ApiError::bad_request("device_id 必须是正整数"))?;
+        where_sql.push_str(" AND deviceId=?");
+        args.push(Box::new(id));
+    }
     if !group.is_empty() && group != "all" {
         where_sql.push_str(" AND grp=?");
         args.push(Box::new(group.clone()));

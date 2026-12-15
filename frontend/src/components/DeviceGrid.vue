@@ -17,7 +17,7 @@ const props = defineProps({
   showEmptyScan: { type: Boolean, default: true }
 })
 
-const emit = defineEmits(['compose', 'toggle-select', 'show-detail', 'rename', 'set-group', 'delete'])
+const emit = defineEmits(['ota-one', 'compose', 'toggle-select', 'show-detail', 'rename', 'set-group', 'delete'])
 
 const { scanning } = storeToRefs(useScanStore())
 const { startScanAdd, pingOne, restartOne, slotRestartOne, restartBusy } = useDeviceActions()
@@ -171,6 +171,7 @@ function handleDrop(e, targetDevice) {
 
       <div class="card-ops">
         <button class="card-op-btn" @click="pingOne(d)" title="探活（成功刷新在线状态）">探活</button>
+        <button type="button" class="card-op-btn" :disabled="d.status !== 'online'" @click="emit('ota-one', d)" :aria-label="'检查 ' + d.ip + ' 固件版本'">OTA</button>
         <button class="card-op-btn danger" :disabled="restartBusy || d.status !== 'online'" :title="d.status !== 'online' ? '设备离线，无法重启' : '重启整机（需确认）'" @click="restartOne(d)">重启</button>
         <button type="button" class="card-op-btn danger" :disabled="restartBusy || d.status !== 'online'" @click="slotRestartOne(d, 1)" title="重启 SIM1 卡槽（需确认）">卡1重启</button>
         <button type="button" class="card-op-btn danger" :disabled="restartBusy || d.status !== 'online'" @click="slotRestartOne(d, 2)" title="重启 SIM2 卡槽（需确认）">卡2重启</button>

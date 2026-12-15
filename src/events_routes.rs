@@ -824,6 +824,12 @@ async fn list_events(
             "received_ts": received_ts.unwrap_or(0),
             "event_ts": event_ts.unwrap_or(0),
         });
+        // 历史 209 也能显示原因，无需迁移或让前端请求原始推送。
+        if msg_type == 209 {
+            let parsed = raw.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let (note, title, hint) = crate::push::sim_issue(parsed.as_ref().and_then(|v| v.get("note")));
+            item["sim_issue"] = json!({ "note": note, "title": title, "hint": hint });
+        }
         if want_raw {
             let raw_text = raw.unwrap_or_default();
             item["raw"] = match serde_json::from_str::<Value>(&raw_text) {

@@ -1,11 +1,12 @@
 <template>
   <div class="modal-overlay" @click.self="emit('close')">
-    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-label="批量 OTA 升级">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" :aria-label="targetLabel ? '单台 OTA 升级' : '批量 OTA 升级'">
       <div class="modal-header">
-        <h3>批量 OTA 升级</h3>
+        <h3>{{ targetLabel ? '单台 OTA 升级' : '批量 OTA 升级' }}</h3>
         <button type="button" class="modal-close" aria-label="关闭" :disabled="loading || upgrading" @click="emit('close')">×</button>
       </div>
       <div class="modal-body">
+        <p v-if="targetLabel" class="modal-hint">仅操作 {{ targetLabel }}，不影响批量勾选。</p>
         <!-- 阶段文案：检查/下发/回读分开；只检查失败不说已触发升级 -->
         <p v-if="phaseText" class="modal-hint ota-phase" role="status">{{ phaseText }}</p>
         <div v-if="results.length === 0 && !loading" class="ota-check-section">
@@ -83,6 +84,7 @@
 import { computed } from 'vue'
 
 const props = defineProps({
+  targetLabel: { type: String, default: '' },
   results: { type: Array, default: () => [] },
   loading: { type: Boolean, default: false },
   upgrading: { type: Boolean, default: false },

@@ -188,8 +188,35 @@ pub fn start(state: Arc<AppState>) {
     });
 }
 
+// Two bounded range queries for the rolling series, including the current hour.
+fn hourly(db: &Connection, now: i64) -> Result<Vec<Value>> {
+    let start = now.div_euclid(3600) * 3600 - 23 * 3600;
+    let mut hours: Vec<_> = (0..24)
+        .map(|i| json!({"hour":start+i*3600,"incoming":0,"outgoing":0}))
+        .collect();
+    for (field, sql) in [
+        ("incoming", "SELECT (received_ts-?1)/3600, COUNT(*) FROM sms_inbox WHERE received_ts BETWEEN ?1 AND ?2 GROUP BY 1"),
+        ("outgoing", "SELECT (created_ts-?1)/3600, COUNT(*) FROM sms_sent WHERE created_ts BETWEEN ?1 AND ?2 GROUP BY 1"),
+    ] {
+        let mut stmt = db.prepare(sql)?;
+        let mut rows = stmt.query([start, now])?;
+        while let Some(row) = rows.next()? {
+            if let Some(hour) = hours.get_mut(row.get::<_, usize>(0)?) {
+                hour[field] = json!(row.get::<_, i64>(1)?);
+            }
+        }
+    }
+    Ok(hours)
+}
+
 fn summary(db: &Connection, now: i64, window: i64) -> Result<Value> {
     let f = fleet(db, now, window, true)?;
+    // Match the unfiltered numbers page, including offline cards with known numbers.
+    let sim_count: i64 = db.query_row(
+        "SELECT COUNT(NULLIF(TRIM(sim1number),'')) + COUNT(NULLIF(TRIM(sim2number),'')) FROM devices",
+        [], |row| row.get(0),
+    )?;
+    let hours = hourly(db, now)?;
     let start = (now + ZONE).div_euclid(DAY) * DAY - ZONE - 6 * DAY;
     let mut days = Vec::new();
     for i in 0..7 {
@@ -221,7 +248,7 @@ fn summary(db: &Connection, now: i64, window: i64) -> Result<Value> {
     }
     Ok(
         json!({"ok":true,"ts":now,"window":window,"total":f.total,"online":f.online,
-        "warnings":f.warnings,"days":days,"devices":f.devices}),
+        "warnings":f.warnings,"hours":hours,"sim_count":sim_count,"days":days,"devices":f.devices}),
     )
 }
 
@@ -271,16 +298,25 @@ mod tests {
     #[test]
     fn aggregates_calendar_and_signals_without_filling_gaps() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE devices(id,alias,devId,ip,lastSeen,sim1_status,sim2_status,sim1signal,sim2signal,identity_unconfirmed);
+        db.execute_batch("CREATE TABLE devices(id,alias,devId,ip,lastSeen,sim1_status,sim2_status,sim1signal,sim2signal,identity_unconfirmed,sim1number,sim2number);
         CREATE TABLE sms_sent(created_ts,status); CREATE TABLE sms_inbox(received_ts);
         CREATE TABLE call_records(started_ts);
-        INSERT INTO devices VALUES(1,'A','','',864000,'OK','NOSIM',70,0,0),(2,'B','','',863699,'OK','',10,0,0);
+        INSERT INTO devices VALUES(1,'A','','',864000,'OK','NOSIM',70,0,0,'123',' '),(2,'B','','',863699,'OK','',10,0,0,'456',NULL);
         INSERT INTO sms_sent VALUES(835200,'failed'),(835199,'delivered');
         INSERT INTO sms_inbox VALUES(864000);INSERT INTO call_records VALUES(863998);").unwrap();
         init(&db).unwrap();
         sample(&db, 864000, 300).unwrap();
         let x = summary(&db, 864000, 300).unwrap();
         assert_eq!(x["online"], 1);
+        assert_eq!(x["sim_count"], 2);
+        assert_eq!(x["hours"].as_array().unwrap().len(), 24);
+        assert_eq!(x["hours"][23]["incoming"], 1);
+        assert_eq!(x["hours"][15]["outgoing"], 1);
+        assert_eq!(x["hours"][14]["outgoing"], 1);
+        db.execute_batch("INSERT INTO sms_inbox VALUES(781199),(781200),(864001)").unwrap();
+        let hours = hourly(&db, 864000).unwrap();
+        assert_eq!(hours[0]["incoming"], 1);
+        assert_eq!(hours[23]["incoming"], 1);
         assert_eq!(x["warnings"].as_array().unwrap().len(), 2);
         let days = &x["days"];
         assert_eq!(days[6]["signal"], 70.0);

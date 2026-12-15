@@ -112,6 +112,7 @@ export async function fetchDevicesPage(options = {}) {
 
 export async function fetchNumbersPage(options = {}) {
   const params = _pageParams(options)
+  if (options.deviceId != null) params.device_id = options.deviceId
   const resp = await api.get('/api/numbers', { params, ...T_NORMAL })
   const data = resp.data || {}
   return {

@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { useAuthStore, useDevicesStore } from '../stores'
+import { useAuthStore } from '../stores'
 import { api } from '../api/client'
 import { useTheme } from '../composables/useTheme'
 import { registerSessionReset } from '../utils/sessionReset'
@@ -9,14 +9,18 @@ import { useLayout } from '../composables/useLayout'
 import AppHeader from '../components/AppHeader.vue'
 import BackupPanel from '../components/BackupPanel.vue'
 import DatabasePanel from '../components/DatabasePanel.vue'
+import WorkbenchPanel from '../components/WorkbenchPanel.vue'
 import TaskPanel from '../components/TaskPanel.vue'
 
 const layout = useLayout()
 const { isDark, toggleTheme } = useTheme()
-const auth = useAuthStore(), devices = useDevicesStore()
+const auth = useAuthStore()
+const unread = ref(null)
 const route = useRoute(), router = useRouter()
 const tabs = { overview: '运行概览', alerts: '设备告警', tasks: '批量任务', backups: '配置备份', database:'数据库备份', timeline:'设备时间线' }
 const tab = computed(() => Object.hasOwn(tabs, route.query.tab) ? route.query.tab : 'overview')
+const modernHome = computed(() => layout.mode === 'modern' && tab.value === 'overview')
+const details = ref(false)
 const busy = ref(false), report = ref(null), error = ref('')
 const metric = ref('incoming'), filter = ref('all'), page = ref(1)
 const metrics = { incoming:'收件', outgoing:'发送记录', failed:'发送失败', delivered:'确认送达', calls:'通话', online:'在线率', signal:'信号' }
@@ -32,11 +36,11 @@ const alerts = computed(()=>(report.value?.warnings || []).filter(a=>
 const pages = computed(()=>Math.max(1,Math.ceil(alerts.value.length/15)))
 watch(pages,n=> { page.value=Math.min(n,page.value) })
 watch(filter,()=> { page.value=1 })
+watch(()=>[route.query.tab,route.query.filter],()=>{
+  filter.value = ['offline','sim'].includes(route.query.filter) ? route.query.filter : 'all'
+},{immediate:true})
 function viewDevice(item) {
-  devices.groupFilter='all'
-  devices.searchText=item.name
-  devices.devicesPage=1
-  router.push('/dashboard')
+  router.push({ path:'/dashboard', query:{deviceId:item.id} })
 }
 const deviceId=ref(0), notice=ref(''), notify=ref(false), notifyHelp=ref('')
 const deviceNames=computed(()=>new Map((report.value?.devices || []).map(d=>[d.id,d.name])))
@@ -102,14 +106,8 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
 
 <template>
   <div class="page-shell">
-    <AppHeader :show-scan="false" :loading="busy" :is-dark="isDark" @refresh="load"
+    <AppHeader :show-scan="false" :loading="busy" @unread="unread=$event" :is-dark="isDark" @refresh="load"
       @open-settings="router.push('/settings')" @toggle-theme="toggleTheme" @logout="logout" />
-    <div v-if="layout.mode === 'modern' && tab === 'overview'" class="desk-tools">
-      <router-link to="/dashboard?compose=sms">发短信</router-link>
-      <router-link to="/dashboard?compose=dial">拨号</router-link>
-      <router-link to="/dashboard?focus=ota">OTA 升级</router-link>
-      <router-link to="/dashboard">设备管理</router-link>
-    </div>
     <nav class="tab-bar ops-tabs" aria-label="运维">
       <router-link v-for="(name,key) in tabs" :key="key" :to="{path:'/operations',query:{tab:key}}"
         class="tab-btn" :class="{active:key===tab}">
@@ -126,13 +124,19 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
       <div v-if="error" class="ops-note" role="alert">{{ error }}</div>
       <div class="ops-note" v-if="!report && busy">正在读取运维数据…</div>
       <template v-if="report">
-        <section class="ops-grid">
+        <template v-if="modernHome">
+          <WorkbenchPanel :report="report" :unread="unread"/>
+          <button type="button" class="toolbar-btn" :aria-expanded="details" @click="details=!details">
+            {{ details ? '收起统计明细' : '展开统计明细 · 送达、失败率、通话、在线率与信号' }}
+          </button>
+        </template>
+        <section v-if="!modernHome || details" class="ops-grid">
           <router-link to="/dashboard"><span>当前在线 / 总设备</span><strong>{{ report.online }} / {{ report.total }}</strong></router-link>
           <router-link to="/operations?tab=alerts"><span>告警设备</span><strong :class="{dot:report.warnings.length}">{{ report.warnings.length }}</strong></router-link>
           <router-link to="/inbox"><span>近 7 日收件</span><strong>{{ sum('incoming') }}</strong></router-link>
           <div><span>近 7 日发送失败率</span><strong>{{ sum('outgoing') ? (100*sum('failed')/sum('outgoing')).toFixed(1)+'%' : '—' }}</strong></div>
         </section>
-        <section class="ops-card" v-if="tab==='overview'">
+        <section class="ops-card" v-if="tab==='overview' && (!modernHome || details)">
           <div class="ops-head"><h2>近 7 日趋势</h2>
             <select v-model="metric" class="filter-select" aria-label="统计指标">
               <option v-for="(label,key) in metrics" :key="key" :value="key">{{ label }}</option>
@@ -171,7 +175,7 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
             <div>{{d.change}} · {{d.online?'在线':'离线'}} · 信号 {{d.signal==null?'—':d.signal+'%'}}<p v-if="d.issues">{{d.issues}}</p></div>
           </div>
         </section>
-        <section v-else class="ops-card">
+        <section v-else-if="tab==='alerts'" class="ops-card">
           <div class="ops-head"><h2>当前告警</h2>
             <select class="filter-select" aria-label="告警类型" v-model="filter">
               <option value="all">全部</option><option value="offline">离线</option><option value="sim">SIM 异常</option>
@@ -198,6 +202,7 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
   </div>
 </template>
 <style scoped>
+button[aria-expanded]{white-space:normal}
 .trend{display:flex;gap:4px}.trend .ops-track{flex:1;max-width:44px;height:96px;margin:10px 0}
 
 .ops-tabs{display:flex;flex-wrap:wrap;gap:4px}.ops-tabs .tab-btn{flex:1 1 auto;text-decoration:none;text-align:center;padding:11px 8px}

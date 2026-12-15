@@ -368,7 +368,15 @@ fn handle_push(
 
     let raw_redacted = redact_push_value(&parsed.raw_value, msg_type);
     let raw_json = raw_redacted.to_string();
-    let summary = summarize(msg_type, &peer);
+    let summary = if msg_type == Some(209) {
+        let (note, title, _) = sim_issue(fields.get("note"));
+        match note {
+            Some(n) => format!("209 SIM错误 · {title}（note={n}）"),
+            None => summarize(msg_type, &peer),
+        }
+    } else {
+        summarize(msg_type, &peer)
+    };
     let dedupe_key = dedupe_key(
         fields,
         msg_type,
@@ -747,6 +755,35 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// 设备推送手册《209 - SIM卡错误》。note 与命令响应 code 含义不同。
+/// 固件可能以表单字符串或 JSON 数字上报。仅提取短数字代码，不回显任意文本。
+pub(crate) fn sim_issue(note: Option<&Value>) -> (Option<u16>, &'static str, &'static str) {
+    let number = match note {
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            if s.len() <= 5 && s.bytes().all(|c| c.is_ascii_digit()) {
+                s.parse::<u16>().ok()
+            } else {
+                None
+            }
+        }
+        Some(Value::Number(n)) => n.as_u64().and_then(|v| v.try_into().ok()),
+        _ => None,
+    };
+    let (title, hint) = match number {
+        Some(1) => ("PIN/PUK 锁定", "需要人工处理，请联系运营商确认解锁方式。"),
+        Some(2) => ("受限服务", "网络拒绝了该卡。请向运营商核实欠费、停机或服务限制。"),
+        Some(3) => ("注册超时", "该卡长时间无法注册网络，请检查当地信号覆盖和网络状态。"),
+        Some(4) => ("卡槽自动重启通知", "设备已尝试重启卡槽。请关注后续状态，避免重复重启。"),
+        Some(5) => ("网络注册异常告警", "设备发现连续注册异常，正在自动处理。请关注后续状态。"),
+        Some(6) => ("持续异常每小时提醒", "自动恢复未奏效，请人工检查 SIM 卡和信号环境。"),
+        Some(99) => ("未知错误", "设备未能识别错误原因，请核对设备日志。"),
+        Some(_) => ("未识别的错误码", "请按设备固件版本核对日志和错误码。"),
+        None => ("缺少有效错误码", "请检查设备日志，尚无法判断异常原因。"),
+    };
+    (number, title, hint)
+}
+
 fn summarize(msg_type: Option<i64>, peer: &str) -> String {
     let label = match msg_type {
         Some(100) => "WiFi已联网",
@@ -1092,6 +1129,24 @@ fn is_keypress_key(k: &str) -> bool {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn sim_209_note_supports_json_form_and_unknown_firmware() {
+        for (n, expected) in [
+            (1, "PIN/PUK 锁定"), (2, "受限服务"), (3, "注册超时"),
+            (4, "卡槽自动重启通知"), (5, "网络注册异常告警"),
+            (6, "持续异常每小时提醒"), (99, "未知错误"), (42, "未识别的错误码"),
+        ] {
+            let (code, title, hint) = sim_issue(Some(&json!(n)));
+            assert_eq!(code, Some(n));
+            assert_eq!(title, expected);
+            assert!(!hint.is_empty());
+            assert_eq!(sim_issue(Some(&json!(n.to_string()))), (code, title, hint));
+        }
+        for value in [json!("text"), json!(1.5), json!(-1), json!(true), json!({"note": 1})] {
+            assert_eq!(sim_issue(Some(&value)), sim_issue(None));
+        }
+    }
 
     #[test]
     fn source_allowed_private_only() {
