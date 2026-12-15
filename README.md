@@ -6,15 +6,15 @@
 
 ## 界面预览
 
-![登录](docs/images/login.png)
+![登录](docs/images/login.jpg)
 
-![仪表盘](docs/images/dashboard.png)
+![仪表盘](docs/images/dashboard.jpg)
 
-![号码管理](docs/images/numbers.png)
+![号码管理](docs/images/numbers.jpg)
 
-![短信收件箱](docs/images/inbox.png)
+![短信收件箱](docs/images/inbox.jpg)
 
-![运维中心](docs/images/operations.png)
+![运维中心](docs/images/operations.jpg)
 
 > 截图为演示数据（虚构设备与号码），实际界面以部署版本为准。
 
