@@ -78,6 +78,7 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/config/backups/list", post(backup_list))
         .route("/api/config/backups/create", post(backup_create))
+        .route("/api/config/backups/compare", post(backup_compare))
         .route("/api/config/backups/restore", post(backup_restore))
         .route("/api/devices/batch/config/read", post(config_read))
         .route("/api/devices/batch/config/preview", post(config_preview))
@@ -1555,7 +1556,10 @@ async fn commit_version(
         Ok(saved) => {
             if !config_equivalent(saved, &replaced) {
                 Some("写入后回读与预期不一致".to_string())
-            } else if let Some(msg) = validate_config_content(&original, saved) {
+            } else if let Some(msg) = validate_config_content(
+                // A verified full snapshot defines the expected template structure.
+                if action == "config_restore" { &replaced } else { &original }, saved,
+            ) {
                 Some(format!("写入后校验失败：{msg}"))
             } else {
                 None
@@ -2643,13 +2647,43 @@ async fn backup_create(
     Ok(json_ok(json!({"ok":true,"snapshot_id":sid})))
 }
 
+async fn backup_compare(
+    State(state): State<Arc<AppState>>, ClientIp(ip): ClientIp, body: Bytes,
+) -> ApiResult<Response> {
+    backup_action(state, ip, body, true).await
+}
+
 async fn backup_restore(
     State(state): State<Arc<AppState>>, ClientIp(ip): ClientIp, body: Bytes,
+) -> ApiResult<Response> {
+    backup_action(state, ip, body, false).await
+}
+
+// Return only top-level field names, never values or template bodies.
+fn snapshot_diff(current: &str, target: &str, revision: &str) -> ApiResult<Response> {
+    let invalid = || ApiError::new(StatusCode::CONFLICT, "配置格式错误，无法比较");
+    let from = config_main_json(current).ok_or_else(invalid)?;
+    let to = config_main_json(target).ok_or_else(invalid)?;
+    let added: Vec<_> = to.keys().filter(|k| !from.contains_key(*k)).collect();
+    let removed: Vec<_> = from.keys().filter(|k| !to.contains_key(*k)).collect();
+    let modified: Vec<_> = to.keys().filter(|k| from.contains_key(*k) && from.get(*k) != to.get(*k)).collect();
+    let templates = match (current.split_once(SEPARATOR),target.split_once(SEPARATOR)) {
+        (Some(_),None) => "removed",
+        (None,Some(_)) => "added",
+        (Some((_,a)),Some((_,b))) if a.trim()!=b.trim() => "modified",
+        _ => "same",
+    };
+    Ok(json_ok(json!({"ok":true,"revision":revision,"changed":!config_equivalent(current,target),
+        "added":added,"removed":removed,"modified":modified,"templates":templates})))
+}
+
+async fn backup_action(
+    state: Arc<AppState>, ip: String, body: Bytes, compare: bool,
 ) -> ApiResult<Response> {
     let body = parse_body(&body)?;
     let id = backup_id(&body,"device_id")?;
     let sid = backup_id(&body,"snapshot_id")?;
-    if body["confirm"] != true {
+    if !compare && body["confirm"] != true {
         return Err(ApiError::bad_request("请确认覆盖当前配置"));
     }
     ensure_tables(&state)?;
@@ -2669,8 +2703,18 @@ async fn backup_restore(
         return Err(ApiError::new(StatusCode::CONFLICT,"备份内容校验失败"));
     }
     let current = live_backup_config(&state,&dev).await?;
-    if let Some(reason) = validate_config_content(&current,&target) {
+    if let Some(reason) = validate_config_content(&target,&target) {
         return Err(ApiError::new(StatusCode::CONFLICT,reason));
+    }
+    let revision = sha256_hex(&format!("{binding}:{sid}:{hash}:{current}"));
+    if compare {
+        return snapshot_diff(&current, &target, &revision);
+    }
+    // The 5.4 client can still confirm a full snapshot without a comparison.
+    if let Some(expected) = body.get("revision") {
+        if expected.as_str() != Some(revision.as_str()) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "配置已变更，请重新比较后再恢复"));
+        }
     }
     if config_equivalent(&current,&target) {
         return Ok(json_ok(json!({"ok":true,"changed":false})));
@@ -2680,11 +2724,15 @@ async fn backup_restore(
     if result["ok"] != true {
         let reason = match result["rollback"].as_str() {
             Some("ok") => "恢复未通过，已回滚至恢复前的配置",
-            Some(_) => "恢复未通过，回滚未确认，请手动核查设备",
+            Some("conflict") => "回滚冲突，未覆盖其他修改，请人工核查设备",
+            Some(_) => "回滚失败，请人工核查设备",
             None => "恢复前备份失败，未写入设备",
         };
         audit(&state,"config_restore_failed",Some(id),&ip,reason);
-        return Err(ApiError::new(StatusCode::BAD_GATEWAY,reason));
+        return Ok((StatusCode::BAD_GATEWAY, Json(json!({
+            "ok":false, "detail":reason, "rollback":result["rollback"],
+            "snapshot_id":result["snapshot_id"], "rolled_back":result["rolled_back"]
+        }))).into_response());
     }
     Ok(json_ok(result))
 }

@@ -52,6 +52,7 @@ export function planSmsAttempt(state, fingerprint, now, genId, { forceNew = fals
   state.pendingByFingerprint[fingerprint] = {
     clientRequestId,
     firstClickedAt: now,
+    previous: pending,
     outcome: 'in-flight'
   }
   return { action: 'send', clientRequestId, firstClickedAt: now, reused: false }
@@ -62,6 +63,13 @@ export function planSmsAttempt(state, fingerprint, now, genId, { forceNew = fals
 // 明确「再次发送」(forceNew) 才换新号。
 export function markSmsOutcome(state, fingerprint, outcome, now) {
   const pending = state.pendingByFingerprint[fingerprint]
+  if (outcome === 'not_dispatched') {
+    // 明确重发被拒绝时，仍要保留上一条可能已下发的请求供查询。
+    if (pending?.previous) state.pendingByFingerprint[fingerprint] = pending.previous
+    else delete state.pendingByFingerprint[fingerprint]
+    return
+  }
+  if (pending) delete pending.previous
   if (outcome === 'success') {
     state.lastSuccess = {
       fingerprint,
@@ -90,6 +98,7 @@ export function isUnknownSmsError(e) {
     return true
   }
   if (
+    bodyStatus === 'not_dispatched' ||
     bodyStatus === 'failed' ||
     bodyStatus === 'accepted' ||
     bodyStatus === 'completed' ||

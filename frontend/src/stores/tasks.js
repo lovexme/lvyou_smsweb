@@ -100,3 +100,15 @@ export function trackBatches(client) {
     return Promise.reject(error)
   })
 }
+
+// Server history stores enum values only. Derive translated text and counts at display time.
+export function savedTask(row) {
+  const counts = { success: 0, failed: 0, unknown: 0, latest: 0 }
+  const devices = row.devices.map(device => {
+    if (!row.done) return { id: device.id, status: 'running' }
+    const status = device.status
+    counts[Object.hasOwn(counts, status) ? status : 'unknown']++
+    return device
+  })
+  return { ...row, devices, counts, label: labels.get(row.kind) || '批量操作' }
+}

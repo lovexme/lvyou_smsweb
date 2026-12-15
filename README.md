@@ -2,7 +2,11 @@
 
 绿邮 X 系列开发板的局域网群控管理台：扫描发现同网段设备，统一管理双卡号码、短信收发、拨号、WiFi、SIM、OTA 与转发配置。后端 Rust（axum + tokio + SQLite）单进程单二进制，前端 Vue 构建后内嵌进二进制，部署只需一个文件加一份 env 配置。
 
-当前版本 **v5.4.0**：新增运维中心、告警、批量任务、配置备份与七日趋势；含设备推送接收、短信收件箱与发送结果跟踪、通话状态与事件中心、心跳/探活在线判定、增强转发配置界面。
+当前版本 **v5.5.0**。新增批量任务记录持久化、设备状态时间线、离线和恢复提醒、可选浏览器通知、配置恢复前对比及 SQLite 在线备份。设备配置版本与整库备份分开管理。任务历史记录不代表后台会重试或续跑中断的指令。
+[5.5 升级、整库备份与恢复说明](docs/upgrade-5.5.md)
+
+
+[从 v5.4 升级前请先核对数据库和数据卷](deploy/README.md#从-v54-升级)。更换镜像前请保留旧版本和独立数据库副本。
 
 ## 界面预览
 
@@ -31,34 +35,29 @@
 
 ### 方式一：Docker（推荐）
 
-镜像已发布到 Docker Hub 与 GHCR，支持 `linux/amd64` 与 `linux/arm64`：
+发布流程面向 Linux AMD64 和 ARM64。当前源码包可直接本地构建，无需等待镜像发布。下列命令用于**全新安装**，在本版源码根目录运行。使用 Linux 主机、Docker Compose 2.24 或更高版本和 host 网络。
 
 ```bash
-docker pull lovexme/lvyou-smsweb:latest
-# 或 GHCR：docker pull ghcr.io/lovexme/lvyou_smsweb:latest
-```
-
-用 Compose 启动（host 网络，扫描局域网设备必需）。先准备 env 文件：
-
-```bash
-git clone https://github.com/lovexme/lvyou_smsweb.git
-cd lvyou_smsweb
-cp deploy/env.example deploy/.env && chmod 600 deploy/.env
-# 编辑 deploy/.env：至少填 BMUIPASS 强口令，可改 SERVER_PORT / BMUIUSER
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
+test -e deploy/.env || (umask 077 && cp deploy/env.example deploy/.env)
+# 编辑 deploy/.env，设置 BMUIPASS。新装默认卷名为 lvyou-data
+docker volume create lvyou-data
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
 curl -fsS http://127.0.0.1:8000/api/health
 ```
 
-也可以不用 Compose 直接跑镜像：
+如果仓库已经发布对应平台的 5.5.0 镜像，可按 [预编译镜像部署说明](deploy/README.md#docker) 拉取并用 `--no-build` 启动。Docker Hub 默认使用 `lovexme/lvyou-smsweb:5.5.0`。使用 GHCR 时在 `deploy/.env` 设置 `LVYOU_IMAGE=ghcr.io/lovexme/lvyou_smsweb:5.5.0`。
+
+也可在确认镜像及卷名后直接运行以下命令。两种方式只选一种，避免多个服务同时写入同一数据库。
 
 ```bash
+volume=$(sed -n 's/^LVYOU_DATA_VOLUME=//p' deploy/.env)
+image=$(sed -n 's/^LVYOU_IMAGE=//p' deploy/.env)
+docker volume inspect "$volume" >/dev/null && \
 docker run -d --name lvyou-smsweb --restart unless-stopped \
-  --network host \
-  -e BMUIUSER=admin \
-  -e BMUIPASS='换成你的强口令' \
-  -e SERVER_PORT=8000 \
-  -v lvyou-data:/var/lib/lvyou-smsweb \
-  lovexme/lvyou-smsweb:latest
+  --network host --env-file deploy/.env \
+  -v "$volume:/var/lib/lvyou-smsweb" \
+  "${image:-lovexme/lvyou-smsweb:5.5.0}"
 ```
 
 > host 网络下容器与宿主同网段，`-p` 端口映射无效，服务直接监听宿主的 `SERVER_PORT`；暴露面由宿主防火墙控制，不要把管理台裸露到公网。
@@ -68,8 +67,7 @@ docker run -d --name lvyou-smsweb --restart unless-stopped \
 从源码构建（需要 Rust stable、Node/pnpm；前端必须先构建，后端编译期嵌入）：
 
 ```bash
-git clone https://github.com/lovexme/lvyou_smsweb.git
-cd lvyou_smsweb
+# 在本版源码根目录执行
 cd frontend && npx -y pnpm@10.34.10 install --frozen-lockfile && npx -y pnpm@10.34.10 run build && cd ..
 cargo build --release --locked --bin lvyou-smsweb-rust
 sudo deploy/install.sh                 # 默认装到 /opt/lvyou-smsweb

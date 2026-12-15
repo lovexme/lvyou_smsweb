@@ -1153,8 +1153,29 @@ async fn sms_send_direct(
     addr: ClientIp,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let ip = addr.0.clone();
+    // 仅为下发前明确拒绝的提交标记未下发。查询错误不能覆盖原发送结果。
     let body = parse_body(&body)?;
+    let query = body.get("replay_only").and_then(Value::as_bool) == Some(true);
+    match sms_submit(state, addr, body).await {
+        Err(err)
+            if !query
+                && matches!(
+                    err.status,
+                    StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS
+                ) =>
+        {
+            Ok((
+                err.status,
+                Json(json!({"ok":false, "status":"not_dispatched", "detail":err.detail})),
+            )
+                .into_response())
+        }
+        other => other,
+    }
+}
+
+async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiResult<Response> {
+    let ip = addr.0.clone();
     let device_id = parse_device_id(&body)?;
     let slot = parse_slot(&body)?;
     let phone = phone_field(&body)?;

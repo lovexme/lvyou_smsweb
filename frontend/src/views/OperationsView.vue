@@ -7,12 +7,13 @@ import { useTheme } from '../composables/useTheme'
 import { registerSessionReset } from '../utils/sessionReset'
 import AppHeader from '../components/AppHeader.vue'
 import BackupPanel from '../components/BackupPanel.vue'
+import DatabasePanel from '../components/DatabasePanel.vue'
 import TaskPanel from '../components/TaskPanel.vue'
 
 const { isDark, toggleTheme } = useTheme()
 const auth = useAuthStore(), devices = useDevicesStore()
 const route = useRoute(), router = useRouter()
-const tabs = { overview: '运行概览', alerts: '设备告警', tasks: '批量任务', backups: '配置备份' }
+const tabs = { overview: '运行概览', alerts: '设备告警', tasks: '批量任务', backups: '配置备份', database:'数据库备份', timeline:'设备时间线' }
 const tab = computed(() => Object.hasOwn(tabs, route.query.tab) ? route.query.tab : 'overview')
 const busy = ref(false), report = ref(null), error = ref('')
 const metric = ref('incoming'), filter = ref('all'), page = ref(1)
@@ -35,6 +36,43 @@ function viewDevice(item) {
   devices.devicesPage=1
   router.push('/dashboard')
 }
+const deviceId=ref(0), notice=ref(''), notify=ref(false), notifyHelp=ref('')
+const deviceNames=computed(()=>new Map((report.value?.devices || []).map(d=>[d.id,d.name])))
+const history=computed(()=>(report.value?.history||[]).filter(d=>!deviceId.value || deviceId.value===d.id))
+const points=computed(()=>deviceId.value ? history.value.slice(0,24).reverse() : [])
+async function toggleNotify(){
+  notifyHelp.value=''
+  if(notify.value){notify.value=false;return}
+  try{
+    if(!window.isSecureContext || !window.Notification) throw Error()
+    notify.value=await Notification.requestPermission()==='granted'
+    if(!notify.value)notifyHelp.value='未获得通知权限，继续使用站内提醒。'
+  }catch{ notifyHelp.value='浏览器通知不可用，请使用支持通知的 HTTPS 页面。' }
+}
+function announce(next){
+  const prev=report.value?.devices
+  if(!prev)return
+  const states=new Map(prev.map(d=>[d.id,d.online]))
+  const changes=(next.devices||[]).filter(d=>states.has(d.id)&&states.get(d.id)!==d.online)
+  if(!changes.length)return
+  const body=changes.slice(0,3).map(d=>d.name+' #'+d.id+(d.online?' 恢复在线':' 离线')).join('、')
+       +(changes.length>3?' 等 '+changes.length+' 台设备状态变化':'')
+  notice.value=fmt(next.ts)+' · '+body
+  if(notify.value){
+    try{new Notification('设备状态变化',{body,tag:'ops-device-change'})}
+    catch{notify.value=false;notifyHelp.value='浏览器通知失败，继续使用站内提醒。'}
+  }
+}
+function openTimeline(id){
+  deviceId.value=id
+  router.push({path:'/operations',query:{tab:'timeline'}})
+}
+watch(deviceId,()=>{
+  seq++
+  busy.value=false
+  if(report.value)report.value.history=[]
+  load()
+})
 let seq=0, timer
 function clear(){ seq++; clearInterval(timer); report.value=null; busy.value=false }
 const unregister=registerSessionReset(clear)
@@ -43,9 +81,10 @@ async function load(){
   const ticket=++seq
   busy.value=true
   try {
-    const {data}=await api.get('/api/operations')
+    const {data}=await api.get('/api/operations',{params:deviceId.value?{device_id:deviceId.value}:{}})
     if(ticket!==seq)return
     if(!data.ok || !Array.isArray(data.days))throw Error()
+    announce(data)
     report.value=data
     error.value=''
   }catch{
@@ -69,7 +108,11 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
         {{ name }}<span class="dot" v-if="key==='alerts' && report?.warnings.length"> {{ report.warnings.length }}</span>
       </router-link>
     </nav>
+    <div v-if="notice" class="ops-row" role="status">
+      <span>{{ notice }}</span><button class="toolbar-btn" @click="notice=''">关闭</button>
+    </div>
     <TaskPanel v-if="tab==='tasks'"/>
+    <DatabasePanel v-else-if="tab==='database'"/>
     <BackupPanel v-else-if="tab==='backups'"/>
     <template v-else>
       <div v-if="error" class="ops-note" role="alert">{{ error }}</div>
@@ -97,6 +140,29 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
           <p>按 UTC+8 自然日统计。收件按入箱时间，发送按创建日和最新状态，失败率为失败数除以发送记录总数。通话按开始时间统计。</p>
           <p>每 5 分钟汇总一次数据库记录，保留 31 天。在线率按在线设备样本占比计算，信号取在线设备正常卡槽的最近信号均值。无样本显示 —。</p>
         </section>
+        <section v-else-if="tab==='timeline'" class="ops-card">
+          <div class="ops-head"><h2>状态变化</h2>
+            <select class="filter-select" aria-label="筛选时间线设备" v-model="deviceId" style="max-width:100%">
+              <option :value="0">全部设备</option>
+              <option v-for="d in report.devices" :key="d.id" :value="d.id">{{d.name}} · #{{d.id}}</option>
+            </select>
+          </div>
+          <p>每 5 分钟采样，保留 31 天，显示最近 100 条变化。时间为采样时刻，间隔内的短暂变化可能未记录。选择设备可查看信号趋势。</p>
+          <template v-if="points.length">
+            <p>最近 {{points.length}} 次变化时的正常卡槽平均信号，按时间从早到晚排列，灰色表示没有样本。</p>
+            <div class="trend">
+              <div v-for="point in points" :key="point.ts" class="ops-track" :title="fmt(point.ts)+' · '+(point.signal==null?'—':point.signal+'%')">
+                <i v-if="point.signal!=null" :style="{height:Math.max(2,point.signal)+'%'}"></i>
+              </div>
+            </div>
+            <div class="ops-head"><p>{{fmt(points[0].ts)}}</p><p>{{fmt(points.at(-1).ts)}}</p></div>
+          </template>
+          <p v-if="!history.length">{{busy?'正在加载…':'暂无记录，请等待采样。'}}</p>
+          <div v-for="d in history" class="ops-row" :key="d.id+'-'+d.ts">
+            <div><strong>{{deviceNames.get(d.id)}} · #{{ d.id }}</strong><p>{{fmt(d.ts)}}</p></div>
+            <div>{{d.change}} · {{d.online?'在线':'离线'}} · 信号 {{d.signal==null?'—':d.signal+'%'}}<p v-if="d.issues">{{d.issues}}</p></div>
+          </div>
+        </section>
         <section v-else class="ops-card">
           <div class="ops-head"><h2>当前告警</h2>
             <select class="filter-select" aria-label="告警类型" v-model="filter">
@@ -104,10 +170,16 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
             </select>
           </div>
           <p>超过 {{report.window}} 秒没有活动记录即标记离线。SIM 状态取最近上报，信号低于 20% 时提示。未插卡的备用卡槽也会列出。</p>
+          <div class="ops-head">
+            <p>运维页可见时自动提醒离线和恢复在线。浏览器通知仅本次停留有效。</p>
+            <button class="toolbar-btn" @click="toggleNotify">{{notify?'关闭':'开启'}}浏览器通知</button>
+          </div>
+          <p v-if="notifyHelp" role="status">{{notifyHelp}}</p>
           <p v-if="!alerts.length">没有符合条件的告警</p>
           <div class="ops-row" v-for="a in alerts.slice((page-1)*15,page*15)" :key="a.id">
             <div><strong>{{a.name}} · #{{a.id}}</strong><p>最近活动 {{fmt(a.last)}}</p></div>
             <span>{{a.issues.join(' / ')}}</span>
+            <button class="toolbar-btn" @click="openTimeline(a.id)">时间线</button>
             <button class="toolbar-btn" @click="viewDevice(a)">查看设备</button>
           </div>
           <div v-if="pages>1" class="ops-head"><button class="toolbar-btn" :disabled="page<=1" @click="page--">上一页</button>{{page}} / {{pages}}<button class="toolbar-btn" :disabled="page>=pages" @click="page++">下一页</button></div>
@@ -118,6 +190,8 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
   </div>
 </template>
 <style scoped>
+.trend{display:flex;gap:4px}.trend .ops-track{flex:1;max-width:44px;height:96px;margin:10px 0}
+
 .ops-tabs{display:flex;flex-wrap:wrap;gap:4px}.ops-tabs .tab-btn{flex:1 1 auto;text-decoration:none;text-align:center;padding:11px 8px}
 .ops-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:18px 0}
 .ops-grid>* , .ops-card{display:block;background:var(--bg-card);border:1px solid var(--border-light);border-radius:var(--radius-lg);padding:20px;text-decoration:none;color:var(--text-primary)}

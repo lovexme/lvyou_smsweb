@@ -14,3 +14,5 @@ static/
 # 锁文件（frontend/pnpm-lock.yaml）必须入库，勿忽略。
 frontend/node_modules/
 frontend/dist/
+
+*.backups/

@@ -817,3 +817,32 @@ async fn replay_only_missing_request_never_contacts_device() {
     assert_eq!(v["status"], "unknown");
     assert_eq!(fx.mock().sms_count(), 0);
 }
+
+#[tokio::test]
+async fn sms_rejected_before_dispatch_has_no_pending_result() {
+    let fx = fixture().await;
+    // 虚构设备。前十次验证找不到设备，第十一次达到发送限额，均不得下发。
+    for i in 0..11 {
+        let (status, body, raw) = fx
+            .post(
+                "/api/sms/send-direct",
+                json!({
+                    "deviceId": fx.device_id()+999, "slot":1, "phone":"12345", "content":"local",
+                    "client_request_id":format!("rejected-{i}")
+                }),
+            )
+            .await;
+        assert_eq!(
+            status,
+            if i < 10 {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            },
+            "{raw}"
+        );
+        assert_eq!(body["status"], "not_dispatched", "{raw}");
+        assert_eq!(body["ok"], false);
+    }
+    assert_eq!(fx.mock().sms_count(), 0);
+}

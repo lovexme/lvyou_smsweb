@@ -11,6 +11,7 @@ import { isUnknownSmsError } from './v511.js'
 // sent 已提交运营商（502）/ delivered 已送达（503）/
 // failed 明确失败 / unknown 结果未知 / pending 处理中未确认。
 export const SMS_STATUSES = new Set([
+  'not_dispatched',
   'dispatched',
   'accepted',
   'sent',
@@ -31,6 +32,13 @@ function _viewForStatus(status, body) {
   const detail = (body && (body.detail || body.error)) || ''
   const dedup = body && body.deduplicated ? '（防重复，未重复下发）' : ''
   switch (status) {
+    case 'not_dispatched':
+      return {
+        status,
+        outcome: status,
+        tone: 'err',
+        text: `本次短信未下发。${detail || '请检查发送参数后重试。'}`
+      }
     case 'dispatched':
       return {
         status,

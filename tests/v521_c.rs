@@ -565,3 +565,115 @@ async fn multipart_delivery_and_delayed_mr_reuse() {
         1
     );
 }
+
+#[tokio::test]
+async fn review_receipt_before_ack_reconciles() {
+    let fx = fixture();
+    let now = now_ts();
+    fx.seed_sent("first", 1, "12345", "accepted", now - 1600);
+    let ack = |tid: &str, ts: i64, mr: Value| {
+        json!({
+            "type":502,"devId":"mockdev521c","slot":1,"phNum":"12345",
+            "msgTs":ts,"tid":tid,"smsSendMr":mr
+        })
+    };
+    let receipt = |mr: i64, st: i64, ts: i64| {
+        json!({
+            "type":503,"devId":"mockdev521c","slot":1,"phNum":"12345",
+            "msgTs":ts,"smsSendMr":mr,"smsSt":st
+        })
+    };
+
+    fx.push_json(receipt(171, 0, now - 100)).await;
+    fx.push_json(ack("first", now - 130, json!([171, 172])))
+        .await;
+    fx.push_json(receipt(172, 0, now - 99)).await;
+    assert_eq!(fx.sent_status("first"), "delivered");
+    assert_eq!(
+        fx.query_i64("SELECT count(*) FROM sms_push_links WHERE sent_id IS NULL"),
+        0
+    );
+    fx.push_json(receipt(171, 0, now - 100)).await;
+    assert_eq!(fx.sent_status("first"), "delivered");
+}
+
+#[tokio::test]
+async fn review_distinct_parts_same_tid_second() {
+    let fx = fixture();
+    let now = now_ts();
+    fx.seed_sent("first", 1, "12345", "accepted", now - 1600);
+    let ack = |tid: &str, ts: i64, mr: Value| {
+        json!({
+            "type":502,"devId":"mockdev521c","slot":1,"phNum":"12345",
+            "msgTs":ts,"tid":tid,"smsSendMr":mr
+        })
+    };
+    let receipt = |mr: i64, st: i64, ts: i64| {
+        json!({
+            "type":503,"devId":"mockdev521c","slot":1,"phNum":"12345",
+            "msgTs":ts,"smsSendMr":mr,"smsSt":st
+        })
+    };
+
+    fx.push_json(ack("first", now - 130, json!([171, 172])))
+        .await;
+    for mr in [171, 172] {
+        let mut v = receipt(mr, 0, now - 100);
+        v["tid"] = json!("first");
+        fx.push_json(v).await;
+    }
+    assert_eq!(fx.sent_status("first"), "delivered");
+}
+
+#[tokio::test]
+async fn review_late_old_receipt_cannot_deliver_new_sms() {
+    let fx = fixture();
+    let now = now_ts();
+    fx.seed_sent("first", 1, "12345", "accepted", now - 93600);
+    let ack = |tid: &str, ts: i64, mr: Value| {
+        json!({
+            "type":502,"devId":"mockdev521c","slot":1,"phNum":"12345",
+            "msgTs":ts,"tid":tid,"smsSendMr":mr
+        })
+    };
+    let receipt = |mr: i64, st: i64, ts: i64| {
+        json!({
+            "type":503,"devId":"mockdev521c","slot":1,"phNum":"12345",
+            "msgTs":ts,"smsSendMr":mr,"smsSt":st
+        })
+    };
+
+    fx.push_json(ack("first", now - 93590, json!([172]))).await;
+    fx.seed_sent("second", 1, "12345", "accepted", now - 3600);
+    fx.push_json(ack("second", now - 3590, json!([172]))).await;
+    let mut v = receipt(172, 0, now);
+    v["smsScts"] = json!(now - 93590);
+    v["smsDt"] = json!(now - 90000);
+    fx.push_json(v).await;
+    assert_eq!(fx.sent_status("first"), "delivered");
+    assert_eq!(fx.sent_status("second"), "sent");
+}
+
+#[tokio::test]
+async fn fuzzy_lookup_finds_ambiguity_beyond_first_hundred() {
+    let fx = fixture();
+    let now = now_ts();
+    fx.seed_sent("early", 1, "12345", "accepted", now - 120);
+    for n in 0..99 {
+        fx.seed_sent(
+            &format!("unrelated-{n}"),
+            1,
+            "67890",
+            "accepted",
+            now - 110 + n,
+        );
+    }
+    fx.seed_sent("latest", 1, "12345", "accepted", now - 2);
+    let (s,_,_)=fx.push_json(json!({"type":502,"devId":"mockdev521c","slot":1,"phNum":"12345","msgTs":now,"smsSendMr":171})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(fx.sent_status("latest"), "accepted");
+    assert_eq!(
+        fx.query_i64("SELECT count(*) FROM sms_push_links WHERE sent_id IS NULL"),
+        1
+    );
+}

@@ -159,6 +159,8 @@ pub fn ensure_tables(state: &AppState) -> Result<(), String> {
          );
          CREATE INDEX IF NOT EXISTS idx_sms_push_links_unmatched
              ON sms_push_links(sent_id, event_ts DESC);
+         CREATE INDEX IF NOT EXISTS idx_sms_pending_mr
+             ON sms_push_links(device_id,updated_ts) WHERE sent_id IS NULL AND msg_type=503;
          CREATE TABLE IF NOT EXISTS sms_sent_mr (
              sent_id INTEGER NOT NULL,
              device_id INTEGER NOT NULL,
@@ -539,7 +541,16 @@ fn record_sent_mr(
 }
 
 /// 使用消息产生时间限定候选。网络积压不能把匹配窗口延长到接收时刻。
-fn event_anchor(ts: i64, now: i64) -> i64 {
+fn event_anchor(input: &SmsPushInput, now: i64) -> i64 {
+    // 503 的 msgTs 是设备上报时间。离线积压后的上报可能跨过 MR 的复用周期。
+    let ts = if input.msg_type == 503 {
+        raw_i64(&input.raw, &["smsScts"])
+            .filter(|x| *x > 0)
+            .or_else(|| raw_i64(&input.raw, &["smsDt"]).filter(|x| *x > 0))
+            .unwrap_or(input.event_ts)
+    } else {
+        input.event_ts
+    };
     if ts > 0 {
         ts.min(now)
     } else {
@@ -555,7 +566,7 @@ fn lookup_sent_by_mr(
     mr: i64,
     now: i64,
 ) -> Result<(Option<SentRow>, usize), String> {
-    let anchor = event_anchor(input.event_ts, now);
+    let anchor = event_anchor(input, now);
     let peer = normalize_phone(&input.peer);
     let mut stmt = conn
         .prepare(
@@ -718,12 +729,12 @@ fn fuzzy_candidates(
     outcome: Outcome,
     now: i64,
 ) -> Result<(Vec<SentRow>, Vec<SentRow>), String> {
-    let anchor = event_anchor(input.event_ts, now);
+    let anchor = event_anchor(input, now);
     let mut stmt = conn
         .prepare(
             "SELECT id,device_id,slot,phone,status FROM sms_sent \
              WHERE device_id=?1 AND created_ts>=?2 AND created_ts<=?3 \
-             ORDER BY created_ts DESC, id DESC LIMIT 100",
+             ORDER BY created_ts DESC, id DESC",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -764,12 +775,15 @@ fn fuzzy_candidates(
                 device_id: dev,
                 status,
             });
+            if non_terminal.len() >= 2 {
+                break;
+            }
         } else {
             // 终态一致（如 delivered 后再来 503 确认）可关联留痕，
             // 但优先级低于任何未终态记录。
             let consistent = (status == STATUS_DELIVERED && outcome == Outcome::Delivered)
                 || (status == STATUS_FAILED && outcome == Outcome::Failed);
-            if consistent {
+            if consistent && terminal_consistent.len() < 2 {
                 terminal_consistent.push(SentRow {
                     id,
                     device_id: dev,
@@ -802,6 +816,7 @@ fn capture_ack_mr(state: &AppState, input: &SmsPushInput) -> Result<(), String> 
         .lock()
         .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
     let device_id = resolve_device_id_conn(&conn, input);
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let (matched, mismatch) = match_by_request_key(&conn, input, device_id);
     let matched = match matched {
         Some(row) => Some(row),
@@ -828,6 +843,56 @@ fn capture_ack_mr(state: &AppState, input: &SmsPushInput) -> Result<(), String> 
             &mrs,
             now,
         )?;
+        replay_receipts(&conn, row.device_id, &mrs, now)?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+// 402 / 502 晚于 503 时，按本次新增分段重查已落库的无主回执。
+// 在同一事务内复用正常关联规则，不能仅凭 MR 强行绑定本条短信。
+fn replay_receipts(
+    conn: &rusqlite::Connection,
+    device: i64,
+    mrs: &[i64],
+    now: i64,
+) -> Result<(), String> {
+    if mrs.is_empty() {
+        return Ok(());
+    }
+    let mut q = conn
+        .prepare_cached(
+            "SELECT l.event_id,l.slot,l.peer,l.event_ts,p.raw_json
+      FROM sms_push_links l JOIN push_events p ON p.id=l.event_id
+      WHERE l.sent_id IS NULL AND l.device_id=?1 AND l.msg_type=503 AND p.msg_type=503
+      AND l.updated_ts>=?2 ORDER BY l.event_id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = q
+        .query_map(rusqlite::params![device, now - MATCH_WINDOW_SECS], |r| {
+            let raw: String = r.get(4)?;
+            Ok(SmsPushInput {
+                event_id: r.get(0)?,
+                slot: r.get(1)?,
+                peer: r.get(2)?,
+                event_ts: r.get(3)?,
+                raw: serde_json::from_str(&raw).unwrap_or(Value::Null),
+                device_id: Some(device),
+                dev_id_text: String::new(),
+                msg_type: 503,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut pending = Vec::new();
+    for row in rows {
+        let ev = row.map_err(|e| e.to_string())?;
+        if let [mr] = sms_send_mr_list(&ev.raw).as_slice() {
+            if mrs.contains(mr) {
+                pending.push(ev)
+            }
+        }
+    }
+    for ev in pending {
+        apply_receipt_tx(conn, &ev, now)?;
     }
     Ok(())
 }
@@ -844,7 +909,7 @@ pub fn apply_sms_push_input(state: &AppState, input: &SmsPushInput) -> Result<()
     }
     ensure_tables(state)?;
     let now = now_ts();
-    let outcome = classify(input);
+
     let conn = state
         .db
         .0
@@ -852,6 +917,15 @@ pub fn apply_sms_push_input(state: &AppState, input: &SmsPushInput) -> Result<()
         .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
 
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    apply_receipt_tx(&conn, input, now)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+fn apply_receipt_tx(
+    conn: &rusqlite::Connection,
+    input: &SmsPushInput,
+    now: i64,
+) -> Result<(), String> {
+    let outcome = classify(input);
     // 幂等：同 event 已关联过则直接返回，不重复推进状态。
     if input.event_id > 0 {
         let linked: Option<Option<i64>> = conn
@@ -867,10 +941,10 @@ pub fn apply_sms_push_input(state: &AppState, input: &SmsPushInput) -> Result<()
     }
 
     // 解析 device_id：入参优先，其次按 devId 文本查登记设备。
-    let device_id = resolve_device_id_conn(&conn, input);
+    let device_id = resolve_device_id_conn(conn, input);
 
     // 1) request_key/tid 精确匹配。
-    let (mut matched, key_device_mismatch) = match_by_request_key(&conn, input, device_id);
+    let (mut matched, key_device_mismatch) = match_by_request_key(conn, input, device_id);
     let mut uncertain_candidates: usize = 0;
 
     let mrs = sms_send_mr_list(&input.raw);
@@ -878,13 +952,13 @@ pub fn apply_sms_push_input(state: &AppState, input: &SmsPushInput) -> Result<()
     // 显式 MR 没有匹配时不能靠号码强行归入另一条发送记录。
     if matched.is_none() && !key_device_mismatch && supplied_mr {
         if let (Some(d), [mr]) = (device_id, mrs.as_slice()) {
-            (matched, uncertain_candidates) = lookup_sent_by_mr(&conn, d, input, *mr, now)?;
+            (matched, uncertain_candidates) = lookup_sent_by_mr(conn, d, input, *mr, now)?;
         }
     }
     if matched.is_none() && !key_device_mismatch && !supplied_mr {
         if let (Some(d), false) = (device_id, input.peer.trim().is_empty()) {
             let (non_terminal, terminal_consistent) =
-                fuzzy_candidates(&conn, input, d, outcome, now)?;
+                fuzzy_candidates(conn, input, d, outcome, now)?;
             if non_terminal.len() == 1 {
                 matched = non_terminal.into_iter().next();
             } else if non_terminal.len() > 1 {
@@ -898,7 +972,7 @@ pub fn apply_sms_push_input(state: &AppState, input: &SmsPushInput) -> Result<()
     }
 
     if let Some(row) = matched.as_ref().filter(|_| input.msg_type == 503) {
-        let parts = sent_parts(&conn, row.id)?;
+        let parts = sent_parts(conn, row.id)?;
         if (supplied_mr || !parts.is_empty())
             && (mrs.len() != 1 || !parts.iter().any(|p| p["mr"] == mrs[0]))
         {
@@ -928,7 +1002,7 @@ pub fn apply_sms_push_input(state: &AppState, input: &SmsPushInput) -> Result<()
                          WHERE excluded.event_ts>=sms_part_receipts.event_ts",
                         rusqlite::params![row.id,mr,st,ts]
                     ).map_err(|e|e.to_string())?;
-                    let parts = sent_parts(&conn, row.id)?;
+                    let parts = sent_parts(conn, row.id)?;
                     let done = parts.iter().filter(|p| p["status"] == "delivered").count();
                     let failed = parts.iter().filter(|p| p["status"] == "failed").count();
                     new_status = if failed > 0 {
@@ -954,17 +1028,18 @@ pub fn apply_sms_push_input(state: &AppState, input: &SmsPushInput) -> Result<()
             // 502 落 smsSendMr，供后续 503 精确关联（P1-12）。
             if input.msg_type == 502 {
                 record_sent_mr(
-                    &conn,
+                    conn,
                     row.id,
                     row.device_id,
                     input.slot,
                     &input.peer,
-                    &sms_send_mr_list(&input.raw),
+                    &mrs,
                     now,
                 )?;
+                replay_receipts(conn, row.device_id, &mrs, now)?;
             }
-            upsert_link(&conn, input, device_id, Some(row.id), &detail, now)?;
-            tx.commit().map_err(|e| e.to_string())
+            upsert_link(conn, input, device_id, Some(row.id), &detail, now)?;
+            Ok(())
         }
         None => {
             // 关联不上/不确定不丢：登记未关联，API/UI 可见；返回
@@ -986,8 +1061,8 @@ pub fn apply_sms_push_input(state: &AppState, input: &SmsPushInput) -> Result<()
                 "24h 内无同设备/卡槽/号码的发送记录，未关联".to_string()
             };
             let detail = format!("{}；{reason}", outcome_detail(input, outcome, false));
-            upsert_link(&conn, input, device_id, None, &detail, now)?;
-            tx.commit().map_err(|e| e.to_string())
+            upsert_link(conn, input, device_id, None, &detail, now)?;
+            Ok(())
         }
     }
 }

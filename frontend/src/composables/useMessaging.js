@@ -194,6 +194,11 @@ export function useMessaging() {
       if (seq !== _sessionSeq) return
       // P1-13：catch 先读 body status——502+status=failed 是
       // 明确失败不报未确认；无 body status 才按超时/5xx 猜。
+      if (plan.reused) {
+        // 查询调用失败不改变之前的发送状态，也不替换原请求号。
+        setNotice('查询失败，已保留上次发送状态，请稍后重新查询。', 'warn')
+        return
+      }
       const view = smsErrorView(e)
       markSmsOutcome(_smsState, fingerprint, view.outcome, Date.now())
       _smsStateVersion.value++

@@ -400,17 +400,17 @@ fn handle_push(
         received_ts,
         event_ts,
     };
-    let (event_id, duplicate) = match state.db.store_push(
-        &insert,
-        &content,
-        state.config.push_retention_days,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("push event insert failed: {e}");
-            return ApiError::internal("服务器内部错误").into_response();
-        }
-    };
+    let (event_id, duplicate) =
+        match state
+            .db
+            .store_push(&insert, &content, state.config.push_retention_days)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("push event insert failed: {e}");
+                return ApiError::internal("服务器内部错误").into_response();
+            }
+        };
     // 任意已鉴权推送都证明设备活着：刷新 lastSeen（不改来源标记）
     if let Some(id) = device_id {
         let _ = state.db.touch_with_source(id, received_ts, "");
@@ -870,7 +870,8 @@ fn dedupe_key(
         );
     }
     let tid = get_string(fields, &["tid", "msgTid", "requestId", "request_id"]);
-    if !tid.is_empty() {
+    // 相同 tid 的长短信可能在同一秒收到多个不同分段的送达报告。
+    if !tid.is_empty() && msg_type != Some(503) {
         return format!(
             "{}:{}",
             msg_type.unwrap_or(0),

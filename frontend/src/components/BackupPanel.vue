@@ -28,9 +28,18 @@
       <li v-for="r in rows" :key="r.id">
         <div>
           <strong>#{{ r.id }} · {{ kind(r) }}</strong>
-          <p>{{ time(r) }} {{ r.restorable ? '' : '· 设备身份不匹配或旧版快照' }}</p>
+          <p>{{ time(r) }} · {{ versionStatus(r) }} {{ r.restorable ? '' : '· 设备身份不匹配或旧版快照' }}</p>
         </div>
-        <button class="toolbar-btn" :disabled="busy || !r.restorable" @click="run(r)">恢复此版本</button>
+        <button class="toolbar-btn" :disabled="busy || !r.restorable" @click="compare(r)">对比当前配置</button>
+        <div v-if="diff?.id === r.id" class="diff">
+          <strong>{{ diff.changed ? '恢复后将发生以下变化' : '配置相同，无需恢复' }}</strong>
+          <template v-if="diff.changed">
+            <p>仅展示主配置字段名，字段值与模板正文均已隐藏。</p>
+            <p v-for="(title,key) in changes" :key="key">{{ title }} · {{ diff[key].join('、') || '无' }}</p>
+            <p :class="{failure:diff.templates==='removed'}">消息模板 · {{ templates[diff.templates] }}</p>
+            <button class="btn-confirm" :disabled="!!busy" @click="run(r)">恢复版本 #{{ r.id }}</button>
+          </template>
+        </div>
       </li>
     </ul>
     <button v-if="more" class="toolbar-btn" :disabled="!!busy" @click="load(true)">更早的版本</button>
@@ -43,6 +52,25 @@ import { fetchDevicesPage } from '../api/endpoints'
 import { useDialogStore } from '../stores'
 
 const dialog = useDialogStore()
+const diff = ref(null)
+const changes = { added:'新增', removed:'删除', modified:'修改' }
+const templates = { added:'新增', removed:'将删除当前模板', modified:'替换', same:'无变化' }
+const versionStatus = r => ({
+  manual:'已备份', written_verified:'写入已验证', pending:'写入结果未确认',
+  rolled_back:'已回滚', rollback_failed:'回滚失败，请核查', rollback_conflict:'回滚冲突，请核查'
+})[r.status] || '状态未知'
+async function compare(row) {
+  if (busy.value || !confirmed.value || !row.restorable) return
+  busy.value = '正在读取设备并比较配置…'
+  error.value = notice.value = ''
+  diff.value = null
+  try {
+    const data = await post('compare', { snapshot_id:row.id })
+    diff.value = { ...data, id:row.id }
+  } catch (e) {
+    error.value = errText(e, '对比失败，请重试')
+  } finally { busy.value = '' }
+}
 const devices = ref([]), deviceId = ref(0), rows = ref([])
 const page = ref(1), pages = ref(0), q = ref(''), more = ref(false)
 const busy = ref(''), error = ref(''), notice = ref(''), confirmed = ref(false)
@@ -54,6 +82,7 @@ const post = (action, args) => api.post('/api/config/backups/' + action,
 
 async function search(n) {
   if (busy.value) return
+  diff.value = null
   busy.value = '正在查找设备…'
   error.value = notice.value = ''
   try {
@@ -77,6 +106,7 @@ function changeDevice() {
 async function load(append) {
   error.value = ''
   if (!append) {
+    diff.value = null
     rows.value = []
     more.value = confirmed.value = false
   }
@@ -98,21 +128,24 @@ async function run(row) {
   notice.value = error.value = ''
   try {
     if (row) {
+      if (diff.value?.id !== row.id || !diff.value.revision || !diff.value.changed) return
       const device = devices.value.find(d => d.id === deviceId.value)
       if (!await dialog.confirm({
-        title:'恢复配置 #' + row.id + '？', danger:true, confirmText:'确认恢复',
-        message:label(device) + ' 将恢复至 ' + time(row) + ' 的配置。当前配置会先备份。网络和消息转发设置可能改变，设备可能离线。'
+        title:'恢复配置 #' + row.id + '？', danger:true, confirmText:diff.value.templates === 'removed' ? '确认删除模板并恢复' : '确认恢复',
+        message:label(device) + ' 将恢复至 ' + time(row) + ' 的配置。' + (diff.value.templates === 'removed' ? '当前消息模板将被删除。' : '') + '当前配置会先备份。网络和消息转发设置可能改变，设备可能离线。'
       })) return
     }
     busy.value = row ? '正在恢复并回读验证…' : '正在读取并备份配置…'
-    const result = row ? await post('restore', { snapshot_id:row.id, confirm:true }) : await post('create', {})
+    const result = row ? await post('restore', { snapshot_id:row.id, confirm:true, revision:diff.value.revision }) : await post('create', {})
     notice.value = !row ? '已保存版本 #' + result.snapshot_id
       : result.changed ? '已恢复并验证。恢复前的版本为 #' + result.snapshot_id : '配置相同，无需恢复。'
     await load(false)
   } catch (e) {
     const msg = errText(e, '操作结果未确认，请刷新版本并核对设备配置')
     if (row && e.response?.status === 502) await load(false)
-    error.value = msg
+    const backup = e.response?.data?.snapshot_id
+    diff.value = null
+    error.value = msg + (backup ? '。恢复前版本 #' + backup : '')
   } finally { busy.value = '' }
 }
 onMounted(() => search(1))
@@ -125,5 +158,6 @@ p {color:var(--text-secondary);font-size:13px;line-height:1.65;margin:6px 0}
 .pick input,.pick select {min-width:0;max-width:100%;flex:1 1 180px}
 ul {list-style:none;padding:0}
 li {justify-content:space-between;border-top:1px solid var(--border-light);padding-top:12px;font-size:14px}
+.diff {flex:1 1 100%;min-width:0;overflow-wrap:anywhere;padding:12px;border:1px solid var(--border-light);border-radius:var(--radius-lg)}
 .failure {color:var(--danger)}
 </style>

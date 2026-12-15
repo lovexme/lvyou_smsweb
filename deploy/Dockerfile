@@ -1,6 +1,6 @@
 # lvyou-smsweb (Rust) Dockerfile — 阶段3定稿，未实跑（本机无 docker，见
 # deploy/README.md 验证清单）。构建上下文为仓库根：
-#   docker build -f deploy/Dockerfile -t lvyou-smsweb:5.4.0 .
+#   docker build -f deploy/Dockerfile -t lovexme/lvyou-smsweb:5.5.0 .
 # 三阶段：node 构建前端 -> rust 构建二进制 -> slim runtime（非 root）。
 # 基础镜像已钉版本 tag；发布时再钉 digest（name:tag@sha256:...），
 # digest 须在有网环境实取，本文不编造。

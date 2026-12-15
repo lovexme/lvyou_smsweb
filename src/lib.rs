@@ -22,6 +22,8 @@ pub mod push;
 pub mod regex_shim;
 pub mod routes;
 pub mod scan_routes;
+pub mod snapshots;
+pub mod jobs;
 
 use axum::middleware;
 use axum::routing::{get, post};
@@ -103,6 +105,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(routes::health))
         .route("/api/operations", get(operations::overview))
+        .route("/api/database", get(snapshots::index).post(snapshots::manual))
+        .route("/api/database/policy", post(snapshots::save))
         .route("/api/login", post(routes::login))
         .route("/api/me", get(routes::me))
         .route("/api/logout", post(routes::logout))
@@ -115,7 +119,9 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .merge(push::router())
         .merge(inbox_routes::router())
         .merge(events_routes::router())
+        .merge(jobs::router())
         .fallback(routes::fallback)
+        .layer(middleware::from_fn_with_state(state.clone(), jobs::record))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             routes::auth_middleware,

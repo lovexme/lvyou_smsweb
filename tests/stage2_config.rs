@@ -770,7 +770,10 @@ async fn backup_restore_identity_confirmation_and_readback() {
     assert!(!text.contains("wifi-secret"));
     restore["snapshot_id"]=json!(back);
     *fake.state.corrupt_after_next_write.lock().unwrap()=true;
-    assert_eq!(fx.post(path,restore.clone()).await.0,StatusCode::BAD_GATEWAY);
+    let (s,err,_)=fx.post(path,restore.clone()).await;
+    assert_eq!(s,StatusCode::BAD_GATEWAY);
+    assert!(err["snapshot_id"].as_i64().is_some());
+    assert_eq!(err["rollback"],"ok");
     assert_eq!(fake.config(),SAMPLE_CONFIG);
     assert_eq!(fx.post(path,restore.clone()).await.0,StatusCode::OK);
     assert_eq!(fake.config(),second);
@@ -778,4 +781,45 @@ async fn backup_restore_identity_confirmation_and_readback() {
     restore["snapshot_id"]=json!(sid);
     assert_eq!(fx.post(path,restore).await.0,StatusCode::CONFLICT);
     assert_eq!(fake.config(),second);
+}
+
+#[tokio::test]
+async fn review_restore_no_template() {
+    let mut fx = fixture().await;
+    let fake = spawn_fake_on(SAMPLE_CONFIG.lines().next().unwrap(),"127.0.0.1:0").await;
+    let id = fx.add_device(&fake);
+    let args = json!({"device_id":id});
+    let (s,v,raw)=fx.post("/api/config/backups/create",args.clone()).await;
+    assert_eq!(s,StatusCode::OK,"{raw}");
+    let sid = v["snapshot_id"].as_i64().unwrap();
+    *fake.state.config.lock().unwrap()=SAMPLE_CONFIG.to_owned();
+    let (_,list,_)=fx.post("/api/config/backups/list",args).await;
+    assert_eq!(list["items"][0]["restorable"],true);
+    let (s,_,raw)=fx.post("/api/config/backups/restore",json!({"device_id":id,"snapshot_id":sid,"confirm":true})).await;
+    assert_eq!(s,StatusCode::OK,"{raw}");
+}
+
+#[tokio::test]
+async fn compare_before_restore_hides_values_and_detects_changes() {
+    let mut fx = fixture().await;
+    let fake = spawn_fake_on(SAMPLE_CONFIG,"127.0.0.1:0").await;
+    let id = fx.add_device(&fake);
+    let (_,created,_) = fx.post("/api/config/backups/create",json!({"device_id":id})).await;
+    let mut req=json!({"device_id":id,"snapshot_id":created["snapshot_id"]});
+    let live=r#"{"wps":"current-setting","uip":"192.168.1.1","extra":123}"#;
+    *fake.state.config.lock().unwrap()=live.to_owned();
+    let (s,diff,raw)=fx.post("/api/config/backups/compare",req.clone()).await;
+    assert_eq!(s,StatusCode::OK,"{raw}");
+    assert_eq!(diff["templates"],"added");
+    assert_eq!(diff["modified"],json!(["wps"]));
+    assert_eq!(diff["removed"],json!(["extra"]));
+    assert!(diff["added"].as_array().unwrap().contains(&json!("name")));
+    for val in ["old-template","wifi-secret","current-setting","192.168.1.1"] {assert!(!raw.contains(val));}
+    assert_eq!(fake.config(),live);
+    req["confirm"]=json!(true);
+    req["revision"]=diff["revision"].clone();
+    let edited=live.replace("123","456");
+    *fake.state.config.lock().unwrap()=edited.clone();
+    assert_eq!(fx.post("/api/config/backups/restore",req).await.0,StatusCode::CONFLICT);
+    assert_eq!(fake.config(),edited);
 }

@@ -1,6 +1,9 @@
 //! Read-only fleet dashboard. Sampling reads SQLite only and never contacts devices.
 use crate::{db::now_ts, devices::derived_status_with_window, error::ApiError, AppState};
-use axum::{extract::State, Json};
+use axum::{
+    extract::{Query, State},
+    Json,
+};
 use rusqlite::{Connection, Result};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -13,6 +16,11 @@ pub fn init(conn: &Connection) -> Result<()> {
           ts INTEGER PRIMARY KEY, total INTEGER NOT NULL, online INTEGER NOT NULL,
           signal_sum INTEGER NOT NULL, signal_n INTEGER NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS fleet_history(
+           device_id INTEGER NOT NULL, ts INTEGER NOT NULL, online INTEGER NOT NULL,
+           issues TEXT NOT NULL, signal INTEGER, change TEXT NOT NULL,
+           PRIMARY KEY(device_id,ts));
+         CREATE INDEX IF NOT EXISTS fleet_history_ts ON fleet_history(ts);
          CREATE INDEX IF NOT EXISTS ops_sent_created ON sms_sent(created_ts);
          CREATE INDEX IF NOT EXISTS ops_calls_started ON call_records(started_ts);",
     )
@@ -25,6 +33,7 @@ struct Fleet {
     signal: i64,
     count: i64,
     warnings: Vec<Value>,
+    devices: Vec<Value>,
 }
 
 fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet> {
@@ -40,6 +49,8 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
         out.total += 1;
         let last: i64 = r.get(2)?;
         let online = derived_status_with_window(last, now, window) == "online";
+        let start_signal = out.signal;
+        let start_count = out.count;
         let mut issues = Vec::new();
         if r.get::<_, i64>(7)? != 0 {
             issues.push("设备身份未确认".to_owned());
@@ -77,6 +88,15 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
                 issues.push(format!("SIM{} · {reason}", slot + 1));
             }
         }
+        let id: i64 = r.get(0)?;
+        let n = out.count - start_count;
+        let signal = (n > 0).then(|| (out.signal - start_signal) / n);
+        if !details {
+            record(db, id, now, online, &issues.join(" / "), signal)?;
+        } else {
+            out.devices
+                .push(json!({"id":id,"name":r.get::<_,String>(1)?,"online":online}));
+        }
         if details && !issues.is_empty() {
             out.warnings
                 .push(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,
@@ -86,14 +106,66 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
     Ok(out)
 }
 
-fn sample(db: &Connection, now: i64, window: i64) -> Result<()> {
+fn record(
+    db: &Connection,
+    id: i64,
+    now: i64,
+    online: bool,
+    issues: &str,
+    signal: Option<i64>,
+) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let previous = db.prepare_cached("SELECT online, issues, signal FROM fleet_history WHERE device_id=?1 ORDER BY ts DESC LIMIT 1")?
+        .query_row([id], |r| Ok((r.get::<_,bool>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<i64>>(2)?))).optional()?;
+    let change = match previous {
+        None => "首次采样",
+        Some((was, _, _)) if was != online => {
+            if online {
+                "恢复在线"
+            } else {
+                "设备离线"
+            }
+        }
+        Some((_, old, _)) if old != issues => {
+            if issues.is_empty() {
+                "异常解除"
+            } else {
+                "告警变化"
+            }
+        }
+        Some((_, _, old)) if old != signal => "信号变化",
+        _ => return Ok(()),
+    };
+    db.prepare_cached("INSERT OR REPLACE INTO fleet_history(device_id,ts,online,issues,signal,change) VALUES(?1,?2,?3,?4,?5,?6)")?
+        .execute(rusqlite::params![id,now,online,issues,signal,change])?;
+    Ok(())
+}
+fn history(db: &Connection, id: Option<i64>) -> Result<Vec<Value>> {
+    let filter = if id.is_some() {
+        "WHERE h.device_id=?1"
+    } else {
+        ""
+    };
+    let sql = format!("SELECT h.device_id, h.ts, h.online, h.issues, h.signal, h.change
+        FROM fleet_history h JOIN devices d ON h.device_id=d.id {filter} ORDER BY h.ts DESC, h.device_id DESC LIMIT 100");
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(id), |r| Ok(json!({
+        "id":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,"online":r.get::<_,bool>(2)?,
+        "issues":r.get::<_,String>(3)?,"signal":r.get::<_,Option<i64>>(4)?,"change":r.get::<_,String>(5)?
+    })))?;
+    rows.collect()
+}
+fn sample(conn: &Connection, now: i64, window: i64) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let db = &tx;
+    db.execute("DELETE FROM fleet_history WHERE ts<?1", [now - 31 * DAY])?;
     let f = fleet(db, now, window, false)?;
     db.execute(
         "INSERT OR REPLACE INTO fleet_samples VALUES(?1,?2,?3,?4,?5)",
         [now / 300 * 300, f.total, f.online, f.signal, f.count],
     )?;
     db.execute("DELETE FROM fleet_samples WHERE ts<?1", [now - 31 * DAY])?;
-    Ok(())
+    tx.commit()
 }
 
 pub fn start(state: Arc<AppState>) {
@@ -149,19 +221,25 @@ fn summary(db: &Connection, now: i64, window: i64) -> Result<Value> {
     }
     Ok(
         json!({"ok":true,"ts":now,"window":window,"total":f.total,"online":f.online,
-        "warnings":f.warnings,"days":days}),
+        "warnings":f.warnings,"days":days,"devices":f.devices}),
     )
 }
 
+#[derive(serde::Deserialize)]
+pub struct HistoryQuery {
+    device_id: Option<i64>,
+}
 pub async fn overview(
+    Query(query): Query<HistoryQuery>,
     State(st): State<Arc<AppState>>,
 ) -> std::result::Result<Json<Value>, ApiError> {
     let err = || ApiError::internal("运维数据读取失败");
     tokio::task::spawn_blocking(move || {
         let db = st.db.0.lock().map_err(|_| err())?;
-        summary(&db, now_ts(), st.config.heartbeat_window_secs)
-            .map(Json)
-            .map_err(|_| err())
+        let mut data =
+            summary(&db, now_ts(), st.config.heartbeat_window_secs).map_err(|_| err())?;
+        data["history"] = Value::Array(history(&db, query.device_id).map_err(|_| err())?);
+        Ok(Json(data))
     })
     .await
     .map_err(|_| err())?
@@ -170,6 +248,26 @@ pub async fn overview(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tracks_changes_without_duplicate_reminders() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE devices(id INTEGER PRIMARY KEY);INSERT INTO devices VALUES(1),(2);CREATE TABLE sms_sent(created_ts);CREATE TABLE call_records(started_ts);").unwrap();
+        init(&db).unwrap();
+        record(&db, 1, 100, true, "", Some(80)).unwrap();
+        record(&db, 1, 400, true, "", Some(80)).unwrap();
+        record(&db, 1, 700, false, "离线", None).unwrap();
+        record(&db, 1, 1000, true, "信号弱", Some(12)).unwrap();
+        record(&db, 1, 1300, true, "", Some(60)).unwrap();
+        record(&db, 1, 1600, true, "", Some(90)).unwrap();
+        record(&db, 2, 1600, true, "", Some(70)).unwrap();
+        let h = history(&db, Some(1)).unwrap();
+        assert_eq!(h.len(), 5);
+        assert_eq!(h[0]["change"], "信号变化");
+        assert_eq!(h[1]["change"], "异常解除");
+        assert_eq!(h[2]["change"], "恢复在线");
+        assert_eq!(h[3]["change"], "设备离线");
+        assert_eq!(history(&db, None).unwrap().len(), 6);
+    }
     #[test]
     fn aggregates_calendar_and_signals_without_filling_gaps() {
         let db = Connection::open_in_memory().unwrap();

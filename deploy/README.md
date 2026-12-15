@@ -1,4 +1,4 @@
-# 部署说明（systemd / Docker）— v5.4.0
+# 部署说明（systemd / Docker）— v5.5.0
 
 单进程单二进制 `lvyou-smsweb-rust`（双栈监听 0.0.0.0 + [::]），非 root
 运行，密码只进 0600 的 env 文件，永不进 unit/argv/镜像。变量全集见
@@ -7,7 +7,9 @@
 ## systemd 安装（生产）
 
 ```sh
-cargo build --release --locked --bin lvyou-smsweb-rust   # 或用发布包二进制
+# 使用随包二进制时跳过前端和后端编译，给 install.sh 指定 --binary
+(cd frontend && pnpm install --frozen-lockfile && pnpm run build)
+cargo build --release --locked --bin lvyou-smsweb-rust
 sudo deploy/install.sh                 # 默认前缀 /opt/lvyou-smsweb
 sudoedit /etc/lvyou-smsweb/env         # 设置 BMUIPASS 强口令（保持 0600）
 sudo useradd --system --home-dir /var/lib/lvyou-smsweb \
@@ -77,35 +79,50 @@ sudo userdel lvyou
 # 另行检查自己放的 DB 备份文件并删除
 ```
 
-## Docker
+## 从 v5.4 升级
 
-env 文件统一为 **`deploy/.env`**（与 `docker-compose.yml` 同目录）。
-v5.1.0 旧说明让在源码根创建 `.env` 是错的：compose 的 `env_file`
-相对路径按 Compose 文件所在目录解析，找的是 `deploy/.env`；而
-`${...}` 插值读 `--env-file` 指定的文件（不给则找项目目录 `.env`），
-两处可能读到两份。所有 compose 命令显式带
-`--env-file deploy/.env`，保证同一份。从源码根目录（发布包的
-`source/`）执行：
+1. 核实原数据库路径 `BMDB` 和原部署配置。停写并备份数据库，保存到独立目录，保留原镜像或原程序及环境文件。SQLite 正在使用 WAL 时，请用上文的在线备份命令或停服后复制完整数据目录。
+2. systemd 用户保留旧环境和数据目录，按上文更新程序。若设置了 `BMSTATIC`，请同步更新外部前端或移除覆盖。若以前显式设置过在线判定窗口，检查它与新版本的默认值是否相符。
+3. Docker 用户在停掉原容器前运行以下命令，确认挂载类型及数据卷名。过去的 Compose 默认通常是 `deploy_lvyou-data`，项目名不同则前缀不同。旧版直接运行通常是 `lvyou-data`。以实际输出为准。
 
 ```sh
-cp deploy/env.example deploy/.env && chmod 600 deploy/.env
-# 编辑 deploy/.env，填 BMUIPASS 强口令（模板为空值；空/admin/
-# 已知占位值如 CHANGE_ME_STRONG_PASSWORD 后端拒绝启动）
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
-curl -fsS http://127.0.0.1:8000/api/health   # version 应为 "5.4.0"
+docker inspect --format '{{range .Mounts}}{{println .Type .Name .Source .Destination}}{{end}}' lvyou-smsweb
 ```
 
-`config --quiet` 只校验配置不启动：`deploy/.env` 缺失或未设
-BMUIPASS 时应直接报错，先修好再 `up`。已有 v5.1.0 的源码根 `.env`
-的，把它移到 `deploy/.env` 并保持 0600，不要两处各放一份。
+4. 如挂载类型是 `volume`，在保留的 `deploy/.env` 中填写 `LVYOU_DATA_VOLUME=原卷名`。用 `docker volume inspect 原卷名` 核实。5.5 将已有卷作为外部卷使用，找不到卷时停止启动。升级不要创建新卷。若为 `bind`，沿用原有的宿主目录挂载，替换 Compose 的服务挂载并移除文件底部的外部卷声明。保留原有的自定义数据库路径。
+5. 停止旧服务。使用原 Compose 项目名重建容器。若从直接运行切换到 Compose，可先重命名已停止的同名旧容器以免冲突。下节只执行构建或拉取步骤，跳过新装初始化。不要执行带 `-v` 的清理操作。
+6. 检查健康接口返回 `5.5.0`，核对设备、收件箱和配置历史。若出现空库，立即停止服务并检查挂载及数据库路径。回退前另存升级后的数据库，恢复旧镜像、原配置和升级前独立数据库副本。升级后的新增数据不在旧副本中。
 
-host 网络（扫描局域网必需）：容器与宿主同网段，`ports` 映射无效，
-服务直接占宿主 `SERVER_PORT`（默认 8000），暴露面由宿主防火墙控制。
-数据在命名卷 `lvyou-data`；升级 = 拉/建新版本 tag（v5.4.0 镜像
-`lvyou-smsweb:5.4.0`）重建容器，回滚 = 换回旧 tag，卷不动。彻底
-卸载加删卷（同样带 `--env-file`）：
-`docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v`（删 DB）。
+## Docker
+
+以下命令在本版源码根目录执行。使用 Linux Docker Compose 2.24 或更高版本。host 网络直接监听宿主端口，默认 8000。两种镜像来源共用 `deploy/.env` 与同一外部卷。
+
+仅全新安装需要初始化文件和数据卷。
+
+```sh
+test -e deploy/.env || (umask 077 && cp deploy/env.example deploy/.env)
+# 编辑 deploy/.env，填写 BMUIPASS，核实 LVYOU_DATA_VOLUME
+docker volume create lvyou-data
+```
+
+**本地构建**适用于随包源码，构建时需要能够下载依赖。
+
+```sh
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+```
+
+**预编译镜像**需要先确认 5.5.0 已发布且包含目标平台。默认地址为 `lovexme/lvyou-smsweb:5.5.0`。如用 GHCR，在 `deploy/.env` 设置 `LVYOU_IMAGE=ghcr.io/lovexme/lvyou_smsweb:5.5.0` 并同步替换以下第一条命令中的镜像地址。拉取失败时不要继续运行旧镜像。
+
+```sh
+docker buildx imagetools inspect lovexme/lvyou-smsweb:5.5.0
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml pull && \
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --no-build
+```
+
+启动后执行 `curl -fsS http://127.0.0.1:8000/api/health`。如自行设置了端口，请按实际值替换。外部卷由用户管理，Compose 停止服务时保留数据。
+
+以下为历史版本说明。
 
 ## v5.1.1 修复摘要与升级说明
 
@@ -147,7 +164,7 @@ v5.1.1 是针对 v5.1.0 独立复核 10 项已复现问题的修复版（占位�
 可选 `BMHEARTBEATWINDOWSECS`（默认300）、`BMPUSHRETENTIONDAYS`
 （默认90，只删超期已读，0=不清理）。轮换密钥=改 env 并同步设备侧。
 升级自动迁移 schema v4（v5.2.1：devices AUTOINCREMENT +
-identity_unconfirmed），升级前备份 DB；当前 health version 为 "5.4.0"。
+identity_unconfirmed），升级前备份 DB；当前 health version 为 "5.5.0"。
 v5.2.1 推送 GET 形态亦可接收（FORM query 或 ?p={JSON}，鉴权同
 POST），但密钥与正文进 URL 日志，能用 POST+请求头就不要用 GET；
 旧预览升级后失效需重新生成；普通转发/SIM 批量/批量删除 API

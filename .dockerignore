@@ -17,3 +17,5 @@ frontend/dist/
 .github
 *.bak.*
 .DS_Store
+
+**/*.backups/

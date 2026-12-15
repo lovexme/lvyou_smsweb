@@ -1,4 +1,4 @@
-# lvyou-smsweb (Rust) v5.4.0 compose — 未实跑（本机无 docker，见
+# lvyou-smsweb (Rust) v5.5.0 compose — 未实跑（本机无 docker，见
 # deploy/README.md 验证状态；有 docker 的机器先跑下面 config 核验）。
 # env 文件统一为 deploy/.env（与本文件同目录）：env_file 的相对路径
 # 按 Compose 文件所在目录解析，故下方 `.env` 即 deploy/.env；而
@@ -6,7 +6,9 @@
 # 易与 env_file 读到两份）。两个入口必须指向同一份 deploy/.env，
 # 故所有命令都显式带 --env-file deploy/.env。
 # 用法（在源码根目录 source/ 下执行）：
-#   cp deploy/env.example deploy/.env && chmod 600 deploy/.env
+#   # 以下仅用于全新部署。升级需要先查看 deploy/README.md 并沿用原卷。
+#   test -e deploy/.env || (umask 077 && cp deploy/env.example deploy/.env)
+#   docker volume create lvyou-data
 #   # 编辑 deploy/.env 填 BMUIPASS 强口令后先核验再启动：
 #   docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
 #   docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
@@ -17,7 +19,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     # 生产钉版本 tag（与 Cargo.toml version 对齐），不要用 latest。
-    image: lvyou-smsweb:5.4.0
+    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.5.0}"
     container_name: lvyou-smsweb
     restart: unless-stopped
     # host 网络：扫描局域网设备必需（与原版一致）——容器与宿主同网段，
@@ -61,3 +63,5 @@ services:
 
 volumes:
   lvyou-data:
+    external: true
+    name: "${LVYOU_DATA_VOLUME:?请在 deploy/.env 指定已存在的数据卷名，升级请先查看 deploy/README.md}"
