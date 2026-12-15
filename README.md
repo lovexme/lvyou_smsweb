@@ -1,6 +1,125 @@
-# lvyou_smsweb Rust v5.4.0
+# lvyou_smsweb — 绿邮 X 系列局域网群控（Rust 版）
 
-本版新增运维中心、告警、批量任务、配置备份和七日趋势。修复短信落库、分段回执、发送结果查询及收件箱分页。详见 ../部署说明.md 和 ../docs/reports/v5.4.0.md。使用随包前端可直接执行 `cargo build --release --locked --bin lvyou-smsweb-rust`。若修改前端，请先在 frontend 运行 `pnpm install --frozen-lockfile` 和 `pnpm run build`。
+绿邮 X 系列开发板的局域网群控管理台：扫描发现同网段设备，统一管理双卡号码、短信收发、拨号、WiFi、SIM、OTA 与转发配置。后端 Rust（axum + tokio + SQLite）单进程单二进制，前端 Vue 构建后内嵌进二进制，部署只需一个文件加一份 env 配置。
+
+当前版本 **v5.4.0**：新增运维中心、告警、批量任务、配置备份与七日趋势；含设备推送接收、短信收件箱与发送结果跟踪、通话状态与事件中心、心跳/探活在线判定、增强转发配置界面。
+
+## 界面预览
+
+![登录](docs/images/login.png)
+
+![仪表盘](docs/images/dashboard.png)
+
+![号码管理](docs/images/numbers.png)
+
+![短信收件箱](docs/images/inbox.png)
+
+![运维中心](docs/images/operations.png)
+
+> 截图为演示数据（虚构设备与号码），实际界面以部署版本为准。
+
+## 功能一览
+
+- **设备发现与管理**：局域网扫描、分组/别名、在线状态（心跳 + 定时探活 + 扫描三来源派生）、设备详情（WiFi/信号/固件/运营商）、整机与卡槽重启
+- **短信**：单发/群发、幂等防重发、发送结果跟踪、收件箱（未读/搜索/分页）、设备推送接收
+- **通话**：拨号 + TTS、挂机、通话记录与事件中心
+- **批量配置**：WiFi 批量下发、SIM 配置、转发/增强转发、批量任务，均带预览绑定与回读验证，失败不假报成功
+- **运维**：运维中心、告警、七日趋势、配置备份、审计日志、HTTP 日志只读查看、OTA 检查与升级
+- **安全**：默认口令拒绝启动、argon2id 口令哈希、会话 + CSRF、登录限流、敏感信息脱敏、非 root 运行
+
+## 安装方式
+
+### 方式一：Docker（推荐）
+
+镜像已发布到 Docker Hub 与 GHCR，支持 `linux/amd64` 与 `linux/arm64`：
+
+```bash
+docker pull lovexme/lvyou-smsweb:latest
+# 或 GHCR：docker pull ghcr.io/lovexme/lvyou_smsweb:latest
+```
+
+用 Compose 启动（host 网络，扫描局域网设备必需）。先准备 env 文件：
+
+```bash
+git clone https://github.com/lovexme/lvyou_smsweb.git
+cd lvyou_smsweb
+cp deploy/env.example deploy/.env && chmod 600 deploy/.env
+# 编辑 deploy/.env：至少填 BMUIPASS 强口令，可改 SERVER_PORT / BMUIUSER
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
+curl -fsS http://127.0.0.1:8000/api/health
+```
+
+也可以不用 Compose 直接跑镜像：
+
+```bash
+docker run -d --name lvyou-smsweb --restart unless-stopped \
+  --network host \
+  -e BMUIUSER=admin \
+  -e BMUIPASS='换成你的强口令' \
+  -e SERVER_PORT=8000 \
+  -v lvyou-data:/var/lib/lvyou-smsweb \
+  lovexme/lvyou-smsweb:latest
+```
+
+> host 网络下容器与宿主同网段，`-p` 端口映射无效，服务直接监听宿主的 `SERVER_PORT`；暴露面由宿主防火墙控制，不要把管理台裸露到公网。
+
+### 方式二：二进制 + systemd
+
+从源码构建（需要 Rust stable、Node/pnpm；前端必须先构建，后端编译期嵌入）：
+
+```bash
+git clone https://github.com/lovexme/lvyou_smsweb.git
+cd lvyou_smsweb
+cd frontend && npx -y pnpm@10.34.10 install --frozen-lockfile && npx -y pnpm@10.34.10 run build && cd ..
+cargo build --release --locked --bin lvyou-smsweb-rust
+sudo deploy/install.sh                 # 默认装到 /opt/lvyou-smsweb
+sudoedit /etc/lvyou-smsweb/env         # 设置 BMUIPASS 强口令（保持 0600）
+sudo useradd --system --home-dir /var/lib/lvyou-smsweb --shell /usr/sbin/nologin lvyou
+sudo chown lvyou:lvyou /var/lib/lvyou-smsweb
+sudo install -m 0644 /opt/lvyou-smsweb/systemd/lvyou-smsweb.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lvyou-smsweb
+curl -fsS http://127.0.0.1:8000/api/health
+```
+
+升级、回滚、卸载与备份见 [deploy/README.md](deploy/README.md)。
+
+### 方式三：直接运行二进制（试用）
+
+```bash
+BMUIUSER=admin BMUIPASS='换成你的强口令' BMDB=./data/data.db SERVER_PORT=8000 \
+  ./target/release/lvyou-smsweb-rust
+```
+
+启动后浏览器打开 `http://<服务器IP>:8000`，用上面设置的账号密码登录。
+
+## 自定义端口与登录账号密码
+
+所有配置走环境变量或 env 文件（`KEY=VALUE` 一行一个，字面解析、特殊字符不会被 shell 执行），完整模板见 [deploy/env.example](deploy/env.example)。常用项：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `SERVER_PORT` | `8000` | 管理台监听端口（`BMPORT` 为别名）。Docker host 网络下改它即改宿主端口 |
+| `BMUIUSER` | `admin` | UI 登录用户名 |
+| `BMUIPASS` | （空，拒绝启动） | UI 登录密码，仅首次启动初始化用；为空、为 `admin` 或已知占位值一律拒绝启动 |
+| `BMDB` | `/opt/board-manager/data/data.db`（镜像/unit 已给默认值） | SQLite 数据库路径 |
+| `BMPUSHSECRET` | （空=禁用） | 设备推送接收共享密钥，启用需 ≥32 字符随机串 |
+| `BMHEARTBEATWINDOWSECS` | `2700` | 在线判定窗口（秒） |
+| `BMPROBEINTERVALSECS` | `2400` | 后台探活间隔（秒，0=关闭，须小于在线窗口） |
+
+**改端口**：改 env 里的 `SERVER_PORT` 后重启服务（Docker 重新 `up -d`，systemd `systemctl restart lvyou-smsweb`）。例如 `SERVER_PORT=18080` 后访问 `http://<服务器IP>:18080`。
+
+**改登录密码**：`BMUIPASS` 只在首次启动（数据库尚无口令哈希）时生效，之后改 env 不会改已初始化的密码。日常改密在 UI「设置」页操作（或 `POST /api/change-password`），改密后全部会话失效、需重新登录。忘记密码时停服务后删除数据库中 `settings` 表的口令哈希行（`DELETE FROM settings WHERE key='ui_password_hash';`），再用新的 `BMUIPASS` 启动即可重新初始化（操作前先备份数据库）。
+
+**改用户名**：`BMUIUSER` 每次启动读取，改 env 后重启生效。
+
+## 注意事项
+
+- 管理台只应在内网使用；需要远程访问请走 VPN 或带 TLS 的反向代理，不要直接做公网端口映射。
+- 设备推送接收与第三方转发二选一，切换前先记录设备原配置；推送密钥只放内网。
+- 批量写入类操作先单台验证再小批量执行。
+
+---
 
 以下为历史版本开发记录。
 
