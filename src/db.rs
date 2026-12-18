@@ -441,6 +441,9 @@ fn ensure_push_schema(conn: &Connection) -> Result<(), String> {
              ON push_events(device_id, received_ts DESC);
          CREATE INDEX IF NOT EXISTS idx_push_events_devid_received
              ON push_events(dev_id_text, received_ts DESC);
+         CREATE TABLE IF NOT EXISTS ops_expired_incoming (
+             day INTEGER PRIMARY KEY, total INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS expired_sms_keys (
              dedupe_key TEXT PRIMARY KEY,
              event_id INTEGER NOT NULL,
@@ -491,6 +494,7 @@ fn ensure_push_schema(conn: &Connection) -> Result<(), String> {
              peer TEXT DEFAULT '',
              state TEXT DEFAULT '',
              started_ts INTEGER DEFAULT 0,
+             started_estimated INTEGER NOT NULL DEFAULT 0,
              answered_ts INTEGER DEFAULT 0,
              ended_ts INTEGER DEFAULT 0,
              duration_secs INTEGER DEFAULT 0,
@@ -568,6 +572,7 @@ fn ensure_push_schema(conn: &Connection) -> Result<(), String> {
             ("peer", "TEXT DEFAULT ''"),
             ("state", "TEXT DEFAULT ''"),
             ("started_ts", "INTEGER DEFAULT 0"),
+            ("started_estimated", "INTEGER NOT NULL DEFAULT 0"),
             ("answered_ts", "INTEGER DEFAULT 0"),
             ("ended_ts", "INTEGER DEFAULT 0"),
             ("duration_secs", "INTEGER DEFAULT 0"),
@@ -606,7 +611,8 @@ pub struct DeviceIdentity {
     pub port: i64,
 }
 
-const DB_WRITE_HINT: &str = "请检查 BMDB 路径、数据卷读写模式和目录权限（官方镜像默认 UID/GID 1000:1000），保留原数据库";
+const DB_WRITE_HINT: &str =
+    "请检查 BMDB 路径、数据卷读写模式和目录权限（官方镜像默认 UID/GID 1000:1000），保留原数据库";
 
 /// SQLite WAL 需要在数据库同目录创建、删除旁路文件。独占创建空白临时文件，
 /// 不用现有数据库文件测试写入，也不覆盖其他进程创建的文件。
@@ -615,8 +621,12 @@ fn check_db_directory(path: &Path) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("创建数据库目录 {} 失败: {e}。{DB_WRITE_HINT}", parent.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "创建数据库目录 {} 失败: {e}。{DB_WRITE_HINT}",
+            parent.display()
+        )
+    })?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -626,7 +636,12 @@ fn check_db_directory(path: &Path) -> Result<(), String> {
         .write(true)
         .create_new(true)
         .open(&probe)
-        .map_err(|e| format!("数据库目录 {} 无法写入: {e}。{DB_WRITE_HINT}", parent.display()))?;
+        .map_err(|e| {
+            format!(
+                "数据库目录 {} 无法写入: {e}。{DB_WRITE_HINT}",
+                parent.display()
+            )
+        })?;
     std::fs::remove_file(&probe)
         .map_err(|e| format!("无法删除临时文件 {}: {e}。{DB_WRITE_HINT}", probe.display()))
 }
@@ -635,7 +650,10 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self, String> {
         check_db_directory(path)?;
         if path.is_dir() {
-            return Err(format!("BMDB 必须是数据库文件路径，不能是目录 {}", path.display()));
+            return Err(format!(
+                "BMDB 必须是数据库文件路径，不能是目录 {}",
+                path.display()
+            ));
         }
         // 阶段2集成（D路安全审查 P2）：先以 0600 预建空 DB 文件，
         // 使 SQLite 随后创建的 -wal/-shm 尽量继承紧权限；打开后再
@@ -657,7 +675,10 @@ impl Db {
         }
         let conn = Connection::open(path)
             .map_err(|e| format!("打开数据库 {} 失败: {e}。{DB_WRITE_HINT}", path.display()))?;
-        if conn.is_readonly(rusqlite::DatabaseName::Main).map_err(|e| e.to_string())? {
+        if conn
+            .is_readonly(rusqlite::DatabaseName::Main)
+            .map_err(|e| e.to_string())?
+        {
             return Err(format!("数据库 {} 仅可读。{DB_WRITE_HINT}", path.display()));
         }
         conn.execute_batch(
@@ -1164,7 +1185,8 @@ impl Db {
         }
         let (id, duplicate) = Self::insert_push_event(&tx, ev)?;
         let cutoff = if retention_days > 0 {
-            ev.received_ts.saturating_sub(retention_days.saturating_mul(86_400))
+            ev.received_ts
+                .saturating_sub(retention_days.saturating_mul(86_400))
         } else {
             0
         };
@@ -1276,7 +1298,31 @@ impl Db {
         Ok((event_count, inbox_unread, last_received_ts))
     }
 
-    /// 启动清理（BMPUSHRETENTIONDAYS>0 时 lib.rs 调用）：
+    /// 清理已读短信前仅保留近七个 UTC+8 自然日的计数，不保留号码或正文。
+    /// 启动、定时、收件箱惰性清理共用此路径，累计与删除必须在同一事务。
+    pub(crate) fn expire_read(
+        conn: &rusqlite::Transaction<'_>,
+        cutoff: i64,
+        now: i64,
+    ) -> rusqlite::Result<usize> {
+        let start = crate::operations::week_start(now);
+        conn.execute("DELETE FROM ops_expired_incoming WHERE day<?1", [start])?;
+        if cutoff > start {
+            conn.execute(
+                "INSERT INTO ops_expired_incoming(day,total)
+                 SELECT ((received_ts+28800)/86400)*86400-28800,COUNT(*) FROM sms_inbox
+                 WHERE is_read=1 AND received_ts>0 AND received_ts>=?1 AND received_ts<?2
+                 GROUP BY 1 ON CONFLICT(day) DO UPDATE SET total=total+excluded.total",
+                params![start, cutoff],
+            )?;
+        }
+        conn.execute(
+            "DELETE FROM sms_inbox WHERE is_read=1 AND received_ts>0 AND received_ts<?1",
+            [cutoff],
+        )
+    }
+
+    /// 启动及定时清理：
     /// 删除 cutoff 前已读 sms_inbox 与 push_events（未读短信永不
     /// 自动删，其关联事件一并保留），返回删除总行数。
     /// sms_sent/call_records 是台账不自动删。retention_days<=0
@@ -1299,12 +1345,12 @@ impl Db {
             params![cutoff, now.saturating_add(7 * 86_400)],
         )
         .map_err(|e| e.to_string())?;
-        let a = conn
-            .execute(
-                "DELETE FROM sms_inbox WHERE is_read=1 AND received_ts>0 AND received_ts<?1",
-                params![cutoff],
-            )
-            .map_err(|e| e.to_string())?;
+        let a = Self::expire_read(&conn, cutoff, now).map_err(|e| e.to_string())?;
+        // sms_push_links 由收件箱模块按需建表，未关联回执仍供人工核对。
+        if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sms_push_links')", [], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())? {
+            conn.execute("DELETE FROM sms_push_links WHERE sent_id IS NOT NULL AND updated_ts<?1",[cutoff])
+                .map_err(|e| e.to_string())?;
+        }
         let b = conn
             .execute(
                 "DELETE FROM push_events WHERE received_ts>0 AND received_ts<?1 \

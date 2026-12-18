@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { useAuthStore, useDevicesStore } from '../stores'
+import { useAuthStore } from '../stores'
 import { api } from '../api/client'
 import { useTheme } from '../composables/useTheme'
 import { registerSessionReset } from '../utils/sessionReset'
@@ -11,7 +11,7 @@ import DatabasePanel from '../components/DatabasePanel.vue'
 import TaskPanel from '../components/TaskPanel.vue'
 
 const { isDark, toggleTheme } = useTheme()
-const auth = useAuthStore(), devices = useDevicesStore()
+const auth = useAuthStore()
 const route = useRoute(), router = useRouter()
 const tabs = { overview: '运行概览', alerts: '设备告警', tasks: '批量任务', backups: '配置备份', database:'数据库备份', timeline:'设备时间线' }
 const tab = computed(() => Object.hasOwn(tabs, route.query.tab) ? route.query.tab : 'overview')
@@ -31,10 +31,7 @@ const pages = computed(()=>Math.max(1,Math.ceil(alerts.value.length/15)))
 watch(pages,n=> { page.value=Math.min(n,page.value) })
 watch(filter,()=> { page.value=1 })
 function viewDevice(item) {
-  devices.groupFilter='all'
-  devices.searchText=item.name
-  devices.devicesPage=1
-  router.push('/dashboard')
+  router.push({ path: '/dashboard', query: { deviceId: String(item.id) } })
 }
 const deviceId=ref(0), notice=ref(''), notify=ref(false), notifyHelp=ref('')
 const deviceNames=computed(()=>new Map((report.value?.devices || []).map(d=>[d.id,d.name])))

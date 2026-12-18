@@ -60,18 +60,57 @@ fn list(dir: &Path) -> ResultBox<Vec<(i64, bool, u64, String)>> {
     items.sort_unstable_by(|a, b| b.cmp(a));
     Ok(items)
 }
-fn create(db: &Path, auto: bool, p: Policy, ts: i64) -> ResultBox<()> {
+// A zero-byte file is accepted by SQLite as an empty database and passes
+// quick_check. Require application tables as well. Cache only an unchanged
+// file during the current process to avoid rereading a large backup each minute.
+#[derive(Default)]
+struct Verified(Option<(PathBuf, u64, std::time::SystemTime)>);
+
+impl Verified {
+    fn check(&mut self, path: &Path) -> ResultBox<()> {
+        let metadata = fs::metadata(path)?;
+        let stamp = metadata
+            .modified()
+            .ok()
+            .map(|t| (path.to_owned(), metadata.len(), t));
+        if stamp.is_some() && self.0 == stamp {
+            return Ok(());
+        }
+        let check = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let tables: i64 = check.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('settings','devices')",
+            [], |r|r.get(0))?;
+        if tables != 2
+            || check.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? != "ok"
+        {
+            return Err("备份校验失败".into());
+        }
+        self.0 = stamp;
+        Ok(())
+    }
+}
+
+// true only when a new, validated snapshot was actually created.
+fn create(db: &Path, auto: bool, p: Policy, ts: i64, cache: &mut Verified) -> ResultBox<bool> {
+    if auto && p.hours == 0 {
+        return Ok(false);
+    }
     if !db.is_file() {
         return Err("找不到 SQLite 文件".into());
     }
     let dir = directory(db);
-    if auto
-        && (p.hours == 0
-            || list(&dir)?
-                .iter()
-                .any(|(time, a, _, _)| *a && ts - *time < (p.hours * 3600) as i64))
-    {
-        return Ok(());
+    if auto {
+        if let Some((time, _, _, name)) = list(&dir)?
+            .into_iter()
+            .find(|(time, a, _, _)| *a && *time <= ts)
+        {
+            if ts - time < (p.hours * 3600) as i64 {
+                match cache.check(&dir.join(&name)) {
+                    Ok(()) => return Ok(false),
+                    Err(e) => eprintln!("自动备份 {name} 不可用，准备重新备份: {e}"),
+                }
+            }
+        }
     }
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -100,12 +139,7 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64) -> ResultBox<()> {
         drop(source);
         file.sync_all()?;
         drop(file);
-        let check = Connection::open_with_flags(&part, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let msg: String = check.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        if msg != "ok" {
-            return Err("备份校验失败".into());
-        }
-        drop(check);
+        Verified::default().check(&part)?;
         fs::rename(&part, &dest)?;
         Ok(())
     })();
@@ -114,11 +148,21 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64) -> ResultBox<()> {
     }
     result?;
     if auto {
-        for (_, _, _, name) in list(&dir)?.into_iter().filter(|x| x.1).skip(p.keep) {
-            fs::remove_file(dir.join(name))?;
+        // Do not let corrupted files displace a valid backup from the retention set.
+        let mut kept = 1;
+        for (time, _, _, name) in list(&dir)?.into_iter().filter(|x| x.1) {
+            if time >= ts {
+                continue;
+            }
+            let path = dir.join(name);
+            if kept >= p.keep {
+                fs::remove_file(path)?;
+            } else if Verified::default().check(&path).is_ok() {
+                kept += 1;
+            }
         }
     }
-    Ok(())
+    Ok(true)
 }
 fn failure(e: impl std::fmt::Display) -> ApiError {
     eprintln!("数据库备份任务出错 {e}");
@@ -131,7 +175,7 @@ async fn report(s: Arc<AppState>, manual: bool) -> ApiResult<Json<Value>> {
         let p=policy(&s).map_err(failure)?;
         if manual{
             let _guard=LOCK.try_lock().map_err(|_|ApiError::new(axum::http::StatusCode::CONFLICT,"备份正在进行"))?;
-            create(path,false,p,now_ts()).map_err(failure)?;
+            create(path,false,p,now_ts(),&mut Verified::default()).map_err(failure)?;
         }
         let rows=list(&dir).map_err(failure)?;
         let items:Vec<_>=rows.iter().take(100).map(|(ts,auto,size,name)|json!({"ts":ts,"auto":auto,"size":size,"name":name})).collect();
@@ -154,24 +198,24 @@ pub async fn save(State(s): State<Arc<AppState>>, Json(p): Json<Policy>) -> ApiR
 }
 pub fn start(s: Arc<AppState>) {
     tokio::spawn(async move {
+        let cache = Arc::new(Mutex::new(Verified::default()));
         loop {
+            let cache = cache.clone();
             let state = s.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let Ok(_guard) = LOCK.try_lock() else { return };
-                match policy(&state).and_then(|p| {
-                    if p.hours == 0 {
-                        Ok(())
-                    } else {
-                        create(&state.config.db_path, true, p, now_ts())
-                    }
-                }) {
+                let mut verified = cache.lock().unwrap_or_else(|e| e.into_inner());
+                match policy(&state)
+                    .and_then(|p| create(&state.config.db_path, true, p, now_ts(), &mut verified))
+                {
+                    Ok(false) => {}
                     Err(e) => {
                         let _ = failure(e);
                         let _ = state
                             .db
                             .set_setting("snapshot_error_v55", &now_ts().to_string());
                     }
-                    Ok(()) => {
+                    Ok(true) => {
                         if state
                             .db
                             .get_setting("snapshot_error_v55")
@@ -199,21 +243,31 @@ mod tests {
         let db = root.join("demo.db");
         let conn = Connection::open(&db)?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; CREATE TABLE a(x); INSERT INTO a VALUES(42);",
+            "PRAGMA journal_mode=WAL; CREATE TABLE settings(x); CREATE TABLE devices(id); INSERT INTO settings VALUES(42);",
         )?;
         let p = Policy { hours: 6, keep: 1 };
-        create(&db, false, p, 100)?;
-        create(&db, true, p, 101)?;
-        create(&db, true, p, 102)?;
+        let mut cache = Verified::default();
+        create(&db, false, p, 100, &mut cache)?;
+        assert!(create(&db, true, p, 101, &mut cache)?);
+        assert!(!create(&db, true, p, 102, &mut cache)?);
         let dir = directory(&db);
         assert!(dir.join("auto-101.sqlite").exists());
-        create(&db, true, p, 30101)?;
+        // Invalid snapshots must neither suppress recovery nor replace healthy copies.
+        let keep_two = Policy { hours: 6, keep: 2 };
+        fs::write(dir.join("auto-104.sqlite"), [])?;
+        assert!(create(&db, true, keep_two, 105, &mut cache)?);
+        assert!(dir.join("auto-101.sqlite").exists());
+        assert!(!create(&db, true, keep_two, 106, &mut cache)?);
+        fs::write(dir.join("auto-105.sqlite"), b"malformed")?;
+        assert!(create(&db, true, keep_two, 107, &mut cache)?);
+        assert!(dir.join("auto-101.sqlite").exists());
+        create(&db, true, p, 30101, &mut cache)?;
         assert_eq!(list(&dir)?.len(), 2);
         assert!(!dir.join("auto-101.sqlite").exists());
         for name in ["manual-100.sqlite", "auto-30101.sqlite"] {
             assert_eq!(
                 Connection::open(dir.join(name))?
-                    .query_row("SELECT x FROM a", [], |r| r.get::<_, i64>(0))?,
+                    .query_row("SELECT x FROM settings", [], |r| r.get::<_, i64>(0))?,
                 42
             );
         }

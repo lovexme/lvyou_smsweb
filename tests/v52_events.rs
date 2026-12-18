@@ -819,3 +819,135 @@ async fn enhanced_preview_concurrent_consume_only_one_wins() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "无 preview 拒绝: {body}");
 }
+
+#[test]
+fn distinct_starts_within_a_minute_do_not_merge_even_with_late_replay() {
+    let state = make_state();
+    let id = insert_device(&state, "dev-repeat", "192.168.1.40");
+    for offset in [0, 60, 0] {
+        for (kind, delta) in [(620, 0), (622, 4), (623, 15)] {
+            push(
+                &state,
+                ev(
+                    kind,
+                    id,
+                    "dev-repeat",
+                    1,
+                    T0 + offset + delta,
+                    json!({"phNum":"10086","telStartTs":T0+offset}),
+                ),
+            );
+        }
+    }
+    let rows = calls(&state);
+    assert_eq!(rows.len(), 2);
+    for (row, start) in rows.iter().zip([T0, T0 + 60]) {
+        assert_eq!((row.1.as_str(), row.3, row.4), ("ended", 11, start));
+    }
+}
+
+#[test]
+fn distinct_starts_do_not_merge_with_still_open_call() {
+    let state = make_state();
+    let id = insert_device(&state, "dev-open", "192.168.1.41");
+    for t in [T0, T0 + 20] {
+        push(
+            &state,
+            ev(601, id, "dev-open", 1, t, json!({"telStartTs":t})),
+        );
+    }
+    push(
+        &state,
+        ev(603, id, "dev-open", 1, T0 + 10, json!({"telStartTs":T0})),
+    );
+    let rows = calls(&state);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].1.as_str(), rows[1].1.as_str()),
+        ("ended", "ringing")
+    );
+}
+
+#[test]
+fn estimated_start_is_corrected_once_and_anchorless_new_calls_stay_separate() {
+    let state = make_state();
+    let id = insert_device(&state, "dev-estimate", "192.168.1.42");
+    push(&state, ev(622, id, "dev-estimate", 1, T0 + 5, json!({})));
+    push(
+        &state,
+        ev(620, id, "dev-estimate", 1, T0, json!({"telStartTs":T0})),
+    );
+    push(&state, ev(623, id, "dev-estimate", 1, T0 + 15, json!({})));
+    push(&state, ev(620, id, "dev-estimate", 1, T0 + 30, json!({})));
+    push(&state, ev(623, id, "dev-estimate", 1, T0 + 40, json!({})));
+    let rows = calls(&state);
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].3, rows[0].4), (10, T0));
+    assert_eq!(rows[1].4, T0 + 30);
+}
+
+#[test]
+fn ambiguous_ack_stays_unlinked_and_explicit_slot_targets_correct_call() {
+    let state = make_state();
+    let id = insert_device(&state, "dev-dual", "192.168.1.43");
+    for slot in [1, 2] {
+        push(
+            &state,
+            ev(
+                620,
+                id,
+                "dev-dual",
+                slot,
+                T0 + slot,
+                json!({"telStartTs":T0+slot}),
+            ),
+        );
+    }
+    for slot in [0, 1, 1] {
+        let mut hang = ev(
+            402,
+            id,
+            "dev-dual",
+            slot,
+            T0 + 10,
+            json!({"subType":24,"code":0}),
+        );
+        hang.sub_type = Some(24);
+        hang.code = Some(0);
+        push(&state, hang);
+        let rows = calls(&state);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, if slot == 0 { "dialing" } else { "ended" });
+        assert_eq!(rows[1].1, "dialing");
+    }
+}
+
+#[test]
+fn upgrade_existing_calls_preserves_old_start_and_backfills_estimate_flag() {
+    let state = make_state();
+    let id = insert_device(&state, "dev-migrate", "192.168.1.44");
+    push(
+        &state,
+        ev(620, id, "dev-migrate", 1, T0, json!({"telStartTs":T0})),
+    );
+    let db_path = state.config.db_path.clone();
+    state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute_batch("ALTER TABLE call_records DROP COLUMN started_estimated")
+        .unwrap();
+    drop(state);
+    let db = lvyou_smsweb_rust::db::Db::open(&db_path).unwrap();
+    let old: (i64, bool) =
+        db.0.lock()
+            .unwrap()
+            .query_row(
+                "SELECT started_ts,started_estimated FROM call_records",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+    assert_eq!(old, (T0, false));
+}

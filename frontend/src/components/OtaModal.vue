@@ -26,13 +26,8 @@
             <span v-if="pendingCount" class="ota-pending">{{ pendingCount }} 台结果未确认</span>
             <span class="ota-failed">{{ failedCount }} 台失败</span>
           </div>
-          <p v-if="pendingCount && upgradeLaunched" class="modal-hint">
-            未确认表示升级已下发但设备可能仍在重启、版本回读未确认，
-            请稍后重新检查版本，勿重复升级。
-          </p>
-          <p v-else-if="pendingCount" class="modal-hint">
-            未确认表示版本检查未拿到明确结果，尚未发起升级；
-            可重新检查后再决定是否升级。
+          <p v-if="pendingCount" class="modal-hint">
+            请按各台设备的状态核对结果，稍后重新检查版本，勿重复升级。
           </p>
           <div class="ota-list">
             <div
@@ -47,13 +42,14 @@
                   已升级确认: {{ r.currentVer || '-' }}
                 </span>
                 <span v-else-if="isPending(r)" class="version-pending">
-                  结果未确认{{ r.newVer ? '（目标 ' + r.newVer + '）' : '' }}：{{ r.error || (upgradeLaunched ? '升级已下发，设备可能重启中' : '检查未拿到明确结果，尚未发起升级') }}
+                  结果未确认{{ r.newVer ? '（目标 ' + r.newVer + '）' : '' }}：{{ pendingText(r) }}{{ r.error ? ' · ' + r.error : '' }}
                 </span>
-                <span v-else-if="r.ok && r.hasUpdate">
+                <span v-else-if="canUpgrade(r)">
                   <span class="version-current">{{ r.currentVer || '-' }}</span>
                   <span class="version-arrow">→</span>
                   <span class="version-new">{{ r.newVer }}</span>
                 </span>
+                <span v-else-if="r.ok && r.hasUpdate" class="version-error">目标版本无效，请重新检查</span>
                 <span v-else-if="r.ok || r.status === 'latest'">已是最新: {{ r.currentVer || '-' }}</span>
                 <span v-else class="version-error">{{ r.error || '检查失败' }}</span>
               </div>
@@ -81,6 +77,7 @@
 
 <script setup>
 import { computed } from 'vue'
+import { canUpgrade, isPending, pendingText } from '../utils/ota555'
 
 const props = defineProps({
   results: { type: Array, default: () => [] },
@@ -93,19 +90,11 @@ const props = defineProps({
 
 const emit = defineEmits(['check', 'upgrade', 'close'])
 
-function isPending(r) {
-  return r.status === 'pending' || r.status === 'unknown' || r.pending === true
-}
 function isFailed(r) {
   return !r.ok && !isPending(r) && r.status !== 'latest'
 }
 
-const updatableCount = computed(
-  () =>
-    props.results.filter(
-      r => r.ok && r.hasUpdate && r.status !== 'upgraded' && !isPending(r)
-    ).length
-)
+const updatableCount = computed(() => props.results.filter(canUpgrade).length)
 const latestCount = computed(
   () => props.results.filter(r => r.status === 'latest' || (r.ok && !r.hasUpdate && r.status !== 'upgraded')).length
 )

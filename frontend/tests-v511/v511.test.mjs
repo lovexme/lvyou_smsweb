@@ -159,10 +159,10 @@ test('07 删除 WiFi 回读：目标仍在（含仅大小写不同）判未确�
   assert.equal(wifiStillPresent([], 'Home'), false)
 })
 
-test('09 OTA：check 超时未发起升级，下发后超时才说已下发', () => {
+test('09 OTA：check 超时未发起升级，提交超时不宣称设备已收到', () => {
   assert.match(otaPhaseMessage('check-timeout', { launched: false }), /检查超时，未发起升级/)
   assert.doesNotMatch(otaPhaseMessage('check-timeout', { launched: false }), /重启/)
-  assert.match(otaPhaseMessage('upgrade-unknown', { launched: true }), /已下发但结果未确认/)
+  assert.match(otaPhaseMessage('upgrade-unknown', { launched: true }), /无法确定设备是否收到/)
   assert.match(otaPhaseMessage('recheck-timeout', { launched: true }), /回读检查超时/)
   assert.match(otaPhaseMessage('checking'), /尚未发起升级/)
 })

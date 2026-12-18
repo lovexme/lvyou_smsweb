@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 
-import { apiErrorText, dialDevice, hangupDevice, sendSms } from '../api/endpoints'
+import { apiErrorText, fetchNumbersPage, dialDevice, hangupDevice, sendSms } from '../api/endpoints'
 import {
   callStatusView,
   createSmsSendState,
@@ -12,6 +12,8 @@ import {
 } from '../utils/v511'
 import { resetSmsSendState, smsErrorView, smsStatusView } from '../utils/v521'
 import { registerSessionReset } from '../utils/sessionReset'
+import { verifySender } from '../utils/senderCheck'
+import { useDialogStore } from '../stores/dialog'
 import { useNotice } from './useNotice'
 
 // 短信 + 拨号 + 挂机。v5.1.1（复核 02/03）：
@@ -35,6 +37,8 @@ const dialDuration = ref(175)
 
 const sending = ref(false)
 const dialing = ref(false)
+const checkingDialCard = ref(false)
+let dialAttempt = 0
 const hangingUp = ref(false)
 
 // 未决短信提示（与当前表单指纹绑定）：unknown/failed 时表单下方展示
@@ -48,12 +52,15 @@ const hangupStatusText = ref('')
 const hangupStatusTone = ref('info')
 // 已发起挂机的目标快照 {deviceId, slot, label}。
 const hangupTarget = ref(null)
+let lastDialTarget = null
 
 // P1-14 会话失效/登出统一清理：短信/拨号表单、未决请求号（含内容
 // 指纹）、结果行与挂机目标全部清，防跨账号残留与明文复用。
 let _sessionSeq = 0
 export function resetMessagingSession() {
   _sessionSeq++
+  dialAttempt++
+  checkingDialCard.value = false
   commMode.value = 'sms'
   fromSelected.value = ''
   dialSender.value = ''
@@ -72,6 +79,7 @@ export function resetMessagingSession() {
   hangupStatusText.value = ''
   hangupStatusTone.value = 'info'
   hangupTarget.value = null
+  lastDialTarget = null
 }
 registerSessionReset(resetMessagingSession)
 
@@ -84,12 +92,12 @@ const DURATION_MAX = 3600
 function parseSenderValue(target = fromSelected) {
   const raw = String(target.value || '')
   const parts = raw.split('|')
-  if (parts.length !== 2 || !parts[0] || !parts[1]) return null
+  if (parts.length !== 3 || !parts[2].trim() || !parts[0] || !parts[1]) return null
   const deviceId = Number(parts[0])
   const slot = Number(parts[1])
   if (!Number.isInteger(deviceId) || deviceId <= 0) return null
   if (slot !== 1 && slot !== 2) return null
-  return { deviceId, slot }
+  return { deviceId, slot, number: parts[2].trim() }
 }
 
 function senderLabel(sender) {
@@ -128,10 +136,27 @@ function newClientRequestId() {
 export function useMessaging() {
   const { setNotice } = useNotice()
 
+  const dialogStore = useDialogStore()
+  async function checkCard(sender, seq, unchanged, active = () => true) {
+    const current = () => seq === _sessionSeq && active() && unchanged()
+    try {
+      const ok = await verifySender(sender, fetchNumbersPage, current)
+      if (seq !== _sessionSeq || !active()) return false
+      if (!unchanged()) setNotice('表单已修改，本次未下发，请核对后重试。', 'warn')
+      else if (!ok) setNotice('卡号已变化或不可用，本次未下发，请重新选择。', 'warn')
+      else return true
+    } catch {
+      if (seq === _sessionSeq && active()) setNotice('卡号核对失败，本次未下发，请稍后重试。', 'warn')
+    }
+    return false
+  }
+
   // forceNew=true 仅来自用户明确点「再次发送（新请求号）」。
   async function send({ forceNew = false } = {}) {
     if (sending.value) return
-    const phone = toPhone.value.trim()
+    const card = fromSelected.value, rawPhone = toPhone.value, rawText = content.value
+    const unchanged = () => card === fromSelected.value && rawPhone === toPhone.value && rawText === content.value
+    const phone = rawPhone.trim()
     const text = content.value.trim()
     if (!fromSelected.value || !phone || !text) {
       setNotice('请填写完整', 'err')
@@ -166,8 +191,28 @@ export function useMessaging() {
     }
     sending.value = true
     const seq = _sessionSeq
+    function applyResult(view, data) {
+      markSmsOutcome(_smsState, fingerprint, view.outcome, Date.now())
+      _smsStateVersion.value++
+      if (data?.finalize_failed) {
+        setNotice(view.text + ' 发送记录未能完整保存，请核实后再操作，勿重复发送。', 'warn')
+      } else setNotice(view.text, view.tone)
+      if (view.outcome === 'success' && unchanged()) {
+        toPhone.value = ''
+        content.value = ''
+      }
+    }
     try {
+      if (!plan.reused && !(await checkCard(sender, seq, unchanged))) {
+        if (seq === _sessionSeq) {
+          markSmsOutcome(_smsState, fingerprint, 'not_dispatched', Date.now())
+          _smsStateVersion.value++
+        }
+        return
+      }
+      if (seq !== _sessionSeq) return
       const resp = await sendSms({
+        expected_number: plan.reused ? undefined : sender.number,
         deviceId: sender.deviceId,
         phone,
         content: text,
@@ -177,19 +222,7 @@ export function useMessaging() {
       })
       if (seq !== _sessionSeq) return // 会话已清理，旧响应不写回
       const data = (resp && resp.data) || {}
-      // P1-13：按 data.status 分文案。accepted 只报已受理不报
-      // 已发送；failed 明确失败；unknown/pending/无 status 报
-      // 未确认/未知。仅 success 清表单，failed/unknown 保留表单
-      // 与请求号（原样重试复用、明确再次发送才换号）。
-      const view = smsStatusView(data)
-      markSmsOutcome(_smsState, fingerprint, view.outcome, Date.now())
-      _smsStateVersion.value++
-      setNotice(view.text, view.tone)
-      if (view.outcome === 'success') {
-        // 仅当输入未被用户改动时才清空，避免清掉发送期间新输入。
-        if (toPhone.value.trim() === phone) toPhone.value = ''
-        if (content.value.trim() === text) content.value = ''
-      }
+      applyResult(smsStatusView(data), data)
     } catch (e) {
       if (seq !== _sessionSeq) return
       // P1-13：catch 先读 body status——502+status=failed 是
@@ -199,14 +232,7 @@ export function useMessaging() {
         setNotice('查询失败，已保留上次发送状态，请稍后重新查询。', 'warn')
         return
       }
-      const view = smsErrorView(e)
-      markSmsOutcome(_smsState, fingerprint, view.outcome, Date.now())
-      _smsStateVersion.value++
-      setNotice(view.text, view.tone)
-      if (view.outcome === 'success') {
-        if (toPhone.value.trim() === phone) toPhone.value = ''
-        if (content.value.trim() === text) content.value = ''
-      }
+      applyResult(smsErrorView(e), e?.response?.data)
     } finally {
       if (seq === _sessionSeq) sending.value = false
     }
@@ -217,7 +243,10 @@ export function useMessaging() {
   }
 
   async function dial() {
-    if (dialing.value) return
+    if (dialing.value || hangingUp.value) return
+    const card = dialSender.value, rawPhone = dialPhone.value, rawTts = ttsText.value, rawDuration = dialDuration.value
+    const unchanged = () => card === dialSender.value && rawPhone === dialPhone.value &&
+      rawTts === ttsText.value && rawDuration === dialDuration.value
     const phone = dialPhone.value.trim()
     const tts = ttsText.value.trim()
     if (!dialSender.value || !phone) {
@@ -244,12 +273,25 @@ export function useMessaging() {
     }
     // 目标快照：请求期间切换发送卡不改变本次拨号的展示目标。
     const target = { ...sender, label: senderLabel(sender) }
+    const attempt = ++dialAttempt
+    checkingDialCard.value = true
     dialing.value = true
     const seq = _sessionSeq
-    dialStatusText.value = `拨号请求下发中（目标：${target.label}）...`
+    dialStatusText.value = `正在核对拨号卡（${target.label}）…`
     dialStatusTone.value = 'info'
     try {
+      const verified = await checkCard(sender, seq, unchanged, () => attempt === dialAttempt)
+      if (attempt !== dialAttempt || seq !== _sessionSeq) return
+      checkingDialCard.value = false
+      if (!verified) {
+        dialStatusText.value = '拨号未下发，请核对卡号和表单。'
+        return
+      }
+      if (seq !== _sessionSeq) return
+      lastDialTarget = target
+      dialStatusText.value = `拨号请求下发中（目标：${target.label}）...`
       const resp = await dialDevice({
+        expected_number: sender.number,
         deviceId: sender.deviceId,
         phone,
         slot: sender.slot,
@@ -261,9 +303,9 @@ export function useMessaging() {
       dialStatusText.value = view.text
       dialStatusTone.value = view.tone
       setNotice(view.text, view.tone)
-      if (view.status === 'completed' || view.status === 'accepted') {
-        if (dialPhone.value.trim() === phone) dialPhone.value = ''
-        if (ttsText.value.trim() === tts) ttsText.value = ''
+      if (unchanged() && (view.status === 'completed' || view.status === 'accepted')) {
+        dialPhone.value = ''
+        ttsText.value = ''
       }
     } catch (e) {
       if (seq !== _sessionSeq) return
@@ -274,23 +316,42 @@ export function useMessaging() {
       dialStatusTone.value = unknown ? 'warn' : 'err'
       setNotice(dialStatusText.value, dialStatusTone.value)
     } finally {
-      if (seq === _sessionSeq) dialing.value = false
+      if (seq === _sessionSeq && attempt === dialAttempt) {
+        checkingDialCard.value = false
+        dialing.value = false
+      }
     }
   }
 
-  // 挂机：止损动作无确认弹窗，但点击即快照并展示目标设备/卡槽，
-  // 结果行持久保留；切换发送卡只影响下一次挂机，不影响已发起目标。
+  // 保留同卡一键挂机。与最近拨号目标不同则先核对，避免误挂。
   async function hangup() {
     if (hangingUp.value) return
+    if (checkingDialCard.value) {
+      // Invalidate this preflight before it resumes. No call command has left the browser.
+      dialAttempt++
+      checkingDialCard.value = false
+      dialing.value = false
+      dialStatusText.value = '已取消拨号，未向设备下发请求。'
+      return
+    }
     const sender = parseSenderValue(dialSender)
     if (!sender) {
       setNotice('请选择有效的拨号卡号后再挂机', 'err')
       return
     }
     const target = { ...sender, label: senderLabel(sender) }
+    const seq = _sessionSeq
+    if (lastDialTarget && (lastDialTarget.label !== target.label || lastDialTarget.number !== target.number)) {
+      const card = dialSender.value
+      const ok = await dialogStore.confirm({
+        title: '确认挂机目标',
+        message: `最近拨号为 ${lastDialTarget.label}（${lastDialTarget.number}），确定挂断当前所选 ${target.label}（${target.number}）吗？`,
+        confirmText: '挂断所选卡', danger: true
+      })
+      if (!ok || seq !== _sessionSeq || card !== dialSender.value) return
+    }
     hangupTarget.value = target
     hangingUp.value = true
-    const seq = _sessionSeq
     hangupStatusText.value = `挂机请求下发中（目标：${target.label}）...`
     hangupStatusTone.value = 'info'
     try {
@@ -335,6 +396,7 @@ export function useMessaging() {
     dialDuration,
     sending,
     dialing,
+    checkingDialCard,
     hangingUp,
     smsPending,
     dialStatusText,

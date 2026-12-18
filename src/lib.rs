@@ -14,6 +14,7 @@ pub mod devices;
 pub mod error;
 pub mod events_routes;
 pub mod inbox_routes;
+pub mod jobs;
 pub mod mock_device;
 pub mod operations;
 pub mod platform;
@@ -23,7 +24,6 @@ pub mod regex_shim;
 pub mod routes;
 pub mod scan_routes;
 pub mod snapshots;
-pub mod jobs;
 
 use axum::middleware;
 use axum::routing::{get, post};
@@ -40,6 +40,27 @@ pub struct AppState {
     /// CSRF HMAC 密钥（事实源在 DB settings，改密时轮换）。
     pub csrf_secret: RwLock<String>,
     pub ctrl: Arc<ctrl::CtrlClient>,
+}
+
+/// AppState 初始化已执行一次，长时间运行的容器每小时再清理一次。
+pub fn start_retention(state: Arc<AppState>) {
+    let days = state.config.push_retention_days;
+    if days == 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            let s = state.clone();
+            match tokio::task::spawn_blocking(move || s.db.cleanup_push_events(days, db::now_ts()))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => eprintln!("push retention cleanup failed: {e}"),
+                Err(e) => eprintln!("push retention task failed: {e}"),
+            }
+        }
+    });
 }
 
 impl AppState {
@@ -106,7 +127,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/health", get(routes::health))
         .route("/api/deployment", get(routes::deployment))
         .route("/api/operations", get(operations::overview))
-        .route("/api/database", get(snapshots::index).post(snapshots::manual))
+        .route(
+            "/api/database",
+            get(snapshots::index).post(snapshots::manual),
+        )
         .route("/api/database/policy", post(snapshots::save))
         .route("/api/login", post(routes::login))
         .route("/api/me", get(routes::me))

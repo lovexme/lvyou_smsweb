@@ -312,10 +312,10 @@ export function checkOtaBatch(deviceIds) {
 // 调用方必须先经用户确认弹窗；此处带 confirm:true（后端无 confirm 整批 400）。
 // results status: upgraded|latest|pending|unknown|error，pending/unknown
 // 表示未确认，不得显示成功或失败定论。
-export function upgradeOtaBatch(deviceIds) {
+export function upgradeOtaBatch(deviceIds, expectedVersions) {
   return api.post(
     '/api/devices/batch/ota/upgrade',
-    { device_ids: deviceIds, confirm: true },
+    { device_ids: deviceIds, confirm: true, expected_versions: expectedVersions },
     T_BATCH
   )
 }

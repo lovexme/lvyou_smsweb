@@ -204,6 +204,10 @@ impl Config {
     pub fn from_map(map: &HashMap<String, String>) -> Result<Self, ConfigError> {
         let get = |k: &str| map.get(k).cloned();
         let ui_user = get("BMUIUSER").unwrap_or_else(|| "admin".to_string());
+        let ui_user = ui_user.trim().to_owned();
+        if ui_user.is_empty() {
+            return Err(ConfigError("BMUIUSER 不能为空或全为空格".to_string()));
+        }
         // 与原版刻意偏离（P0-2）：原版 BMUIPASS 缺省为 "admin" 且启动校验
         // 对 "admin" 只警告不拒绝；这里缺省为空，validate() 明确拒绝启动。
         let ui_pass = get("BMUIPASS").unwrap_or_default();
@@ -305,9 +309,9 @@ impl Config {
                     let n: i64 = v.trim().parse().map_err(|_| {
                         ConfigError(format!("BMPUSHRETENTIONDAYS 不是合法整数: {v:?}"))
                     })?;
-                    if n < 0 {
+                    if !(0..=3650).contains(&n) {
                         return Err(ConfigError(
-                            "BMPUSHRETENTIONDAYS 必须为非负整数（天，0=不自动清理）".to_string(),
+                            "BMPUSHRETENTIONDAYS 必须为 0 到 3650 的整数（天，0=不自动清理）".to_string(),
                         ));
                     }
                     n
@@ -402,6 +406,23 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("BMUIPASS".to_string(), pass.to_string());
         Config::from_map(&map).expect("from_map 应成功（口令校验在 validate_initial_password）")
+    }
+
+    #[test]
+    fn panel_username_and_retention_bounds() {
+        let mut map = HashMap::from([("BMUIUSER".to_string(), "  操作员  ".to_string())]);
+        assert_eq!(Config::from_map(&map).unwrap().ui_user, "操作员");
+        for days in [0, 1, 3650] {
+            map.insert("BMPUSHRETENTIONDAYS".into(), days.to_string());
+            assert_eq!(Config::from_map(&map).unwrap().push_retention_days, days);
+        }
+        for days in ["-1", "3651", "1.5"] {
+            map.insert("BMPUSHRETENTIONDAYS".into(), days.into());
+            assert!(Config::from_map(&map).is_err());
+        }
+        map.remove("BMPUSHRETENTIONDAYS");
+        map.insert("BMUIUSER".into(), "  ".into());
+        assert!(Config::from_map(&map).is_err());
     }
 
     #[test]

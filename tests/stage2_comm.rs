@@ -660,3 +660,27 @@ async fn ota_upgrade_success_readback_and_latest() {
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["results"][0]["ok"], false, "{raw}");
 }
+
+#[tokio::test]
+async fn ota_binds_confirmed_candidate_before_trigger() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    let path = "/api/devices/batch/ota/upgrade";
+    let (code, _, _) = fx
+        .post(
+            path,
+            serde_json::json!({"device_ids":[id],"confirm":true,"expected_versions":{}}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let body = serde_json::json!({"device_ids":[id],"confirm":true,
+        "expected_versions":{(id.to_string()):"1.1.0"}});
+    fx.mock.set_ota_versions("1.0.0", "1.2.0");
+    let (_, changed, _) = fx.post(path, body.clone()).await;
+    assert_eq!(changed["results"][0]["check_status"], "changed");
+    assert_eq!(changed["results"][0]["upgrade_triggered"], false);
+    assert!(!fx.mock_requests().join(" ").contains("updOtaOnline"));
+    fx.mock.set_ota_versions("1.0.0", "1.1.0");
+    let (_, accepted, _) = fx.post(path, body).await;
+    assert_eq!(accepted["results"][0]["status"], "upgraded");
+}

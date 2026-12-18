@@ -40,6 +40,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -177,6 +178,7 @@ fn ensure_tables_conn(conn: &rusqlite::Connection) -> Result<(), String> {
              peer TEXT NOT NULL DEFAULT '',
              state TEXT NOT NULL DEFAULT '',
              started_ts INTEGER NOT NULL DEFAULT 0,
+             started_estimated INTEGER NOT NULL DEFAULT 0,
              answered_ts INTEGER NOT NULL DEFAULT 0,
              ended_ts INTEGER NOT NULL DEFAULT 0,
              duration_secs INTEGER NOT NULL DEFAULT 0,
@@ -235,10 +237,8 @@ fn col_expr(cols: &HashMap<&'static str, String>, logical: &str, cast: &str) -> 
 
 // ---------- 通话聚合 ----------
 
-/// 同一通电话消息时间窗：telStartTs 同通一致为强键，started 锚点
-/// 容差 300s（首条无 telStartTs 时以事件时间近似）；未结束记录
-/// 另按 updated 近窗 2 小时聚合（长通话接通/挂断间隔）。已结束
-/// 记录只认锚点容差，避免同设备下一通被吞进上一通。
+/// telStartTs 是强键。只有缺失起始时间时，才用事件时间估计，
+/// 并允许后续明确起始时间校正。升级前的存量记录按强键保护。
 const CALL_WINDOW_SECS: i64 = 2 * 3600;
 const START_TOLERANCE_SECS: i64 = 300;
 /// 401/402 受理关联窗：命令应答应在拨号/挂机后短时间内到达。
@@ -259,6 +259,7 @@ struct CallRow {
     peer: String,
     state: String,
     started_ts: i64,
+    estimated: bool,
     answered_ts: i64,
     ended_ts: i64,
 }
@@ -281,29 +282,33 @@ fn resolve_device_id(conn: &rusqlite::Connection, ev: &EvView) -> Option<i64> {
 
 /// 找可聚合的已有通话：同设备（device_id 或 dev_id_text）+同方向，
 /// slot 已知时须一致（或记录 slot 未知），peer 已知时须一致或记录
-/// peer 未知，started_ts 与锚点在窗内或记录未结束且近窗更新。
+/// peer 未知。不同的明确起点永不合并。无起点的新起呼不吸收前一通，
+/// 乱序的无起点中间事件仅在已有通话的时间范围内补录。
 fn find_call(
     conn: &rusqlite::Connection,
     device_id: Option<i64>,
     dev_id_text: &str,
     direction: &str,
-    slot: Option<i64>,
     peer: &str,
     anchor_ts: i64,
+    ev: &EvView,
 ) -> Result<Option<CallRow>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT id,COALESCE(peer,''),COALESCE(state,''),\
-             COALESCE(started_ts,0),COALESCE(answered_ts,0),COALESCE(ended_ts,0) \
+             COALESCE(started_ts,0),COALESCE(answered_ts,0),COALESCE(ended_ts,0),started_estimated \
              FROM call_records \
              WHERE direction=?1 \
                AND ((?2 IS NOT NULL AND device_id=?2) \
-                    OR (?3<>'' AND dev_id_text=?3)) \
+                    OR ((?2 IS NULL OR device_id IS NULL) AND ?3<>'' AND dev_id_text=?3)) \
                AND (?4 IS NULL OR slot IS NULL OR slot=?4) \
                AND (?5='' OR COALESCE(peer,'')='' OR peer=?5) \
-               AND (ABS(COALESCE(started_ts,0)-?6)<=?8 \
-                    OR (state NOT IN ('ended','failed') \
-                        AND ABS(COALESCE(updated_ts,0)-?6)<=?7)) \
+               AND (started_ts=?6
+                 OR (started_estimated=1 AND started_ts BETWEEN ?6 AND ?6+?8
+                     AND (?9 OR ?10))
+                 OR (NOT ?9 AND NOT ?10 AND started_ts<=?6
+                     AND ((state NOT IN ('ended','failed') AND ABS(updated_ts-?6)<=?7)
+                          OR (ended_ts>0 AND ?6<=ended_ts))))
              ORDER BY ABS(COALESCE(started_ts,0)-?6) ASC, id DESC LIMIT 1",
         )
         .map_err(|e| e.to_string())?;
@@ -313,11 +318,13 @@ fn find_call(
                 direction,
                 device_id,
                 dev_id_text,
-                slot,
+                ev.slot(),
                 peer,
                 anchor_ts,
                 CALL_WINDOW_SECS,
-                START_TOLERANCE_SECS
+                START_TOLERANCE_SECS,
+                ev.raw_i64(&["telStartTs", "tel_start_ts"]) > 0,
+                matches!(ev.msg_type, 601 | 620),
             ],
             |r| {
                 Ok(CallRow {
@@ -327,10 +334,12 @@ fn find_call(
                     started_ts: r.get(3)?,
                     answered_ts: r.get(4)?,
                     ended_ts: r.get(5)?,
+                    estimated: r.get(6)?,
                 })
             },
         )
-        .ok();
+        .optional()
+        .map_err(|e| e.to_string())?;
     Ok(row)
 }
 
@@ -343,7 +352,7 @@ fn duration(answered_ts: i64, ended_ts: i64) -> i64 {
 }
 
 /// 601-603 / 620-623 聚合写入。状态只进不退（重试乱序不回滚），
-/// 时间戳取最早 started/answered、最晚 ended，时长 answered->ended 派生。
+/// 优先设备明确起点，最早 answered、最晚 ended，时长 answered->ended 派生。
 fn apply_call_event(
     conn: &rusqlite::Connection,
     ev: &EvView,
@@ -374,15 +383,7 @@ fn apply_call_event(
         0
     };
 
-    let existing = find_call(
-        conn,
-        device_id,
-        &dev_id_text,
-        direction,
-        slot,
-        &peer,
-        started,
-    )?;
+    let existing = find_call(conn, device_id, &dev_id_text, direction, &peer, started, ev)?;
     match existing {
         Some(row) => {
             let state = if state_rank(new_state) >= state_rank(&row.state) {
@@ -390,10 +391,10 @@ fn apply_call_event(
             } else {
                 row.state.as_str()
             };
-            let started_ts = match (row.started_ts, started) {
-                (0, s) => s,
-                (s, 0) => s,
-                (a, b) => a.min(b),
+            let started_ts = if row.estimated {
+                started.min(row.started_ts)
+            } else {
+                row.started_ts
             };
             let answered_ts = match (row.answered_ts, answered) {
                 (0, s) => s,
@@ -411,7 +412,7 @@ fn apply_call_event(
                  dev_id_text=CASE WHEN dev_id_text='' THEN ?3 ELSE dev_id_text END, \
                  slot=COALESCE(slot,?4), peer=?5, state=?6, started_ts=?7, \
                  answered_ts=?8, ended_ts=?9, duration_secs=?10, \
-                 last_event_id=?11, updated_ts=?12 WHERE id=?1",
+                 last_event_id=?11, updated_ts=MAX(updated_ts,?12), started_estimated=?13 WHERE id=?1",
                 rusqlite::params![
                     row.id,
                     device_id,
@@ -425,6 +426,7 @@ fn apply_call_event(
                     duration(answered_ts, ended_ts),
                     ev.id,
                     ts,
+                    row.estimated && tel_start == 0,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -436,15 +438,17 @@ fn apply_call_event(
                 Some(id) => format!("dev#{id}"),
                 None => format!("devId:{dev_id_text}"),
             };
+            // 估计起点可能在后续事件中校正，避免它占用下一通明确起点的键。
+            let suffix = if tel_start == 0 { "|estimated" } else { "" };
             let call_key = format!(
-                "{dev_key}|slot:{}|{direction}|peer:{peer}|start:{started}",
+                "{dev_key}|slot:{}|{direction}|peer:{peer}|start:{started}{suffix}",
                 slot.map(|s| s.to_string()).unwrap_or_default()
             );
             conn.execute(
                 "INSERT INTO call_records(call_key,device_id,dev_id_text,direction,\
                  slot,peer,state,started_ts,answered_ts,ended_ts,duration_secs,\
-                 last_event_id,updated_ts) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
+                 last_event_id,updated_ts,started_estimated) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) \
                  ON CONFLICT(call_key) DO UPDATE SET \
                  state=CASE WHEN excluded.state='ended' THEN 'ended' ELSE call_records.state END, \
                  peer=CASE WHEN call_records.peer='' THEN excluded.peer ELSE call_records.peer END, \
@@ -472,6 +476,7 @@ fn apply_call_event(
                     duration(answered, ended),
                     ev.id,
                     ts,
+                    tel_start == 0,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -542,7 +547,7 @@ fn apply_ack_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(), Strin
     let device_id = resolve_device_id(conn, ev);
     let dev_id_text = ev.dev_id();
     let ts = ev.ts();
-    // 最近一条未结束通话（拨号限去电、接听限来电、挂机不限方向）
+    // 应答只推进唯一匹配的未结束通话。卡槽未知且存在多条时仅保留原事件。
     let direction_filter = match sub {
         23 => " AND direction='outgoing'",
         21 => " AND direction='incoming'",
@@ -551,14 +556,15 @@ fn apply_ack_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(), Strin
     let sql = format!(
         "SELECT id,COALESCE(state,''),COALESCE(answered_ts,0) FROM call_records \
          WHERE state NOT IN ('ended','failed'){direction_filter} \
-           AND ((?1 IS NOT NULL AND device_id=?1) OR (?2<>'' AND dev_id_text=?2)) \
+           AND ((?1 IS NOT NULL AND device_id=?1) OR ((?1 IS NULL OR device_id IS NULL) AND ?2<>'' AND dev_id_text=?2)) \
+           AND (?5 IS NULL OR slot=?5) AND started_ts<=?3 \
            AND ABS(COALESCE(updated_ts,0)-?3)<=?4 \
-         ORDER BY updated_ts DESC, id DESC LIMIT 1"
+         LIMIT 2"
     );
-    let row = conn
-        .query_row(
-            &sql,
-            rusqlite::params![device_id, dev_id_text, ts, ACK_WINDOW_SECS],
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query_map(
+            rusqlite::params![device_id, dev_id_text, ts, ACK_WINDOW_SECS, ev.slot()],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -567,10 +573,18 @@ fn apply_ack_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(), Strin
                 ))
             },
         )
-        .ok();
-    let Some((id, state, answered_ts)) = row else {
-        return Ok(()); // 关联不上：只留事件中心，不丢、不造记录
+        .map_err(|e| e.to_string())?;
+    let Some((id, state, answered_ts)) = rows.next().transpose().map_err(|e| e.to_string())? else {
+        return Ok(());
     };
+    if rows
+        .next()
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Ok(());
+    }
     let (new_state, new_answered, new_ended) = match (sub, ev.msg_type, code) {
         // 挂机已处理 -> 结束
         (24, 402, 0) => ("ended", answered_ts, ts),

@@ -2,7 +2,7 @@ import { reactive } from 'vue'
 
 import { registerSessionReset } from './sessionReset'
 
-// 发送卡 value("deviceId|slot") -> label 的跨实例缓存：短信/拨号两个
+// 发送卡 value("deviceId|slot|number") -> label 的跨实例缓存：短信/拨号两个
 // SenderSelect 共用同一选中值，服务端搜索结果未包含已选卡时仍能
 // 显示号码标签，而不是退化成空白。
 export const senderLabelCache = reactive(new Map())

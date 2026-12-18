@@ -32,6 +32,7 @@
       v-model:duration="dialDuration"
       :sending="sending"
       :dialing="dialing"
+      :checking-dial-card="checkingDialCard"
       :hanging-up="hangingUp"
       :sms-pending="smsPending"
       :dial-status-text="dialStatusText"
@@ -380,6 +381,7 @@ const {
   dialDuration,
   sending,
   dialing,
+  checkingDialCard,
   hangingUp,
   smsPending,
   dialStatusText,
@@ -437,7 +439,10 @@ const _unregisterSessionReset = registerSessionReset(() => {
   activeTab.value = 'devices'
   batchSlot.value = 1
 })
-onUnmounted(_unregisterSessionReset)
+onUnmounted(() => {
+  _unregisterSessionReset()
+  closeDetailModal()
+})
 
 const currentPageSelectedCount = computed(
   () => devices.value.filter(d => selectedIds.value.includes(d.id)).length
@@ -488,6 +493,16 @@ onMounted(async () => {
   // 不销毁会话、不踢登录，提示后仍尝试拉数据核对。
   const ok = await authStore.restore()
   if (ok) {
+    const current = router.currentRoute.value
+    const { deviceId, ...rest } = current.query
+    // 告警定位使用数据库主键。列表筛选、重名和分页都不影响详情。
+    if (current.path === '/dashboard' && typeof deviceId === 'string' &&
+        /^[1-9]\d*$/.test(deviceId) && Number.isSafeInteger(Number(deviceId))) {
+      await router.replace({ path: '/dashboard', query: rest })
+      if (router.currentRoute.value.path === '/dashboard' && authStore.authed) {
+        void showDetail({ id: Number(deviceId) })
+      }
+    }
     await devicesStore.refresh()
   } else if (authStore.status === 'guest') {
     router.push('/login')
