@@ -25,32 +25,18 @@ use tokio::{task::JoinSet, time::Instant};
 const PROBE_CONCURRENCY: usize = 16;
 const PROBE_RETRY_DELAY: Duration = Duration::from_secs(2);
 
-/// 取全部设备（分页拉完，避免单页上限截断）。
-fn all_devices(state: &AppState) -> Vec<crate::devices::DeviceRecord> {
-    let mut out = Vec::new();
-    let page_size = 200;
-    let mut page = 1;
-    loop {
-        match state.db.list_devices(page, page_size, "", "", now_ts()) {
-            Ok((items, _total, _online, _offline)) => {
-                let n = items.len();
-                out.extend(items);
-                if n < page_size as usize {
-                    break;
-                }
-                page += 1;
-                if page > 1000 {
-                    // 防御性上限，正常不会到
-                    break;
-                }
-            }
-            Err(e) => {
-                eprintln!("探活：读取设备列表失败: {e}");
-                break;
+fn list_status(device_count: usize, result: Result<(), String>) -> ListStatus {
+    match result {
+        Ok(()) => ListStatus::Complete,
+        Err(e) => {
+            eprintln!("探活：读取设备列表失败: {e}");
+            if device_count == 0 {
+                ListStatus::Failed
+            } else {
+                ListStatus::Partial
             }
         }
     }
-    out
 }
 
 /// Only the read-only ping gets a second attempt, and only on transient transport errors.
@@ -107,19 +93,73 @@ async fn probe_device(state: Arc<AppState>, dev: crate::devices::DeviceRecord) -
 }
 
 const LAST_ROUND: &str = "probe_last_round";
+const ROUND_HISTORY: &str = "probe_round_history";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ListStatus {
+    #[default]
+    Complete,
+    Partial,
+    Failed,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct RoundHistory {
+    last_round: Option<Summary>,
+    last_attempt: Option<Summary>,
+}
+
+impl RoundHistory {
+    fn read(state: &AppState) -> Result<Self, String> {
+        if let Some(value) = state.db.get_setting(ROUND_HISTORY)? {
+            return serde_json::from_str(&value).map_err(|e| e.to_string());
+        }
+        let last_round = state
+            .db
+            .get_setting(LAST_ROUND)?
+            .and_then(|value| serde_json::from_str::<Summary>(&value).ok());
+        Ok(Self {
+            last_round,
+            last_attempt: None,
+        })
+    }
+
+    fn apply(&mut self, summary: &Summary) {
+        if summary.list_status == ListStatus::Complete
+            && summary.storage_failed == 0
+            && summary.task_failed == 0
+        {
+            self.last_round = Some(summary.clone());
+        }
+        self.last_attempt = Some(summary.clone());
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Summary {
     finished_ts: i64,
     duration_ms: u64,
     refreshed: usize,
     failed: usize,
     recovered: usize,
+    #[serde(default)]
+    list_status: ListStatus,
+    #[serde(default)]
+    storage_failed: usize,
+    #[serde(default)]
+    task_failed: usize,
 }
 
 impl Summary {
     fn store(&self, state: &AppState) {
-        if let Err(e) = state.db.set_setting(LAST_ROUND, &json!(self).to_string()) {
+        let result = RoundHistory::read(state).and_then(|mut history| {
+            history.apply(self);
+            state
+                .db
+                .set_setting(ROUND_HISTORY, &json!(history).to_string())
+        });
+        if let Err(e) = result {
             eprintln!("探活：保存统计失败 {e}");
         }
     }
@@ -133,7 +173,9 @@ pub async fn probe_round(state: Arc<AppState>) -> (usize, usize) {
 
 async fn run_round(state: Arc<AppState>) -> (Summary, Vec<Recheck>) {
     let started = Instant::now();
-    let mut devices = all_devices(&state).into_iter();
+    let (devices, list_result) = state.db.probe_devices();
+    let list_status = list_status(devices.len(), list_result);
+    let mut devices = devices.into_iter();
     let mut pending = Vec::new();
     let mut tasks = JoinSet::new();
     for dev in devices.by_ref().take(PROBE_CONCURRENCY) {
@@ -164,6 +206,9 @@ async fn run_round(state: Arc<AppState>) -> (Summary, Vec<Recheck>) {
         refreshed: ok,
         failed: pending.len() + no_response + refresh_fail + task_fail,
         recovered: 0,
+        list_status,
+        storage_failed: refresh_fail,
+        task_failed: task_fail,
     };
     summary.store(&state);
     (summary, pending)
@@ -262,6 +307,7 @@ pub(crate) enum PolicyChange {
 fn policy_json(state: &AppState, saved: Option<i64>, devices: i64) -> Json<Value> {
     let configured = state.config.probe_interval_secs;
     let window = state.config.heartbeat_window_secs;
+    let history = RoundHistory::read(state).unwrap_or_default();
     Json(json!({
         "ok": true,
         "saved_interval_seconds": saved,
@@ -271,8 +317,8 @@ fn policy_json(state: &AppState, saved: Option<i64>, devices: i64) -> Json<Value
         "minimum_interval_seconds": MIN_INTERVAL_SECS,
         "offline_window_seconds": window,
         "device_count": devices,
-        "last_round": state.db.get_setting(LAST_ROUND).ok().flatten()
-            .and_then(|text|serde_json::from_str::<Summary>(&text).ok()),
+        "last_round": history.last_round,
+        "last_attempt": history.last_attempt,
         "max_parallel": PROBE_CONCURRENCY
     }))
 }
@@ -373,7 +419,9 @@ pub fn start(state: Arc<AppState>) {
             let started = Instant::now();
             let (mut summary, pending) = run_round(state.clone()).await;
             last = Some((started, Instant::now()));
-            if summary.failed > 0 {
+            if summary.list_status != ListStatus::Complete {
+                eprintln!("探活未完整执行：设备列表状态 {:?}", summary.list_status);
+            } else if summary.failed > 0 {
                 println!(
                     "探活完成: 已刷新 {}，未刷新 {}",
                     summary.refreshed, summary.failed
@@ -395,6 +443,77 @@ pub fn start(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_distinguishes_empty_failed_and_partial() {
+        assert_eq!(list_status(0, Ok(())), ListStatus::Complete);
+        assert_eq!(list_status(0, Err("fixture".into())), ListStatus::Failed);
+        assert_eq!(list_status(200, Err("fixture".into())), ListStatus::Partial);
+    }
+
+    #[test]
+    fn incomplete_attempt_preserves_previous_complete_round() {
+        let mut history = RoundHistory::default();
+        let mut summary: Summary = serde_json::from_value(json!({
+            "finished_ts":1,"duration_ms":12,"refreshed":0,"failed":0,"recovered":0
+        }))
+        .unwrap();
+        history.apply(&summary);
+        summary.finished_ts += 1;
+        summary.list_status = ListStatus::Failed;
+        history.apply(&summary);
+        assert_eq!(history.last_round.as_ref().unwrap().finished_ts, 1);
+        assert_eq!(
+            history.last_attempt.as_ref().unwrap().list_status,
+            ListStatus::Failed
+        );
+        summary.list_status = ListStatus::Complete;
+        summary.storage_failed = 1;
+        history.apply(&summary);
+        assert_eq!(history.last_round.unwrap().finished_ts, 1);
+    }
+
+    #[tokio::test]
+    async fn empty_database_and_list_failure_have_different_persisted_results() {
+        let dir = std::env::temp_dir().join(crate::db::new_instance_id());
+        let state = AppState::new(
+            crate::config::Config::from_map(&std::collections::HashMap::from([
+                (
+                    "BMDB".into(),
+                    dir.join("test.db").to_string_lossy().into_owned(),
+                ),
+                ("BMUIPASS".into(), "Probe!fixture-12345".into()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let (summary, pending) = run_round(state.clone()).await;
+        assert_eq!(summary.list_status, ListStatus::Complete);
+        assert!(pending.is_empty());
+        assert_eq!(summary.refreshed + summary.failed, 0);
+        state
+            .db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE devices RENAME TO fixture_devices")
+            .unwrap();
+        let (summary, pending) = run_round(state.clone()).await;
+        assert_eq!(summary.list_status, ListStatus::Failed);
+        assert!(pending.is_empty());
+        state
+            .db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE fixture_devices RENAME TO devices")
+            .unwrap();
+        let response = policy_json(&state, None, 0).0;
+        assert_eq!(response["last_round"]["list_status"], "complete");
+        assert_eq!(response["last_attempt"]["list_status"], "failed");
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn override_respects_deployment_window_and_disable() {

@@ -749,3 +749,56 @@ async fn expired_ledger_resubmission_is_unknown_without_dispatch() {
     assert_eq!(body["status"], "unknown", "{raw}");
     assert!(fx.mock_requests().is_empty());
 }
+
+#[tokio::test]
+async fn ota_needs_coherent_metadata_and_does_not_override_explicit_false() {
+    let check = "/api/devices/batch/ota/check";
+    let upgrade = "/api/devices/batch/ota/upgrade";
+    for (current, new, has_update) in [("1.0", "1.1", false), ("", "1.1", true), ("1.1", "1.1", true)] {
+        let fx = fixture().await;
+        let id = fx.device_id;
+        fx.mock.set_ota_metadata(current, new, has_update);
+        let (_, result, _) = fx.post(check, serde_json::json!({"device_ids":[id]})).await;
+        let row = &result["results"][0];
+        if has_update {
+            assert_eq!(row["ok"], false, "{row}");
+        } else {
+            assert_eq!(row["hasUpdate"], false, "{row}");
+        }
+        let (_, result, _) = fx.post(upgrade, serde_json::json!({"device_ids":[id],"confirm":true})).await;
+        assert_eq!(result["results"][0]["upgrade_triggered"], false);
+        assert!(!fx.mock_requests().join(" ").contains("updOtaOnline"));
+    }
+}
+
+#[tokio::test]
+async fn ota_device_503_is_unknown_not_rejected() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    fx.mock.set_ota_versions("1.0.0", "1.1.0");
+    fx.mock.fail_next_endpoint("updOtaOnline-http-503");
+    let (_, outcome, _) = fx.post(
+        "/api/devices/batch/ota/upgrade",
+        serde_json::json!({"device_ids":[id],"confirm":true}),
+    ).await;
+    let row = &outcome["results"][0];
+    assert_eq!(row["status"], "unknown", "{row}");
+    assert_eq!(row["pending"], true);
+    assert_eq!(row["upgrade_may_have_triggered"], true);
+    assert_eq!(row["upgrade_triggered"], false);
+}
+
+#[tokio::test]
+async fn ota_without_flag_accepts_complete_differing_versions() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    fx.mock.set_ota_versions("1.0.0", "1.1.0");
+    fx.mock.fail_next_endpoint("chkNewVer-no-flag");
+    let (_, response, _) = fx.post(
+        "/api/devices/batch/ota/check",
+        serde_json::json!({"device_ids":[id]}),
+    ).await;
+    let row = &response["results"][0];
+    assert_eq!(row["ok"], true, "{row}");
+    assert_eq!(row["hasUpdate"], true);
+}

@@ -35,12 +35,13 @@
       </form>
       <div class="probe-summary">
         <div class="probe-head">
-          <span class="setting-label">上轮探活</span>
+          <span class="setting-label">后台探活记录</span>
           <button class="btn-cancel btn-sm" type="button" :disabled="saving || refreshing" @click="refreshSummary">
             {{ refreshing ? '刷新中…' : '刷新统计' }}
           </button>
         </div>
         <div class="setting-desc" aria-live="polite">
+          <p v-if="attemptWarning">{{ attemptWarning }}<span v-if="lastRound"> 下方保留最近一轮完整统计。</span></p>
           <template v-if="lastRound">
             <p>{{ prettyTime(lastRound.finished_ts) }} 完成，耗时 {{ elapsed }}。</p>
             <p>
@@ -72,6 +73,15 @@ const saving = ref(false)
 const message = ref('')
 const refreshing = ref(false)
 const lastRound = computed(() => policy.value?.last_round)
+const attemptWarning = computed(() => {
+  const attempt = policy.value?.last_attempt
+  if (!attempt) return ''
+  const at = prettyTime(attempt.finished_ts)
+  if (attempt.list_status === 'failed') return `${at} 未能读取设备列表，本轮未探测设备。`
+  if (attempt.list_status === 'partial') return `${at} 未能读取完整设备列表，本轮只探测了部分设备。`
+  if (attempt.storage_failed || attempt.task_failed) return `${at} 有设备状态未能保存或探活任务异常。`
+  return ''
+})
 const elapsed = computed(() => {
   const ms = lastRound.value?.duration_ms
   return ms < 1000 ? `${ms} 毫秒` : `${(ms / 1000).toFixed(1)} 秒`
@@ -136,6 +146,7 @@ async function refreshSummary() {
   try {
     const data = ensureOk(unwrap(await api.get(endpoint)), '读取探活统计失败')
     // Preserve unsaved interval edits. This action never contacts devices.
+    policy.value.last_attempt = data.last_attempt
     policy.value.last_round = data.last_round
     policy.value.device_count = data.device_count
   } catch (e) {

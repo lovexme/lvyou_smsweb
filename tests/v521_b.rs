@@ -541,6 +541,17 @@ async fn sms_finalize_failure_marked_then_recoverable() {
 async fn restart_status_accepted_completed_failed_unknown() {
     let fx = fixture_n(2).await;
     let id = fx.device_ids[0];
+    let instances: serde_json::Map<String, Value> = fx
+        .device_ids
+        .iter()
+        .map(|id| {
+            (
+                id.to_string(),
+                json!(fx.state.db.get_device(*id).unwrap().unwrap().instance_id),
+            )
+        })
+        .collect();
+    let confirmed = json!({"confirm": true, "expected_instance_id": instances[&id.to_string()]});
     let uri = format!("/api/devices/{id}/restart");
 
     // 无 confirm：400 零请求
@@ -560,7 +571,7 @@ async fn restart_status_accepted_completed_failed_unknown() {
         json!({"type": 401, "subType": 15, "code": 0, "val": "5",
                "note": "Reboot after 5 seconds", "devId": "mockdev00000"}),
     );
-    let (status, v, raw) = fx.post(&uri, json!({"confirm": true})).await;
+    let (status, v, raw) = fx.post(&uri, confirmed.clone()).await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["ok"], true, "{raw}");
     assert_eq!(v["status"], "accepted", "{raw}");
@@ -568,7 +579,7 @@ async fn restart_status_accepted_completed_failed_unknown() {
     assert_eq!(v["code"], 0, "{raw}");
 
     // 402 完成（mock 默认形态）
-    let (status, v, raw) = fx.post(&uri, json!({"confirm": true})).await;
+    let (status, v, raw) = fx.post(&uri, confirmed.clone()).await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["status"], "completed", "{raw}");
     assert_eq!(v["device_type"], 402, "{raw}");
@@ -579,7 +590,7 @@ async fn restart_status_accepted_completed_failed_unknown() {
         json!({"type": 402, "subType": 15, "code": 200, "val": "",
                "note": "mock restart failed", "devId": "mockdev00000"}),
     );
-    let (status, v, raw) = fx.post(&uri, json!({"confirm": true})).await;
+    let (status, v, raw) = fx.post(&uri, confirmed.clone()).await;
     assert_ne!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["ok"], false, "{raw}");
     assert_eq!(v["status"], "failed", "{raw}");
@@ -590,7 +601,7 @@ async fn restart_status_accepted_completed_failed_unknown() {
         "restart",
         json!({"subType": 15, "code": 0, "val": "", "note": "no type"}),
     );
-    let (status, v, raw) = fx.post(&uri, json!({"confirm": true})).await;
+    let (status, v, raw) = fx.post(&uri, confirmed.clone()).await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["ok"], false, "{raw}");
     assert_eq!(v["status"], "unknown", "{raw}");
@@ -605,7 +616,7 @@ async fn restart_status_accepted_completed_failed_unknown() {
     let (status, v, raw) = fx
         .post(
             &format!("/api/devices/{id}/slot/2/restart"),
-            json!({"confirm": true}),
+            json!({"confirm": true, "slot": 2, "expected_instance_id": instances[&id.to_string()]}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
@@ -621,7 +632,7 @@ async fn restart_status_accepted_completed_failed_unknown() {
     let (status, v, raw) = fx
         .post(
             "/api/devices/batch/restart",
-            json!({"device_ids": fx.device_ids, "confirm": true}),
+            json!({"device_ids": fx.device_ids, "confirm": true, "expected_instances": instances}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");

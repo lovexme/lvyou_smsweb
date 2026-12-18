@@ -401,10 +401,10 @@ URL 形态拍板项：保持 `/static/*` 页面 URL（对等默认）vs 改根�
 | `hangupDevice(deviceId)` | `POST /api/tel/hangup` | `{deviceId}` | `{ok:true}` |
 | `fetchWifiStore(id)` | `GET /api/devices/{id}/wifi/store` | — | 已存 WiFi 列表（无密码明文） |
 | `deleteWifi(id, ssid)` | `POST /api/devices/{id}/wifi/delete` | `{ssid, confirm:true}` | `{ok:true}` |
-| `restartDevice(id)` | `POST /api/devices/{id}/restart` | `{confirm:true}` | `{ok:true}`（已下发语义） |
-| `batchRestartDevices(deviceIds)` | `POST /api/devices/batch/restart` | `{device_ids, confirm:true}` | `{results:[{id,ip,ok,error?}]}` |
-| `restartSlot(id, slot)` | `POST /api/devices/{id}/slot/{slot}/restart` | `{confirm:true}` | `{ok:true}` |
-| `batchRestartSlot(deviceIds, slot)` | `POST /api/devices/batch/slot-restart` | `{device_ids, slot, confirm:true}` | `{results:[...]}` |
+| `restartDevice(id, expectedInstanceId)` | `POST /api/devices/{id}/restart` | `{confirm:true, expected_instance_id}` | `{ok:true}`（已下发语义） |
+| `batchRestartDevices(deviceIds, expectedInstances)` | `POST /api/devices/batch/restart` | `{device_ids, confirm:true, expected_instances}` | `{results:[{id,ip,ok,error?}]}` |
+| `restartSlot(id, slot, expectedInstanceId)` | `POST /api/devices/{id}/slot/{slot}/restart` | `{confirm:true, slot, expected_instance_id}` | `{ok:true}` |
+| `batchRestartSlot(deviceIds, slot, expectedInstances)` | `POST /api/devices/batch/slot-restart` | `{device_ids, slot, confirm:true, expected_instances}` | `{results:[...]}` |
 | `fetchDeviceStat(id)` | `GET /api/devices/{id}/stat` | — | 状态字段集 |
 | `fetchDeviceCard(id, slot)` | `GET /api/devices/{id}/card?slot=` | slot∈{1,2} | 卡信息（ICCID/IMSI 已脱敏） |
 | `pingDevice(id)` | `POST /api/devices/{id}/ping` | — | `{ok:true}` + lastSeen/派生状态（字段待校准） |

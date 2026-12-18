@@ -63,6 +63,7 @@
 //!   sms_sent 供登录用户 UI 查看；审计日志不记内容（comm_routes 既有
 //!   约束），本模块 detail 只记状态码/送达 ID，不记正文。
 
+use rusqlite::OptionalExtension;
 use crate::db::now_ts;
 use crate::error::{ApiError, ApiResult};
 use crate::AppState;
@@ -113,6 +114,10 @@ pub fn ensure_tables(state: &AppState) -> Result<(), String> {
         .0
         .lock()
         .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    ensure_tables_conn(&conn)
+}
+
+fn ensure_tables_conn(conn: &rusqlite::Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS sms_inbox (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -244,8 +249,17 @@ pub struct SmsPushInput {
 /// 冻结签名：A 路落 push_events 后调用。归一化字段优先用 PushEvent
 /// 已解析值，缺失时回退 raw 原始字段（tid/smsSt/smsSendMr 只在 raw）。
 pub fn apply_sms_push(state: &AppState, ev: &crate::push::PushEvent) -> Result<(), String> {
+    apply_sms_push_input(state, &sms_push_input(ev))
+}
+
+pub(crate) fn apply_sms_push_conn(conn: &rusqlite::Connection, ev: &crate::push::PushEvent) -> Result<(), String> {
+    ensure_tables_conn(conn)?;
+    apply_sms_push_input_conn(conn, &sms_push_input(ev))
+}
+
+fn sms_push_input(ev: &crate::push::PushEvent) -> SmsPushInput {
     let raw = ev.raw.clone();
-    let input = SmsPushInput {
+    SmsPushInput {
         event_id: ev.id,
         msg_type: if ev.msg_type != 0 {
             ev.msg_type
@@ -270,8 +284,7 @@ pub fn apply_sms_push(state: &AppState, ev: &crate::push::PushEvent) -> Result<(
             raw_i64(&raw, &["msgTs", "event_ts", "smsTs"]).unwrap_or(0)
         },
         raw,
-    };
-    apply_sms_push_input(state, &input)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -665,19 +678,17 @@ fn sent_parts(conn: &rusqlite::Connection, id: i64) -> Result<Vec<Value>, String
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())
 }
-fn resolve_device_id_conn(conn: &rusqlite::Connection, input: &SmsPushInput) -> Option<i64> {
-    input.device_id.or_else(|| {
-        if input.dev_id_text.is_empty() {
-            None
-        } else {
-            conn.query_row(
-                "SELECT id FROM devices WHERE devId=?1 LIMIT 1",
-                rusqlite::params![input.dev_id_text],
-                |r| r.get::<_, i64>(0),
-            )
-            .ok()
-        }
-    })
+fn resolve_device_id_conn(conn: &rusqlite::Connection, input: &SmsPushInput) -> Result<Option<i64>, String> {
+    if input.device_id.is_some() || input.dev_id_text.is_empty() {
+        return Ok(input.device_id);
+    }
+    conn.query_row(
+        "SELECT id FROM devices WHERE devId=?1 LIMIT 1",
+        rusqlite::params![input.dev_id_text],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
 }
 
 /// request_key/tid 精确匹配。返回 (命中行, 键命中但设备不符)。
@@ -685,7 +696,7 @@ fn match_by_request_key(
     conn: &rusqlite::Connection,
     input: &SmsPushInput,
     device_id: Option<i64>,
-) -> (Option<SentRow>, bool) {
+) -> Result<(Option<SentRow>, bool), String> {
     let mut key_device_mismatch = false;
     for key in ["request_key", "client_request_id", "tid"] {
         let Some(k) = raw_str(&input.raw, &[key]) else {
@@ -704,7 +715,7 @@ fn match_by_request_key(
                         })
                     },
                 )
-                .ok();
+                .optional().map_err(|e| e.to_string())?;
             if let Some(row) = row {
                 if let Some(d) = device_id {
                     if d != row.device_id {
@@ -713,11 +724,11 @@ fn match_by_request_key(
                         continue;
                     }
                 }
-                return (Some(row), key_device_mismatch);
+                return Ok((Some(row), key_device_mismatch));
             }
         }
     }
-    (None, key_device_mismatch)
+    Ok((None, key_device_mismatch))
 }
 
 /// 模糊候选收集：同设备+卡槽+号码归一+24h 窗。返回
@@ -799,7 +810,7 @@ fn fuzzy_candidates(
 /// 402 sendsms（subType=16, code=0）val 送达 ID 捕获：
 /// tid 精确或模糊单候选才落 sms_sent_mr；多候选/无候选
 /// 不猜、不登记（502 仍可补落 mr）。不推进发送状态。
-fn capture_ack_mr(state: &AppState, input: &SmsPushInput) -> Result<(), String> {
+fn capture_ack_mr(conn: &rusqlite::Connection, input: &SmsPushInput) -> Result<(), String> {
     let sub_type = raw_i64(&input.raw, &["subType", "sub_type"]);
     let code = raw_i64(&input.raw, &["code"]).unwrap_or(0);
     if sub_type != Some(16) || code != 0 {
@@ -809,21 +820,14 @@ fn capture_ack_mr(state: &AppState, input: &SmsPushInput) -> Result<(), String> 
     if mrs.is_empty() {
         return Ok(());
     }
-    ensure_tables(state)?;
     let now = now_ts();
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
-    let device_id = resolve_device_id_conn(&conn, input);
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    let (matched, mismatch) = match_by_request_key(&conn, input, device_id);
+    let device_id = resolve_device_id_conn(conn, input)?;
+    let (matched, mismatch) = match_by_request_key(conn, input, device_id)?;
     let matched = match matched {
         Some(row) => Some(row),
         None if !mismatch => match device_id {
             Some(d) if !input.peer.trim().is_empty() => {
-                let (non_terminal, _) = fuzzy_candidates(&conn, input, d, Outcome::Submitted, now)?;
+                let (non_terminal, _) = fuzzy_candidates(conn, input, d, Outcome::Submitted, now)?;
                 if non_terminal.len() == 1 {
                     non_terminal.into_iter().next()
                 } else {
@@ -836,7 +840,7 @@ fn capture_ack_mr(state: &AppState, input: &SmsPushInput) -> Result<(), String> 
     };
     if let Some(row) = matched {
         record_sent_mr(
-            &conn,
+            conn,
             row.id,
             row.device_id,
             input.slot,
@@ -844,9 +848,9 @@ fn capture_ack_mr(state: &AppState, input: &SmsPushInput) -> Result<(), String> 
             &mrs,
             now,
         )?;
-        replay_receipts(&conn, row.device_id, &mrs, now)?;
+        replay_receipts(conn, row.device_id, &mrs, now)?;
     }
-    tx.commit().map_err(|e| e.to_string())
+    Ok(())
 }
 
 // 402 / 502 晚于 503 时，按本次新增分段重查已落库的无主回执。
@@ -899,27 +903,19 @@ fn replay_receipts(
 }
 
 pub fn apply_sms_push_input(state: &AppState, input: &SmsPushInput) -> Result<(), String> {
-    if input.msg_type == 402 {
-        // 仅捕获 sendsms（subType=16）成功应答 val 中的送达 ID，
-        // 供后续 503 精确关联；不推进状态、不登记未关联。
-        return capture_ack_mr(state, input);
-    }
-    if input.msg_type != 502 && input.msg_type != 503 {
-        // 501 由 A 路入 inbox；其它消息号不属本路。重复调用安全。
-        return Ok(());
-    }
     ensure_tables(state)?;
-    let now = now_ts();
-
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
-
+    let conn = state.db.0.lock().map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    apply_receipt_tx(&conn, input, now)?;
+    apply_sms_push_input_conn(&tx, input)?;
     tx.commit().map_err(|e| e.to_string())
+}
+
+fn apply_sms_push_input_conn(conn: &rusqlite::Connection, input: &SmsPushInput) -> Result<(), String> {
+    match input.msg_type {
+        402 => capture_ack_mr(conn, input),
+        502 | 503 => apply_receipt_tx(conn, input, now_ts()),
+        _ => Ok(()),
+    }
 }
 fn apply_receipt_tx(
     conn: &rusqlite::Connection,
@@ -935,17 +931,17 @@ fn apply_receipt_tx(
                 rusqlite::params![input.event_id],
                 |r| r.get::<_, Option<i64>>(0),
             )
-            .ok();
+            .optional().map_err(|e| e.to_string())?;
         if let Some(Some(_)) = linked {
             return Ok(());
         }
     }
 
     // 解析 device_id：入参优先，其次按 devId 文本查登记设备。
-    let device_id = resolve_device_id_conn(conn, input);
+    let device_id = resolve_device_id_conn(conn, input)?;
 
     // 1) request_key/tid 精确匹配。
-    let (mut matched, key_device_mismatch) = match_by_request_key(conn, input, device_id);
+    let (mut matched, key_device_mismatch) = match_by_request_key(conn, input, device_id)?;
     let mut uncertain_candidates: usize = 0;
 
     let mrs = sms_send_mr_list(&input.raw);

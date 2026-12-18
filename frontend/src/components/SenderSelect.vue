@@ -170,20 +170,38 @@ async function fetchPage(targetPage, append) {
   }
 }
 
+function resetChoices() {
+  _seq++
+  clearTimeout(_debounce)
+  _debounce = null
+  options.value = []
+  loading.value = false
+  loaded.value = false
+  error.value = ''
+  page.value = 1
+  pages.value = 0
+  total.value = 0
+  hiddenUnavailable.value = 0
+}
+
 function onKeywordInput() {
-  if (_debounce) clearTimeout(_debounce)
-  _debounce = setTimeout(() => fetchPage(1, false), 300)
+  resetChoices()
+  loading.value = true
+  _debounce = setTimeout(() => {
+    _debounce = null
+    if (isOpen.value) fetchPage(1, false)
+  }, 300)
 }
 
 function loadMore() {
-  if (loading.value || !hasMore.value) return
+  if (!isOpen.value || !loaded.value || loading.value || !hasMore.value) return
   fetchPage(page.value + 1, true)
 }
 
 async function toggle() {
   isOpen.value = !isOpen.value
+  resetChoices()
   if (isOpen.value) {
-    options.value = []
     fetchPage(1, false)
     await nextTick()
     if (searchRef.value) searchRef.value.focus()
@@ -195,10 +213,14 @@ function select(opt) {
   if (opt) rememberSenderLabel(opt.value, opt.label)
   emit('update:value', opt ? opt.value : '')
   isOpen.value = false
+  resetChoices()
 }
 
 function handleClickOutside(e) {
-  if (rootRef.value && !rootRef.value.contains(e.target)) isOpen.value = false
+  if (isOpen.value && rootRef.value && !rootRef.value.contains(e.target)) {
+    isOpen.value = false
+    resetChoices()
+  }
 }
 
 onMounted(() => document.addEventListener('click', handleClickOutside))

@@ -879,7 +879,46 @@ fn restart_response(id: i64, slot: Option<i64>, label: &str, r: &RestartResult) 
     (r.http_status, Json(body)).into_response()
 }
 
-/// POST /api/devices/{id}/restart {confirm:true}
+const RESTART_TARGET_CHANGED: &str = "设备身份已变化，请刷新并重新确认";
+
+fn restart_expected_instance(body: &Value) -> ApiResult<&str> {
+    body.get("expected_instance_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| ApiError::bad_request("expected_instance_id required"))
+}
+
+fn restart_expected_instances<'a>(
+    body: &'a Value,
+    ids: &[i64],
+) -> ApiResult<&'a serde_json::Map<String, Value>> {
+    let expected = body
+        .get("expected_instances")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ApiError::bad_request("expected_instances required"))?;
+    if expected.len() != ids.len()
+        || ids.iter().any(|id| {
+            expected
+                .get(&id.to_string())
+                .and_then(Value::as_str)
+                .is_none_or(|value| value.trim().is_empty())
+        })
+    {
+        return Err(ApiError::bad_request(
+            "expected_instances must cover exactly device_ids",
+        ));
+    }
+    Ok(expected)
+}
+
+fn restart_explicit_slot(body: &Value) -> ApiResult<i64> {
+    parse_slot_value(Some(
+        body.get("slot")
+            .ok_or_else(|| ApiError::bad_request("slot required"))?,
+    ))
+}
+
+/// POST /api/devices/{id}/restart {confirm:true, expected_instance_id}
 /// 响应 status 四态见 RestartResult；受理（accepted）HTTP 200
 /// 但 ok 语义仅「未明确失败」，完成须看 status=completed。
 async fn restart_one(
@@ -901,7 +940,11 @@ async fn restart_one(
         );
         return Err(e);
     }
+    let expected = restart_expected_instance(&body)?;
     let dev = get_device_or_404(&state, id)?;
+    if dev.instance_id != expected {
+        return Err(ApiError::new(StatusCode::CONFLICT, RESTART_TARGET_CHANGED));
+    }
     let r = restart_device(&state, &dev, "restart", &[]).await;
     audit(
         &state,
@@ -943,7 +986,16 @@ async fn slot_restart_one(
         );
         return Err(e);
     }
+    let expected = restart_expected_instance(&body)?;
     let dev = get_device_or_404(&state, id)?;
+    if dev.instance_id != expected {
+        return Err(ApiError::new(StatusCode::CONFLICT, RESTART_TARGET_CHANGED));
+    }
+    if restart_explicit_slot(&body)? != slot {
+        return Err(ApiError::bad_request(
+            "slot does not match confirmed path slot",
+        ));
+    }
     let slot_s = slot.to_string();
     let r = restart_device(&state, &dev, "slotrst", &[&slot_s]).await;
     audit(
@@ -1003,6 +1055,7 @@ fn parse_batch_ids(body: &Value) -> ApiResult<Vec<i64>> {
 async fn run_batch(
     state: Arc<AppState>,
     ids: Vec<i64>,
+    expected_instances: &serde_json::Map<String, Value>,
     cmd: &'static str,
     params: Vec<String>,
     action: &'static str,
@@ -1011,12 +1064,21 @@ async fn run_batch(
     // 先解析设备行，缺失 id 占位
     enum Slot {
         Missing(i64),
+        Changed(i64),
         Device(DeviceRecord),
     }
     let mut slots: Vec<Slot> = Vec::with_capacity(ids.len());
     for id in &ids {
         match state.db.get_device(*id) {
-            Ok(Some(dev)) => slots.push(Slot::Device(dev)),
+            Ok(Some(dev))
+                if expected_instances
+                    .get(&id.to_string())
+                    .and_then(Value::as_str)
+                    == Some(dev.instance_id.as_str()) =>
+            {
+                slots.push(Slot::Device(dev))
+            }
+            Ok(Some(_)) => slots.push(Slot::Changed(*id)),
             _ => slots.push(Slot::Missing(*id)),
         }
     }
@@ -1026,6 +1088,10 @@ async fn run_batch(
             Slot::Missing(id) => json!({
                 "id": id, "ip": "", "ok": false, "status": "failed",
                 "device_type": null, "code": null, "error": "设备不存在"
+            }),
+            Slot::Changed(id) => json!({
+                "id": id, "ip": "", "ok": false, "status": "failed",
+                "device_type": null, "code": null, "error": RESTART_TARGET_CHANGED
             }),
             Slot::Device(dev) => json!({
                 "id": dev.id, "ip": dev.ip, "ok": false, "status": "unknown"
@@ -1038,7 +1104,7 @@ async fn run_batch(
         .enumerate()
         .filter_map(|(i, s)| match s {
             Slot::Device(_) => Some(i),
-            Slot::Missing(_) => None,
+            Slot::Missing(_) | Slot::Changed(_) => None,
         })
         .collect();
 
@@ -1107,8 +1173,16 @@ async fn run_batch(
     }
     // 缺失 id 也记审计（尝试记录）
     for slot in &slots {
-        if let Slot::Missing(id) = slot {
-            audit(&state, action, Some(*id), &client_ip, "failed: 设备不存在");
+        match slot {
+            Slot::Missing(id) => audit(&state, action, Some(*id), &client_ip, "failed: 设备不存在"),
+            Slot::Changed(id) => audit(
+                &state,
+                action,
+                Some(*id),
+                &client_ip,
+                RESTART_TARGET_CHANGED,
+            ),
+            Slot::Device(_) => {}
         }
     }
     // 任务异常兜底：仍为占位 ok:false 且无 error 的补明原因
@@ -1158,7 +1232,17 @@ async fn batch_restart(
             return Err(e);
         }
     };
-    Ok(run_batch(state, ids, "restart", Vec::new(), "batch_restart", ip).await)
+    let expected = restart_expected_instances(&body, &ids)?;
+    Ok(run_batch(
+        state,
+        ids,
+        expected,
+        "restart",
+        Vec::new(),
+        "batch_restart",
+        ip,
+    )
+    .await)
 }
 
 /// POST /api/devices/batch/slot-restart {device_ids, slot, confirm:true}
@@ -1169,7 +1253,7 @@ async fn batch_slot_restart(
 ) -> ApiResult<Response> {
     let ip = client_ip(&addr);
     let body = parse_body(&body)?;
-    let slot = parse_slot_value(body.get("slot"))?;
+    let slot = restart_explicit_slot(&body)?;
     let ids = match parse_batch_ids(&body) {
         Ok(ids) => ids,
         Err(e) => {
@@ -1183,9 +1267,11 @@ async fn batch_slot_restart(
             return Err(e);
         }
     };
+    let expected = restart_expected_instances(&body, &ids)?;
     Ok(run_batch(
         state,
         ids,
+        expected,
         "slotrst",
         vec![slot.to_string()],
         "batch_slot_restart",

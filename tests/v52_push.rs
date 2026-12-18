@@ -579,3 +579,62 @@ fn legacy_db_upgrades_to_schema_v4() {
         }
     }
 }
+
+#[tokio::test]
+async fn failed_call_projection_rolls_back_event_and_retry_projects_once() {
+    let fx = fixture(Some(PUSH_SECRET)).await;
+    fx.state.db.0.lock().unwrap().execute_batch(
+        "CREATE TRIGGER transient_call_projection BEFORE INSERT ON call_records
+         BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END;",
+    ).unwrap();
+    let body = r#"{"type":601,"devId":"mockdev00001","phNum":"5550101","slot":1}"#;
+    let send_call = || fx.push("/api/push/device", body, "192.168.1.10:12345", Some(PUSH_SECRET));
+    assert_eq!(send_call().await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fx.counts().0, 0);
+    fx.state.db.0.lock().unwrap().execute_batch("DROP TRIGGER transient_call_projection;").unwrap();
+    assert_eq!(send_call().await.0, StatusCode::OK);
+    assert_eq!(send_call().await.0, StatusCode::OK);
+    assert_eq!(fx.counts().0, 1);
+    let count: i64 = fx.state.db.0.lock().unwrap()
+        .query_row("SELECT COUNT(*) FROM call_records", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn failed_sms_receipt_projection_rolls_back_event_and_retry_projects_once() {
+    let fx = fixture(Some(PUSH_SECRET)).await;
+    lvyou_smsweb_rust::inbox_routes::ensure_tables(&fx.state).unwrap();
+    fx.state.db.0.lock().unwrap().execute_batch(
+        "CREATE TRIGGER transient_receipt_projection BEFORE INSERT ON sms_push_links
+         BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END;",
+    ).unwrap();
+    let body = r#"{"type":503,"devId":"mockdev00001","phNum":"5550101","slot":1,"smsSt":0,"smsSendMr":11}"#;
+    let send_receipt = || fx.push("/api/push/device", body, "192.168.1.10:12345", Some(PUSH_SECRET));
+    assert_eq!(send_receipt().await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fx.counts().0, 0);
+    fx.state.db.0.lock().unwrap().execute_batch("DROP TRIGGER transient_receipt_projection;").unwrap();
+    assert_eq!(send_receipt().await.0, StatusCode::OK);
+    assert_eq!(send_receipt().await.0, StatusCode::OK);
+    assert_eq!(fx.counts().0, 1);
+    let count: i64 = fx.state.db.0.lock().unwrap()
+        .query_row("SELECT COUNT(*) FROM sms_push_links", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn sms_projection_propagates_ledger_read_errors_not_missing_rows() {
+    let fx = fixture(Some(PUSH_SECRET)).await;
+    lvyou_smsweb_rust::inbox_routes::ensure_tables(&fx.state).unwrap();
+    fx.state.db.0.lock().unwrap().execute(
+        "INSERT INTO sms_sent(request_key,device_id,slot,status)
+         VALUES('synthetic-ledger',?1,1,CAST('bad storage type' AS BLOB))",
+        [fx.device_id],
+    ).unwrap();
+    let body = r#"{"type":503,"devId":"mockdev00001","slot":1,"tid":"synthetic-ledger","smsSt":0}"#;
+    let resend = || fx.push("/api/push/device", body, "192.168.1.10:12345", Some(PUSH_SECRET));
+    assert_eq!(resend().await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fx.counts().0, 0);
+    fx.state.db.0.lock().unwrap().execute("DELETE FROM sms_sent WHERE request_key='synthetic-ledger'", []).unwrap();
+    assert_eq!(resend().await.0, StatusCode::OK);
+    assert_eq!(fx.counts().0, 1);
+}

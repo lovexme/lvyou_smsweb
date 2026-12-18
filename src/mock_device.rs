@@ -181,6 +181,9 @@ impl MockHandle {
             !new.is_empty() && new != cur,
         );
     }
+    pub fn set_ota_metadata(&self, cur: &str, new: &str, has_update: bool) {
+        *self.ota_versions.lock().unwrap() = (cur.to_owned(), new.to_owned(), has_update);
+    }
     /// 阶段2集成：武装配置回读污染（见 pollute_config_readback）。
     pub fn pollute_next_config_readback(&self) {
         *self.pollute_config_readback.lock().unwrap() = true;
@@ -562,9 +565,15 @@ async fn ota_get(
                     .into_response();
             }
             let (cur, new, has) = st.handle.ota_versions.lock().unwrap().clone();
+            if endpoint_fault(&st, "chkNewVer-no-flag").await {
+                return Json(json!({"curVer": cur, "newVer": new})).into_response();
+            }
             Json(json!({"curVer": cur, "newVer": new, "hasUpdate": has})).into_response()
         }
         Some("updOtaOnline") => {
+            if endpoint_fault(&st, "updOtaOnline-http-503").await {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             if endpoint_fault(&st, "updOtaOnline").await {
                 return Json(json!({"success": false, "note": "mock injected failure"}))
                     .into_response();

@@ -264,20 +264,20 @@ struct CallRow {
     ended_ts: i64,
 }
 
-fn resolve_device_id(conn: &rusqlite::Connection, ev: &EvView) -> Option<i64> {
+fn resolve_device_id(conn: &rusqlite::Connection, ev: &EvView) -> Result<Option<i64>, String> {
     if let Some(id) = ev.device_id.filter(|i| *i > 0) {
-        return Some(id);
+        return Ok(Some(id));
     }
     let dev = ev.dev_id();
     if dev.is_empty() {
-        return None;
+        return Ok(None);
     }
     conn.query_row(
         "SELECT id FROM devices WHERE devId=?1",
         rusqlite::params![dev],
         |r| r.get::<_, i64>(0),
     )
-    .ok()
+    .optional().map_err(|e| e.to_string())
 }
 
 /// 找可聚合的已有通话：同设备（device_id 或 dev_id_text）+同方向，
@@ -359,7 +359,7 @@ fn apply_call_event(
     direction: &str,
     new_state: &str,
 ) -> Result<(), String> {
-    let device_id = resolve_device_id(conn, ev);
+    let device_id = resolve_device_id(conn, ev)?;
     let dev_id_text = ev.dev_id();
     let slot = ev.slot();
     let peer = ev.peer();
@@ -495,17 +495,17 @@ fn redact_keypress_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(),
         "通话远程按键（内容已脱敏）"
     };
     if let Some(summary_col) = cols.get("summary") {
-        let _ = conn.execute(
+        conn.execute(
             &format!("UPDATE push_events SET \"{summary_col}\"=?2 WHERE id=?1"),
             rusqlite::params![ev.id, label],
-        );
+        ).map_err(|e| e.to_string())?;
     }
     if let Some(raw_col) = cols.get("raw") {
         let redacted = redact_event_raw(ev.msg_type, &ev.raw).to_string();
-        let _ = conn.execute(
+        conn.execute(
             &format!("UPDATE push_events SET \"{raw_col}\"=?2 WHERE id=?1"),
             rusqlite::params![ev.id, redacted],
-        );
+        ).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -544,7 +544,7 @@ fn apply_ack_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(), Strin
         return Ok(());
     }
     let code = ev.code.unwrap_or_else(|| ev.raw_i64(&["code"]));
-    let device_id = resolve_device_id(conn, ev);
+    let device_id = resolve_device_id(conn, ev)?;
     let dev_id_text = ev.dev_id();
     let ts = ev.ts();
     // 应答只推进唯一匹配的未结束通话。卡槽未知且存在多条时仅保留原事件。
@@ -614,23 +614,29 @@ fn apply_ack_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(), Strin
 /// A路落 push_events 后调用：按 msg_type 聚合通话/关联应答/脱敏按键。
 /// 683-696、202-209、301 及其余类型只落事件中心，此处无操作。
 pub fn apply_call_push(state: &AppState, ev: &crate::push::PushEvent) -> Result<(), String> {
-    let view = EvView::from_event(ev);
     let conn = state
         .db
         .0
         .lock()
         .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
-    ensure_tables_conn(&conn)?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    apply_call_push_conn(&tx, ev)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+pub(crate) fn apply_call_push_conn(conn: &rusqlite::Connection, ev: &crate::push::PushEvent) -> Result<(), String> {
+    let view = EvView::from_event(ev);
+    ensure_tables_conn(conn)?;
     match view.msg_type {
-        601 => apply_call_event(&conn, &view, "incoming", "ringing"),
-        602 => apply_call_event(&conn, &view, "incoming", "answered"),
-        603 => apply_call_event(&conn, &view, "incoming", "ended"),
-        620 => apply_call_event(&conn, &view, "outgoing", "dialing"),
-        621 => apply_call_event(&conn, &view, "outgoing", "ringing"),
-        622 => apply_call_event(&conn, &view, "outgoing", "answered"),
-        623 => apply_call_event(&conn, &view, "outgoing", "ended"),
-        641 | 642 => redact_keypress_event(&conn, &view),
-        401 | 402 => apply_ack_event(&conn, &view),
+        601 => apply_call_event(conn, &view, "incoming", "ringing"),
+        602 => apply_call_event(conn, &view, "incoming", "answered"),
+        603 => apply_call_event(conn, &view, "incoming", "ended"),
+        620 => apply_call_event(conn, &view, "outgoing", "dialing"),
+        621 => apply_call_event(conn, &view, "outgoing", "ringing"),
+        622 => apply_call_event(conn, &view, "outgoing", "answered"),
+        623 => apply_call_event(conn, &view, "outgoing", "ended"),
+        641 | 642 => redact_keypress_event(conn, &view),
+        401 | 402 => apply_ack_event(conn, &view),
         _ => Ok(()),
     }
 }

@@ -2410,18 +2410,24 @@ async fn ota_check_device(
     }
     let current = data_string(&v, "curVer");
     let new = data_string(&v, "newVer");
-    if current.is_empty() && new.is_empty() {
+    let has_flag = match v.get("hasUpdate") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("true") || s == "1" => Some(true),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("false") || s == "0" => Some(false),
+        Some(Value::Number(n)) if n.as_i64() == Some(1) => Some(true),
+        Some(Value::Number(n)) if n.as_i64() == Some(0) => Some(false),
+        _ => return Err(CtrlError::UnknownOutcome("设备返回的更新标记无法识别".into())),
+    };
+    let current = current.trim().to_owned();
+    let new = new.trim().to_owned();
+    let coherent_candidate = !new.is_empty() && new != current;
+    if current.is_empty() || (has_flag == Some(true) && !coherent_candidate) {
         return Err(CtrlError::UnknownOutcome(
-            "设备返回版本信息不完整，无法确认是否有更新".into(),
+            "设备返回版本信息不完整或冲突，无法确认是否有更新".into(),
         ));
     }
-    let has_flag = match v.get("hasUpdate") {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => s.eq_ignore_ascii_case("true") || s == "1",
-        Some(Value::Number(n)) => n.as_i64().map(|x| x != 0).unwrap_or(false),
-        _ => false,
-    };
-    let has_update = has_flag || (!new.is_empty() && new != current);
+    let has_update = has_flag.unwrap_or(coherent_candidate);
     if !same_target(state, dev)
         || !matches!(state.db.touch_instance(dev, now_ts(), "probe"), Ok(true))
     {
@@ -2624,6 +2630,17 @@ async fn ota_upgrade_one(
     )
     .await
     {
+        Ok((status, _)) if (500..600).contains(&status) => {
+            return finish(
+                json!({"ok":false, "status":"unknown", "pending":true,
+                    "currentVer":info.current, "newVer":info.new,
+                    "error":"设备返回服务错误，升级是否已触发未确认，请重新检查版本，勿重复升级",
+                    "check_status":"ok", "upgrade_status":"unknown",
+                    "readback_status":"not_started", "upgrade_triggered":false,
+                    "upgrade_may_have_triggered":true}),
+                format!("upgrade response unconfirmed: HTTP {status}"),
+            );
+        }
         Ok((status, text)) => {
             if let Err(e) = check_write_response(status, &text) {
                 let detail = ctrl_error_detail(&e);

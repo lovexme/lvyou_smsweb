@@ -1,5 +1,5 @@
 // 扫描工作流：启动 + 轮询真实计数 + 取消（阶段2 cancel 接口）。
-// status: running|done|cancelled|error；计数 total/probed/found/failed
+// status: running|saving|done|cancelled|error；计数 total/probed/found/failed
 // 为后端真实值，前端不自算、不冒充。启动 400（公网/IPv6/超大网段等）
 // 直接展示后端 detail。
 import { defineStore } from 'pinia'
@@ -89,6 +89,8 @@ export const useScanStore = defineStore('scan', () => {
           continue
         }
         if (seq !== _pollSeq) return false
+        // A poll started before the cancellation response may still say running.
+        if (scanStatus.value?.status === 'saving' && st.status === 'running') continue
         scanStatus.value = st
         if (st.status === 'done') {
           completed = true
@@ -111,7 +113,8 @@ export const useScanStore = defineStore('scan', () => {
           await devicesStore.refresh()
           break
         } else {
-          notice.set(`扫描中：${_countsText(st)}${st.progress ? '（' + st.progress + '）' : ''}`, 'info')
+          notice.set(`${st.status === 'saving' ? '正在保存已发现设备' : '扫描中'}：${_countsText(st)}` +
+            (st.status !== 'saving' && st.progress ? '（' + st.progress + '）' : ''), 'info')
         }
       }
       if (!completed) {
@@ -136,12 +139,12 @@ export const useScanStore = defineStore('scan', () => {
   // 取消只发请求，最终状态以轮询到 cancelled 为准，不提前报「已取消」。
   async function cancel() {
     const notice = useNoticeStore()
-    if (!scanning.value || !scanId.value || cancelling.value) return false
+    if (!scanning.value || !scanId.value || cancelling.value || scanStatus.value?.status !== 'running') return false
     cancelling.value = true
     const seq = _pollSeq
     try {
       const resp = await cancelScan(scanId.value)
-      if (seq !== _pollSeq) return false
+      if (seq !== _pollSeq || !scanning.value || ['done', 'error', 'cancelled'].includes(scanStatus.value?.status)) return false
       const data = (resp && resp.data) || {}
       if (data.ok === false) {
         notice.set(data.detail || data.error || '取消扫描失败', 'err')
@@ -150,8 +153,14 @@ export const useScanStore = defineStore('scan', () => {
       }
       if (data.already_finished) {
         notice.set('扫描已结束，无需取消', 'info')
-      } else {
+      } else if (data.status === 'saving') {
+        scanStatus.value = { ...scanStatus.value, status: 'saving' }
+        notice.set('已进入保存阶段，不能取消；已发现设备将继续保存', 'info')
+        cancelling.value = false
+      } else if (data.cancel_requested) {
         notice.set('已请求取消扫描，等待任务收尾...', 'info')
+      } else {
+        cancelling.value = false
       }
       return true
     } catch (e) {

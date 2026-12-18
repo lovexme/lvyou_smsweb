@@ -211,11 +211,15 @@ function formatTs(ts) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
+let unreadRevision = 0
+let readQueue = Promise.resolve()
+const queuedReads = new Set()
 let loadSeq = 0
 let inFlight = false
 async function reload(targetPage = 1, quiet = false) {
   if (authStore.status === 'guest') return
   const seq = ++loadSeq
+  const revision = unreadRevision
   const current = () => seq === loadSeq
   inFlight = true
   loading.value = !quiet
@@ -233,13 +237,13 @@ async function reload(targetPage = 1, quiet = false) {
     pages.value = data.pages || 0
     page.value = result.page
     if (inbox) {
-      unreadCount.value = data.unread_count || 0
+      if (revision === unreadRevision) unreadCount.value = data.unread_count || 0
       retentionDays.value = data.retention_days ?? retentionDays.value
     } else {
       unmatchedCount.value = data.unmatched_count || 0
       unmatchedEvents.value = data.unmatched_events || []
       listInbox({ page_size: 1 }).then(r => {
-        if (current()) unreadCount.value = r.unread_count || 0
+        if (current() && revision === unreadRevision) unreadCount.value = r.unread_count || 0
       }).catch(() => {})
     }
     if (!items.value.some(row => row.id === expandedId.value)) expandedId.value = null
@@ -285,6 +289,9 @@ const _unregisterSessionReset = registerSessionReset(() => {
   stopPoll?.()
   session++
   loadSeq++
+  unreadRevision++
+  readQueue = Promise.resolve()
+  queuedReads.clear()
   marking.value = false
   stale.value = false
   clearTimeout(searchTimer)
@@ -312,25 +319,35 @@ onUnmounted(() => {
   _unregisterSessionReset()
 })
 
-async function updateRead(item) {
-  if (marking.value) return
+function updateRead(item) {
+  const id = item?.id ?? null
   const generation = session
+  if (queuedReads.has(id) || (!item && marking.value)) return readQueue
+  queuedReads.add(id)
   marking.value = true
-  try {
-    const data = item ? await markInboxRead(item.id) : await markAllInboxRead()
+  readQueue = readQueue.then(async () => {
     if (generation !== session) return
-    if (Number.isFinite(data.unread_count)) unreadCount.value = data.unread_count
-    if (tab.value === 'inbox') {
-      for (const row of items.value) {
-        if (!item || row.id === item.id) row.is_read = true
+    try {
+      const data = item ? await markInboxRead(id) : await markAllInboxRead()
+      if (generation !== session) return
+      unreadRevision++
+      if (Number.isFinite(data.unread_count)) unreadCount.value = data.unread_count
+      if (tab.value === 'inbox') {
+        for (const row of items.value) {
+          if (!item || row.id === id) row.is_read = true
+        }
+        if (unreadOnly.value || inFlight || !item) await reload(item ? page.value : 1)
       }
-      if (unreadOnly.value || inFlight || !item) await reload(item ? page.value : 1)
+    } catch (e) {
+      if (generation === session) error.value = errText(e, '标记已读失败')
+    } finally {
+      if (generation === session) {
+        queuedReads.delete(id)
+        marking.value = queuedReads.size > 0
+      }
     }
-  } catch (e) {
-    if (generation === session) error.value = errText(e, '标记已读失败')
-  } finally {
-    if (generation === session) marking.value = false
-  }
+  })
+  return readQueue
 }
 
 async function toggleItem(item) {

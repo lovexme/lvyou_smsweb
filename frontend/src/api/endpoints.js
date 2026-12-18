@@ -338,34 +338,34 @@ export function deleteWifi(deviceId, ssid) {
 
 // 以下重启类：调用方必须先经确认弹窗（批量含台数、确认集=执行集），
 // 此处带 confirm:true。成功语义为「命令已下发」，不宣称设备已恢复。
-export function restartDevice(deviceId) {
+export function restartDevice(deviceId, expectedInstanceId) {
   return api.post(
     '/api/devices/' + encodeURIComponent(deviceId) + '/restart',
-    { confirm: true },
+    { confirm: true, expected_instance_id: expectedInstanceId },
     T_COMM
   )
 }
 
-export function batchRestartDevices(deviceIds) {
+export function batchRestartDevices(deviceIds, expectedInstances) {
   return api.post(
     '/api/devices/batch/restart',
-    { device_ids: deviceIds, confirm: true },
+    { device_ids: deviceIds, expected_instances: expectedInstances, confirm: true },
     T_BATCH
   )
 }
 
-export function restartSlot(deviceId, slot) {
+export function restartSlot(deviceId, slot, expectedInstanceId) {
   return api.post(
     '/api/devices/' + encodeURIComponent(deviceId) + '/slot/' + encodeURIComponent(slot) + '/restart',
-    { confirm: true },
+    { confirm: true, slot, expected_instance_id: expectedInstanceId },
     T_COMM
   )
 }
 
-export function batchRestartSlot(deviceIds, slot) {
+export function batchRestartSlot(deviceIds, slot, expectedInstances) {
   return api.post(
     '/api/devices/batch/slot-restart',
-    { device_ids: deviceIds, slot, confirm: true },
+    { device_ids: deviceIds, expected_instances: expectedInstances, slot, confirm: true },
     T_BATCH
   )
 }

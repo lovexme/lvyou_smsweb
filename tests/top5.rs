@@ -303,6 +303,13 @@ async fn hangup_and_wifi_store_and_detail() {
 #[tokio::test]
 async fn restart_confirm_gate_and_success() {
     let fx = fixture().await;
+    let instance = fx
+        .state
+        .db
+        .get_device(fx.device_id)
+        .unwrap()
+        .unwrap()
+        .instance_id;
     // 无 confirm：400 且 mock 未收到 restart
     let (status, v, raw) = fx
         .post(
@@ -327,11 +334,25 @@ async fn restart_confirm_gate_and_success() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
     assert!(!fx.mock_received_cmd("delwf"), "{:?}", fx.mock_cmds());
 
+    for body in [
+        serde_json::json!({"confirm": true}),
+        serde_json::json!({"confirm": true, "expected_instance_id": "old-instance"}),
+    ] {
+        let (status, _, _) = fx
+            .post(&format!("/api/devices/{}/restart", fx.device_id), body)
+            .await;
+        assert!(matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::CONFLICT
+        ));
+    }
+    assert!(!fx.mock_received_cmd("restart"));
+
     // confirm 成功
     let (status, v, raw) = fx
         .post(
             &format!("/api/devices/{}/restart", fx.device_id),
-            serde_json::json!({"confirm": true}),
+            serde_json::json!({"confirm": true, "expected_instance_id": instance}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
@@ -346,10 +367,18 @@ async fn restart_confirm_gate_and_success() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = fx
+        .post(
+            &format!("/api/devices/{}/slot/2/restart", fx.device_id),
+            serde_json::json!({"confirm": true, "slot": 1, "expected_instance_id": instance}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!fx.mock_received_cmd("slotrst"));
     let (status, v, raw) = fx
         .post(
             &format!("/api/devices/{}/slot/2/restart", fx.device_id),
-            serde_json::json!({"confirm": true}),
+            serde_json::json!({"confirm": true, "slot": 2, "expected_instance_id": instance}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
@@ -440,6 +469,13 @@ async fn stat_card_and_http_log_redacted() {
 #[tokio::test]
 async fn batch_restart_missing_id_explicit_and_confirm_gate() {
     let fx = fixture().await;
+    let instance = fx
+        .state
+        .db
+        .get_device(fx.device_id)
+        .unwrap()
+        .unwrap()
+        .instance_id;
     // 无 confirm 整批 400，mock 未收到 restart
     let (status, _, raw) = fx
         .post(
@@ -450,11 +486,31 @@ async fn batch_restart_missing_id_explicit_and_confirm_gate() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
     assert!(!fx.mock_received_cmd("restart"), "{:?}", fx.mock_cmds());
 
+    let (status, v, _) = fx
+        .post(
+            "/api/devices/batch/restart",
+            serde_json::json!({"device_ids": [fx.device_id], "confirm": true,
+                           "expected_instances": {(fx.device_id.to_string()): "stale"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["results"][0]["ok"], false);
+    assert!(!fx.mock_received_cmd("restart"));
+    let (status, _, _) = fx
+        .post(
+            "/api/devices/batch/slot-restart",
+            serde_json::json!({"device_ids": [fx.device_id], "confirm": true,
+                           "expected_instances": {(fx.device_id.to_string()): instance}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!fx.mock_received_cmd("slotrst"));
+
     // confirm 后：保序、缺失 id 显式 ok:false 设备不存在
     let (status, v, raw) = fx
         .post(
             "/api/devices/batch/restart",
-            serde_json::json!({"device_ids": [999999, fx.device_id], "confirm": true}),
+            serde_json::json!({"device_ids": [999999, fx.device_id], "confirm": true, "expected_instances": {"999999": "removed-instance", (fx.device_id.to_string()): instance}}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
@@ -472,7 +528,7 @@ async fn batch_restart_missing_id_explicit_and_confirm_gate() {
     let (status, v, raw) = fx
         .post(
             "/api/devices/batch/slot-restart",
-            serde_json::json!({"device_ids": [fx.device_id], "slot": 1, "confirm": true}),
+            serde_json::json!({"device_ids": [fx.device_id], "slot": 1, "confirm": true, "expected_instances": {(fx.device_id.to_string()): instance}}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");

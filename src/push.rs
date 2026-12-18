@@ -402,29 +402,9 @@ fn handle_push(
         received_ts,
         event_ts,
     };
-    let (event_id, duplicate) =
-        match state
-            .db
-            .store_push(&insert, &content, state.config.push_retention_days)
-        {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("push event insert failed: {e}");
-                return ApiError::internal("服务器内部错误").into_response();
-            }
-        };
-    // 任意已鉴权推送都证明设备活着：刷新 lastSeen（不改来源标记）
-    if let Some(id) = device_id {
-        let _ = state.db.touch_push(id, &instance_id, received_ts, "");
-    }
-    if duplicate {
-        return ok_response(true, Some(event_id));
-    }
-    // 501 已和 push_events 在同一事务中入箱。
-    // 副作用接线（B/C 路）：失败只记日志仍回 200——事件已落库可
-    // 重放，回非 2xx 只会触发设备重试风暴且 dedupe 会挡住重放。
-    let event = PushEvent {
-        id: event_id,
+    let projection_content = content.clone();
+    let mut event = PushEvent {
+        id: 0,
         msg_type: msg_type.unwrap_or(0),
         sub_type,
         code,
@@ -442,33 +422,35 @@ fn handle_push(
         received_ts,
         event_ts,
     };
-    // 402 双路：events 做通话应答关联；inbox 捕获 sendsms
-    // （subType=16）val 中的送达 ID 落 sms_sent_mr，供 503
-    // 精确关联（502 未启用时这是唯一 mr 来源，见 P1-12）。
-    let mut side_effects: Vec<Result<(), String>> = Vec::new();
-    match msg_type {
-        Some(501) | Some(502) | Some(503) => {
-            side_effects.push(crate::inbox_routes::apply_sms_push(state, &event))
+    // Acknowledge only after the raw event and all applicable projections
+    // commit together. On failure no dedupe entry survives to block retry.
+    let (event_id, duplicate) = match state.db.store_push_projected(
+        &insert, &projection_content, state.config.push_retention_days, |conn, id| {
+            event.id = id;
+            match msg_type {
+                Some(502) | Some(503) => crate::inbox_routes::apply_sms_push_conn(conn, &event),
+                Some(402) => {
+                    crate::events_routes::apply_call_push_conn(conn, &event)?;
+                    crate::inbox_routes::apply_sms_push_conn(conn, &event)
+                }
+                Some(401) | Some(601) | Some(602) | Some(603) | Some(620) | Some(621)
+                | Some(622) | Some(623) | Some(641) | Some(642) => {
+                    crate::events_routes::apply_call_push_conn(conn, &event)
+                }
+                _ => Ok(()),
+            }
+        },
+    ) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("push event storage failed: type={msg_type:?} err={e}");
+            return ApiError::internal("服务器内部错误").into_response();
         }
-        Some(402) => {
-            side_effects.push(crate::events_routes::apply_call_push(state, &event));
-            side_effects.push(crate::inbox_routes::apply_sms_push(state, &event));
-        }
-        Some(401) | Some(601) | Some(602) | Some(603) | Some(620) | Some(621) | Some(622)
-        | Some(623) | Some(641) | Some(642) => {
-            side_effects.push(crate::events_routes::apply_call_push(state, &event))
-        }
-        _ => {}
+    };
+    if let Some(id) = device_id {
+        let _ = state.db.touch_push(id, &insert.instance_id, received_ts, "");
     }
-    for effect in side_effects {
-        if let Err(e) = effect {
-            eprintln!(
-                "push side effect failed: type={:?} event_id={} err={}",
-                msg_type, event_id, e
-            );
-        }
-    }
-    ok_response(false, Some(event_id))
+    ok_response(duplicate, Some(event_id))
 }
 
 /// GET /api/push/status（登录态，中间件把关）：绝不返回 secret。

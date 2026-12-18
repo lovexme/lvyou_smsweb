@@ -554,10 +554,10 @@ Rust 版处置：要么真正接线（拆池后分别限流），要么删除并
 | S1-3 | `POST /api/tel/hangup` | token + cookie 时 CSRF | body `{"deviceId":int}` | 成功 200 `{"ok":true}`（字段待校准）；设备不存在/不可达/业务失败真实状态码 + `detail`，不假成功。设备侧 `/ctrl cmd=telhangup` | 无 confirm（止损动作不加确认门）；记审计 |
 | S1-4 | `GET /api/devices/{id}/wifi/store` | token | 路径 id int | 200 返回设备已存 WiFi 列表（字段待校准）；失败真实状态码 + `detail`。设备侧 askwfstore。**响应不得含 WiFi 密码明文**（若设备应答含密码字段，服务端须剔除/打码，待集成校准确认） | 只读 |
 | S1-5 | `POST /api/devices/{id}/wifi/delete` | token + cookie 时 CSRF | body `{"ssid":str,"confirm":true}` | 成功 200 `{"ok":true}`；缺 confirm 拒绝；ssid 不存在/设备失败真实状态码 + `detail`。设备侧 delwf。删当前连接热点会导致设备失联，前端须强提示（frontend-deploy 追加节） | **需 confirm**；记审计（含 ssid，不记密码） |
-| S1-6 | `POST /api/devices/{id}/restart` | token + cookie 时 CSRF | body `{"confirm":true}` | 成功 200 `{"ok":true}`（语义为命令已确认下发，设备重启结果不回读确认，文案不得宣称「重启成功」）；缺 confirm 拒绝；失败真实状态码。设备侧 restart | **需 confirm**；记审计 |
-| S1-7 | `POST /api/devices/batch/restart` | token + cookie 时 CSRF | body `{"device_ids":[int],"confirm":true}`；空数组 400；**上限 64 台**，超限 400 `detail` | 200 `{"results":[{"id","ip","ok",("error")}]}` 逐台结果；**并发 4、错峰下发**（防全 fleet 同时重启雪崩）；缺失 id 显式失败项（F-11）。缺 confirm 整批拒绝、不下发任何一台 | **需 confirm（强确认）**；记审计（含 id 列表） |
-| S1-8 | `POST /api/devices/{id}/slot/{slot}/restart` | token + cookie 时 CSRF | 路径 slot ∈{1,2}（非法值真实状态码拒绝）；body `{"confirm":true}` | 同 S1-6 语义。设备侧 slotrst | **需 confirm**；记审计（含 slot） |
-| S1-9 | `POST /api/devices/batch/slot-restart` | token + cookie 时 CSRF | body `{"device_ids":[int],"slot":1\|2,"confirm":true}`；上限/并发/错峰同 S1-7（待集成校准确认是否完全一致） | 200 + results 逐台 ok，缺失 id 显式失败 | **需 confirm（强确认）**；记审计（含 slot 与 id 列表） |
+| S1-6 | `POST /api/devices/{id}/restart` | token + cookie 时 CSRF | body `{"confirm":true,"expected_instance_id":"…"}` | 成功 200 `{"ok":true}`（语义为命令已确认下发，设备重启结果不回读确认，文案不得宣称「重启成功」）；实例快照不匹配返回 409；缺 confirm 拒绝；失败真实状态码。设备侧 restart | **需 confirm**；记审计 |
+| S1-7 | `POST /api/devices/batch/restart` | token + cookie 时 CSRF | body `{"device_ids":[12],"confirm":true,"expected_instances":{"12":"…"}}`；expected_instances 按设备 ID 精确覆盖所选集合；空数组 400；**上限 64 台**，超限 400 `detail` | 200 `{"results":[{"id","ip","ok",("error")}]}` 逐台结果；**并发 4、错峰下发**（防全 fleet 同时重启雪崩）；缺失 id 显式失败项（F-11）。缺 confirm 整批拒绝、不下发任何一台 | **需 confirm（强确认）**；记审计（含 id 列表） |
+| S1-8 | `POST /api/devices/{id}/slot/{slot}/restart` | token + cookie 时 CSRF | 路径 slot ∈{1,2}（非法值真实状态码拒绝）；body `{"confirm":true,"expected_instance_id":"…","slot":2}` | body slot 必须与路径一致；其余同 S1-6。设备侧 slotrst | **需 confirm**；记审计（含 slot） |
+| S1-9 | `POST /api/devices/batch/slot-restart` | token + cookie 时 CSRF | body `{"device_ids":[12],"slot":2,"confirm":true,"expected_instances":{"12":"…"}}`；slot 必填，expected_instances 按设备 ID 精确覆盖所选集合；上限/并发/错峰同 S1-7（待集成校准确认是否完全一致） | 200 + results 逐台 ok，缺失 id 显式失败 | **需 confirm（强确认）**；记审计（含 slot 与 id 列表） |
 | S1-10 | `GET /api/devices/{id}/stat` | token | 路径 id int | 200 返回设备状态字段集（信号/卡槽状态等，字段全集待校准）；失败真实状态码 + `detail`。**禁批量轮询**：无批量 stat 路由，前端不得对列表逐台轮询 stat（限频口径待集成校准） | 只读 |
 | S1-11 | `GET /api/devices/{id}/card?slot=` | token | 路径 id int；query `slot` ∈{1,2}（缺省/非法处置待校准） | 200 返回卡信息，**ICCID/IMSI 脱敏展示**（只露首尾少量字符，脱敏规则待校准；全文不出 API、不进审计/日志）；空卡形态待真机样本。设备侧 readcard | 只读敏感，记审计 |
 | S1-12 | `POST /api/devices/{id}/ping` | token + cookie 时 CSRF | 路径 id int；无 body 或空 body（待校准） | 成功 200 并 **touch lastSeen**；`online/offline` 由 lastSeen 的 **300s 窗口派生**（窗口内 online、超窗 offline），列表/详情共用此派生（S1-1）。设备不可达真实状态码 + `detail`，且不 touch lastSeen | 无 confirm；审计与否待校准（高频探活建议不记或采样） |
@@ -663,6 +663,11 @@ health 去 db_error；校验错误统一 400。
   敏感字段落库脱敏；502/503 按 smsSendMr 精确关联。
 - schema v4：devices AUTOINCREMENT + identity_unconfirmed 列，旧库自动迁移。
 
+
+### 扫描状态与取消
+
+- `GET /api/scan/status/{scan_id}` 的活动状态为 `running`（探测）和 `saving`（写入已验证的设备）；`done`、`cancelled`、`error` 才是终态。探测与保存期间均不接受新扫描。
+- `POST /api/scan/cancel/{scan_id}` 只在 `running` 阶段接受取消。HTTP 200 且 `cancel_requested:true` 表示请求已受理，最终结果仍应轮询；此前已验证的设备会继续保存。若保存先开始，HTTP 200 返回 `status:"saving"`、`cancel_requested:false`，不撤销保存；若已经结束则返回观测到的终态和 `already_finished:true`。未知任务返回 404。
 
 ### 在线探活设置
 - 登录后 `GET /api/probe-policy` 返回部署间隔、网页保存的设置、生效间隔、在线窗口、最小间隔、设备数及并发上限，间隔及窗口使用秒。

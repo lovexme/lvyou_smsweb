@@ -436,7 +436,7 @@ impl Fixture {
         for _ in 0..200 {
             let (s, v, raw) = self.get(&format!("/api/scan/status/{scan_id}")).await;
             assert_eq!(s, StatusCode::OK, "scan status {raw}");
-            if v["status"] != "running" {
+            if !matches!(v["status"].as_str(), Some("running" | "saving")) {
                 return v;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

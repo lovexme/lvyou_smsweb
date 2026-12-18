@@ -253,6 +253,12 @@ export function useDetail() {
     const id = currentId()
     if (!id || busy.restart) return
     const device = deviceDetail.value.device
+    const expected = device.instance_id
+    if (!expected) {
+      setNotice('缺少设备身份，请重新打开设备详情。', 'warn')
+      return
+    }
+    const seq = detailSeq
     const ok = await dialog.confirm({
       title: '整机重启？',
       message: `确定重启设备 ${device.alias || device.devId || id}（${device.ip || ''}）？` +
@@ -261,11 +267,10 @@ export function useDetail() {
       cancelText: '取消',
       danger: true
     })
-    if (!ok) return
-    const seq = detailSeq
+    if (!ok || seq !== detailSeq || busy.restart) return
     busy.restart = true
     try {
-      _data(await restartDevice(id), '重启命令下发失败')
+      _data(await restartDevice(id, expected), '重启命令下发失败')
       if (seq === detailSeq) {
         setNotice('重启命令已下发，请稍后用 Ping 确认恢复', 'ok')
       }
@@ -279,7 +284,13 @@ export function useDetail() {
   async function restartSlotAction(slot) {
     const id = currentId()
     const key = slot === 2 ? 'slot2' : 'slot1'
-    if (!id || busy[key]) return
+    if (!id || (slot !== 1 && slot !== 2) || busy[key]) return
+    const expected = deviceDetail.value.device.instance_id
+    if (!expected) {
+      setNotice('缺少设备身份，请重新打开设备详情。', 'warn')
+      return
+    }
+    const seq = detailSeq
     const ok = await dialog.confirm({
       title: `重启卡槽 ${slot}？`,
       message: `确定重启卡槽 ${slot}？该卡将短暂断网/重新注册，通话与短信可能中断。` +
@@ -288,11 +299,10 @@ export function useDetail() {
       cancelText: '取消',
       danger: true
     })
-    if (!ok) return
-    const seq = detailSeq
+    if (!ok || seq !== detailSeq || busy[key]) return
     busy[key] = true
     try {
-      _data(await restartSlot(id, slot), '卡槽重启命令下发失败')
+      _data(await restartSlot(id, slot, expected), '卡槽重启命令下发失败')
       if (seq === detailSeq) {
         setNotice(`卡槽 ${slot} 重启命令已下发`, 'ok')
       }

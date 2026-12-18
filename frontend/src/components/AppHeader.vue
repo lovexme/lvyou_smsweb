@@ -27,7 +27,7 @@
     </nav>
     <div class="header-right">
       <span v-if="scanning && scanStatus" class="scan-progress" aria-live="polite">
-        扫描中：已探测 {{ scanStatus.probed ?? scanStatus.scanned ?? 0 }}/{{ scanStatus.total ?? scanStatus.total_ips ?? 0 }}，
+        {{ scanStatus.status === 'saving' ? '正在保存' : '扫描中' }}：已探测 {{ scanStatus.probed ?? scanStatus.scanned ?? 0 }}/{{ scanStatus.total ?? scanStatus.total_ips ?? 0 }}，
         发现 {{ scanStatus.found || 0 }} 台，失败 {{ scanStatus.failed || 0 }}
       </span>
       <button
@@ -51,9 +51,9 @@
       </button>
       <template v-if="showScan">
         <button v-if="!scanning" type="button" class="header-btn primary" @click="emit('scan')">扫描</button>
-        <button v-else type="button" class="header-btn" :disabled="cancelling" @click="emit('cancel-scan')">
+        <button v-else type="button" class="header-btn" :disabled="cancelling || scanStatus?.status !== 'running'" @click="emit('cancel-scan')">
           <span class="spinner spinner-sm" aria-hidden="true"></span>
-          {{ cancelling ? '取消中...' : '取消扫描' }}
+          {{ scanStatus?.status === 'saving' ? '正在保存...' : cancelling ? '取消中...' : '取消扫描' }}
         </button>
       </template>
       <button v-if="showRefresh" type="button" class="header-btn" :disabled="loading" @click="emit('refresh')">

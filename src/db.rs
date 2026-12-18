@@ -1087,6 +1087,32 @@ impl Db {
         Ok((items, total, online, total - online))
     }
 
+    /// One read statement gives the probe a consistent device-list snapshot.
+    /// Keep valid rows if decoding fails, and do not hold the lock while probing.
+    pub(crate) fn probe_devices(&self) -> (Vec<DeviceRecord>, Result<(), String>) {
+        const LIMIT: usize = 200_000;
+        let mut devices = Vec::new();
+        let read = (|| {
+            let conn = self.lock()?;
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {DEVICE_COLS} FROM devices ORDER BY created DESC, id DESC LIMIT ?1"
+                ))
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([(LIMIT + 1) as i64], row_to_device)
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                if devices.len() == LIMIT {
+                    return Err("设备数超出单轮探活上限".to_owned());
+                }
+                devices.push(row.map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })();
+        (devices, read)
+    }
+
     /// 成功接触设备后刷新 lastSeen（ping/stat/readcard 成功时调用）。
     /// 同时把存量 status 置 online 兼容旧口径；API 展示仍走派生。
     /// v1.2 A路：旧签名保留兼容既有调用方（device_routes 探活/
@@ -1202,11 +1228,26 @@ impl Db {
         content: &str,
         retention_days: i64,
     ) -> Result<(i64, bool), String> {
+        self.store_push_projected(ev, content, retention_days, |_, _| Ok(()))
+    }
+
+    pub(crate) fn store_push_projected(
+        &self,
+        ev: &PushEventInsert,
+        content: &str,
+        retention_days: i64,
+        project: impl FnOnce(&Connection, i64) -> Result<(), String>,
+    ) -> Result<(i64, bool), String> {
         let mut conn = self.lock()?;
-        if ev.msg_type != Some(501) {
-            return Self::insert_push_event(&conn, ev);
-        }
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if ev.msg_type != Some(501) {
+            let (id, duplicate) = Self::insert_push_event(&tx, ev)?;
+            if !duplicate {
+                project(&tx, id)?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok((id, duplicate));
+        }
         let expired_id: Option<i64> = tx
             .query_row(
                 "SELECT event_id FROM expired_sms_keys WHERE dedupe_key=?1 AND expires_ts>?2",

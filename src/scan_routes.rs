@@ -419,7 +419,7 @@ fn cleanup_scan_jobs(conn: &rusqlite::Connection) {
     let _ = conn.execute(
         "UPDATE scan_jobs SET status='error', \
          progress='扫描任务超时未完成（进程中断或超总时长上限）', finished_at=?1 \
-         WHERE status='running' AND created_at<?2",
+         WHERE status IN ('running','saving') AND created_at<?2",
         params![now, now - (MAX_SCAN_DURATION_SECS as i64 + 120)],
     );
 }
@@ -468,7 +468,7 @@ fn persist_job(state: &AppState, job: &ScanJob) {
     }
     if let Err(e) = conn.execute(
         "UPDATE scan_jobs SET status=?2,progress=?3,total=?4,probed=?5,found=?6,failed=?7,\
-         save_failed=?8,devices_json=?9,finished_at=?10 WHERE scan_id=?1",
+         save_failed=?8,devices_json=?9,finished_at=?10 WHERE scan_id=?1 AND status IN ('running','saving')",
         params![
             job.scan_id,
             job.status,
@@ -1270,11 +1270,27 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
             break;
         }
     }
-    let cancelled = cancel.load(Ordering::SeqCst);
+    // Serialize the last possible cancellation with entering the save phase.
+    // An accepted request must count even if the polling watcher hasn't seen it.
+    let boundary = (|| -> rusqlite::Result<Option<bool>> {
+        let conn = state.db.0.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        begin_saving(&conn, &job.scan_id)
+    })();
+    finished.store(true, Ordering::SeqCst);
+    let cancelled = match boundary {
+        Ok(Some(cancelled)) => cancelled,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("scan save transition failed: {e}");
+            job.status = "error".into();
+            job.progress = "扫描结果无法进入保存阶段".into();
+            job.finished_at = now_ts();
+            persist_job(&state, &job);
+            return;
+        }
+    };
 
-    // 保存阶段：取消/超时也保存已验证发现的设备（如实标注状态）
-    job.progress = "保存设备到数据库...".to_string();
-    persist_job(&state, &job);
+    // 已取消/超时的任务仍保存已验证发现的设备。
     let arp = read_arp_table();
     let mut saved: Vec<Value> = Vec::new();
     let mut save_errors: Vec<String> = Vec::new();
@@ -1460,7 +1476,7 @@ async fn scan_start(
         cleanup_scan_jobs(&conn);
         let active: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM scan_jobs WHERE status='running'",
+                "SELECT COUNT(*) FROM scan_jobs WHERE status IN ('running','saving')",
                 [],
                 |r| r.get(0),
             )
@@ -1553,6 +1569,24 @@ async fn scan_status(
     Ok(json_ok(job_to_json(&job)))
 }
 
+fn begin_saving(conn: &rusqlite::Connection, scan_id: &str) -> rusqlite::Result<Option<bool>> {
+    conn.query_row(
+        "UPDATE scan_jobs SET status='saving',progress='保存设备到数据库...' WHERE scan_id=?1 AND status='running' RETURNING cancel_requested",
+        params![scan_id],
+        |row| row.get::<_, bool>(0),
+    )
+    .optional()
+}
+
+fn request_scan_cancel(conn: &rusqlite::Connection, scan_id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "UPDATE scan_jobs SET cancel_requested=1 WHERE scan_id=?1 AND status='running' AND cancel_requested=0 RETURNING cidr",
+        params![scan_id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 /// POST /api/scan/cancel/{scan_id}（刻意偏离新增，原版无取消）
 async fn scan_cancel(
     State(state): State<Arc<AppState>>,
@@ -1560,30 +1594,34 @@ async fn scan_cancel(
     Path(scan_id): Path<String>,
 ) -> ApiResult<Response> {
     let scan_id = scan_id.trim().to_string();
-    let job = get_job(&state, &scan_id)?.ok_or_else(|| ApiError::not_found("扫描任务不存在"))?;
-    if job.status != "running" {
-        return Ok(json_ok(json!({
-            "ok": true,
-            "scanId": scan_id,
-            "status": job.status,
-            "already_finished": true,
-        })));
-    }
-    {
+    let cidr = {
         let conn = db_lock(&state)?;
+        let db_err = |_| ApiError::internal("服务器内部错误");
         ensure_scan_table(&conn).map_err(|_| ApiError::internal("服务器内部错误"))?;
-        conn.execute(
-            "UPDATE scan_jobs SET cancel_requested=1 WHERE scan_id=?1 AND status='running'",
-            params![scan_id],
-        )
-        .map_err(|_| ApiError::internal("服务器内部错误"))?;
-    }
+        cleanup_scan_jobs(&conn);
+        match request_scan_cancel(&conn, &scan_id).map_err(db_err)? {
+            Some(cidr) => cidr,
+            None => {
+                let (status, requested): (String, bool) = conn.query_row(
+                    "SELECT status,cancel_requested FROM scan_jobs WHERE scan_id=?1",
+                    params![scan_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional().map_err(db_err)?
+                    .ok_or_else(|| ApiError::not_found("扫描任务不存在"))?;
+                return Ok(json_ok(json!({
+                    "ok":true, "scanId":scan_id, "status":status,
+                    "cancel_requested":status == "running" && requested,
+                    "already_finished":status != "running" && status != "saving"
+                })));
+            }
+        }
+    };
     audit(
         &state,
         "scan_cancel",
         None,
         &addr.0,
-        &format!("scan_id={scan_id} cidr={}", job.cidr),
+        &format!("scan_id={scan_id} cidr={cidr}"),
     );
     Ok(json_ok(json!({
         "ok": true,
@@ -1994,4 +2032,22 @@ async fn batch_delete(
         "deleted": deleted,
         "results": results,
     })))
+}
+
+#[cfg(test)]
+mod cancellation_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_only_wins_before_saving() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_scan_table(&conn).unwrap();
+        conn.execute("INSERT INTO scan_jobs(scan_id) VALUES ('early'),('late')", []).unwrap();
+        assert!(request_scan_cancel(&conn, "early").unwrap().is_some());
+        assert!(request_scan_cancel(&conn, "early").unwrap().is_none());
+        assert_eq!(begin_saving(&conn, "early").unwrap(), Some(true));
+        assert_eq!(begin_saving(&conn, "late").unwrap(), Some(false));
+        assert!(request_scan_cancel(&conn, "late").unwrap().is_none());
+        assert_eq!(begin_saving(&conn, "late").unwrap(), None);
+    }
 }

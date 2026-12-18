@@ -203,6 +203,12 @@ export function useDeviceActions() {
     if (restartBusy.value) return
     const ids = _guardBatch('批量重启')
     if (!ids) return
+    const expected = Object.fromEntries(ids.map(id => [id, devicesStore.selectedInstances[id]]))
+    if (ids.some(id => !expected[id])) {
+      setNotice('缺少设备身份，请取消选择并重新勾选设备。', 'warn')
+      return
+    }
+    const seq = _sessionSeq
     const ok = await dialogStore.confirm({
       title: '批量重启设备',
       message:
@@ -212,11 +218,10 @@ export function useDeviceActions() {
       confirmText: `重启 ${ids.length} 台`,
       danger: true
     })
-    if (!ok) return
+    if (!ok || seq !== _sessionSeq || restartBusy.value) return
     restartBusy.value = true
-    const seq = _sessionSeq
     try {
-      const resp = await batchRestartDevices(ids)
+      const resp = await batchRestartDevices(ids, expected)
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
       const results = Array.isArray(data.results) ? data.results : []
@@ -242,6 +247,12 @@ export function useDeviceActions() {
     }
     const ids = _guardBatch('批量卡槽重启')
     if (!ids) return
+    const expected = Object.fromEntries(ids.map(id => [id, devicesStore.selectedInstances[id]]))
+    if (ids.some(id => !expected[id])) {
+      setNotice('缺少设备身份，请取消选择并重新勾选设备。', 'warn')
+      return
+    }
+    const seq = _sessionSeq
     const ok = await dialogStore.confirm({
       title: '批量重启卡槽',
       message:
@@ -251,11 +262,10 @@ export function useDeviceActions() {
       confirmText: `重启 ${ids.length} 台卡槽`,
       danger: true
     })
-    if (!ok) return
+    if (!ok || seq !== _sessionSeq || restartBusy.value) return
     restartBusy.value = true
-    const seq = _sessionSeq
     try {
-      const resp = await batchRestartSlot(ids, slot)
+      const resp = await batchRestartSlot(ids, slot, expected)
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
       const results = Array.isArray(data.results) ? data.results : []
@@ -275,6 +285,12 @@ export function useDeviceActions() {
 
   async function restartOne(device) {
     if (restartBusy.value) return
+    const { id, instance_id: expected } = device
+    if (!expected) {
+      setNotice('缺少设备身份，请刷新并重新确认。', 'warn')
+      return
+    }
+    const seq = _sessionSeq
     const ok = await dialogStore.confirm({
       title: '重启设备',
       message:
@@ -283,11 +299,10 @@ export function useDeviceActions() {
       confirmText: '重启',
       danger: true
     })
-    if (!ok) return
+    if (!ok || seq !== _sessionSeq || restartBusy.value) return
     restartBusy.value = true
-    const seq = _sessionSeq
     try {
-      const resp = await restartDevice(device.id)
+      const resp = await restartDevice(id, expected)
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
       if (data.ok !== true) {
@@ -310,17 +325,22 @@ export function useDeviceActions() {
       setNotice('卡槽须为 1 或 2', 'err')
       return
     }
+    const { id, instance_id: expected } = device
+    if (!expected) {
+      setNotice('缺少设备身份，请刷新并重新确认。', 'warn')
+      return
+    }
+    const seq = _sessionSeq
     const ok = await dialogStore.confirm({
       title: '重启卡槽',
       message: `确认重启设备 ${displayName(device)}（${device.ip || ''}）的 SIM${slot} 卡槽？该卡将断网片刻。`,
       confirmText: '重启卡槽',
       danger: true
     })
-    if (!ok) return
+    if (!ok || seq !== _sessionSeq || restartBusy.value) return
     restartBusy.value = true
-    const seq = _sessionSeq
     try {
-      const resp = await restartSlot(device.id, slot)
+      const resp = await restartSlot(id, slot, expected)
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
       if (data.ok !== true) {
