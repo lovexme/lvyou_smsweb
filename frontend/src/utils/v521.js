@@ -154,7 +154,8 @@ export function isSmsSuccessStatus(status) {
 export function resetSmsSendState(state) {
   if (!state || typeof state !== 'object') return
   state.pendingByFingerprint = {}
-  state.lastSuccess = null
+  state.recentSuccess?.clear()
+  if ('lastSuccess' in state) state.lastSuccess = null
 }
 
 // ---------- P1-1 确认门 ----------

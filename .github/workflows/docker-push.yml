@@ -11,6 +11,7 @@ on:
     branches:
       - main
       - master
+      - feature/v6-dual-layout
   workflow_dispatch:
 
 env:
@@ -19,14 +20,18 @@ env:
 
 jobs:
   build-and-push:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    concurrency: docker-release-hub-${{ github.sha }}
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -47,21 +52,26 @@ jobs:
           username: ${{ env.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      - name: Check immutable release tag
+        id: release
+        env:
+          BEFORE: ${{ github.event.before }}
+          IMAGE: ${{ env.DOCKER_IMAGE }}
+        run: bash .github/actions/docker-check/release.sh "${{ steps.checks.outputs.version }}" "$IMAGE"
+
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.DOCKER_IMAGE }}
+          flavor: latest=false
           tags: |
-            type=ref,event=branch
             type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
-            type=sha
-            type=raw,value=${{ steps.checks.outputs.version }},enable=${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+            type=sha,format=long
+            type=raw,value=${{ steps.checks.outputs.version }},enable=${{ steps.release.outputs.publish == 'true' }}
 
       - name: Build and push Docker image
+        id: build-and-push
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -72,3 +82,10 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify published architectures and record digest
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ env.DOCKER_IMAGE }}
+          DIGEST: ${{ steps.build-and-push.outputs.digest }}
+        run: bash .github/actions/docker-check/record.sh "$IMAGE" "$DIGEST"

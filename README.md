@@ -20,7 +20,7 @@
 
 LED 和 SIM 提示依据设备接口手册的 `askledoff`、`setledoff` 和推送 209 实现。不同固件可能存在差异。请先用单台设备验证。原概念预览中的自动化规则、计划任务和多渠道通知编辑器尚未接入此版本。
 
-**安装测试版** 请从本分支源码构建，使用独立端口和数据卷，避免与正式版共用运行中的数据库。下方直接拉取的镜像及面板模板默认使用正式版 5.5.1。测试版镜像尚未发布。可在仓库根目录执行以下命令，再在面板的 `LVYOU_IMAGE` 中填写 `lvyou-smsweb:6.0.0-beta.1`，选择使用本地镜像。
+**安装测试版** 请从本分支源码构建，使用独立端口和数据卷，避免与正式版共用运行中的数据库。下方直接拉取的镜像及面板模板默认使用正式版 5.5.5。测试版镜像尚未发布。可在仓库根目录执行以下命令，再在面板的 `LVYOU_IMAGE` 中填写 `lvyou-smsweb:6.0.0-beta.1`，选择使用本地镜像。
 
 ```sh
 docker build -f deploy/Dockerfile -t lvyou-smsweb:6.0.0-beta.1 .
@@ -41,7 +41,7 @@ docker build -f deploy/Dockerfile -t lvyou-smsweb:6.0.0-beta.1 .
 
 | 配置项 | 是否必填 | 填写内容 |
 |---|---|---|
-| 镜像 | 二选一 | Docker Hub 用 `lovexme/lvyou-smsweb:5.5.1`，GHCR 用 `ghcr.io/lovexme/lvyou_smsweb:5.5.1` |
+| 镜像 | 二选一 | Docker Hub 用 `lovexme/lvyou-smsweb:5.5.5`，GHCR 用 `ghcr.io/lovexme/lvyou_smsweb:5.5.5` |
 | 容器名称 | 建议 | `lvyou-smsweb`，同一主机上名称不能重复 |
 | 网络模式 | 按本方案选择 | `Host`（主机网络），无需添加端口映射 |
 | 环境变量 `SERVER_PORT` | 可选 | 默认 `8000`，可填未占用的端口，例如 `18080` |
@@ -65,7 +65,7 @@ docker build -f deploy/Dockerfile -t lvyou-smsweb:6.0.0-beta.1 .
 |---|---|
 | 退出或反复重启 | 暂停自动重启，查看容器日志，核对首次密码、端口占用和目录写权限 |
 | 提示无法打开数据库 | 核实挂载路径、读写权限及剩余空间，保留原库 |
-| 页面打不开 | 核对实际的 `SERVER_PORT`。在访问地址后加 `/api/health`，正式版返回 `version` 为 `5.5.1`、beta 源码版为 `6.0.0-beta.1`、`db` 为 `ok` |
+| 页面打不开 | 核对实际的 `SERVER_PORT`。在访问地址后加 `/api/health`，正式版返回 `version` 为 `5.5.5`、beta 源码版为 `6.0.0-beta.1`、`db` 为 `ok` |
 | 旧密码不生效或数据为空 | 核对用户名和原卷。发现空库时先停服务，确认原数据库路径后再启动 |
 
 [面板安装详解](deploy/README.md#面板安装) · [更多故障排查](deploy/README.md#故障排查) · [本地构建与外部卷部署](deploy/README.md#docker)
@@ -198,7 +198,7 @@ OTA 检查与升级区分、末页删除分页），另统一 Docker env 到
 | `BMCTRLTIMEOUTMS` | `8000` | 通用 `/ctrl` 客户端超时（毫秒） |
 | `BMPUSHSECRET` | （空=禁用） | 推送接收共享密钥，>=32 字符随机串，只内网 |
 | `BMHEARTBEATWINDOWSECS` | `300` | 在线派生窗口（秒） |
-| `BMPUSHRETENTIONDAYS` | `90` | 事件/已读收件箱保留天数，0=不清理 |
+| `BMPUSHRETENTIONDAYS` | `90` | 事件/已读收件箱保留天数，范围 0–3650；0=不清理 |
 
 ## 已实现接口（阶段 0）
 

@@ -46,4 +46,5 @@ for arch in amd64 arm64; do
   docker rm -f "$name"
   docker volume rm "$volume"
   trap - EXIT
+  bash "$(dirname "$0")/panel-smoke.sh" "$arch" "$image" "$version"
 done

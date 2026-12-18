@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { canUpgrade, checkedRows, isPending, mergeUpgradeResults } from '../utils/ota555'
 import { storeToRefs } from 'pinia'
 
 import { BATCH_MAX, apiErrorText, checkOtaBatch, upgradeOtaBatch } from '../api/endpoints'
@@ -110,6 +111,7 @@ export function useOta() {
     // 已实际下发过升级后的检查是「升级后回读」，与首次检查分开表述。
     const isRecheck = otaUpgradeLaunched.value
     const seq = ++_checkSeq
+    otaResults.value = []
     otaChecking.value = true
     _setPhase(isRecheck ? 'rechecking' : 'checking')
     try {
@@ -117,9 +119,9 @@ export function useOta() {
       if (seq !== _checkSeq) return
       const data = (response && response.data) || {}
       _checkIds.value = ids
-      otaResults.value = Array.isArray(data.results) ? data.results : []
+      otaResults.value = checkedRows(ids, Array.isArray(data.results) ? data.results : [])
       _setPhase(isRecheck ? 'rechecked' : 'checked')
-      const updatable = otaResults.value.filter(r => r.ok && r.hasUpdate).length
+      const updatable = otaResults.value.filter(canUpgrade).length
       const failed = otaResults.value.filter(r => !r.ok).length
       setNotice(
         isRecheck
@@ -149,16 +151,14 @@ export function useOta() {
     if (otaChecking.value || otaUpgrading.value) return
     // 已升级确认/结果未确认的台不重复下发；升级后回读检查若仍显示
     // 可升级（新检查结果无 pending/upgraded 状态）才可再次升级。
-    const targets = otaResults.value.filter(
-      r => _checkIds.value.includes(r.id) && r.ok && r.hasUpdate && r.status !== 'upgraded' &&
-        r.status !== 'pending' && r.status !== 'unknown'
-    )
+    const targets = otaResults.value.filter(r => _checkIds.value.includes(r.id) && canUpgrade(r))
     if (!targets.length) {
       setNotice('没有可升级的设备，请先检查版本', 'warn')
       return
     }
     const targetIds = targets.map(r => r.id)
-    const ticket = _checkSeq
+    const versions = Object.fromEntries(targets.map(r => [r.id, r.newVer]))
+    const seq = _checkSeq
     const ok = await dialogStore.confirm({
       title: '确认 OTA 升级',
       message:
@@ -167,7 +167,7 @@ export function useOta() {
       confirmText: '升级',
       danger: true
     })
-    if (!ok || ticket !== _checkSeq || !showOtaModal.value || otaChecking.value || otaUpgrading.value) return
+    if (!ok || seq !== _checkSeq || !showOtaModal.value || otaChecking.value || otaUpgrading.value) return
     otaUpgrading.value = true
     // 记录是否实际发起：请求发出即置 true；被 4xx 明确拒绝时改回
     // false（未下发到设备）；超时/断网/5xx 保持 true（结果未确认）。
@@ -175,40 +175,46 @@ export function useOta() {
     _setPhase('upgrading')
     try {
       // 执行集与确认集一致：只发 targetIds。
-      const response = await upgradeOtaBatch(targetIds)
+      const response = await upgradeOtaBatch(targetIds, versions)
+      if (seq !== _checkSeq) return
       const data = (response && response.data) || {}
-      const results = Array.isArray(data.results) ? data.results : []
-      // 升级结果替换检查结果展示（逐台 status 明细保留在弹窗）。
-      const byId = new Map(results.map(r => [r.id, r]))
-      otaResults.value = otaResults.value.map(r => byId.get(r.id) || r)
+      otaResults.value = mergeUpgradeResults(otaResults.value, targetIds,
+        Array.isArray(data.results) ? data.results : [])
+      const results = otaResults.value.filter(r => targetIds.includes(r.id))
+      otaUpgradeLaunched.value = results.some(r => r.upgrade_triggered || r.upgrade_may_have_triggered ||
+        r.status === 'upgraded' || (isPending(r) && r.upgrade_status !== 'not_started'))
       _setPhase('upgrade-done')
       const upgraded = results.filter(r => r.ok && r.status === 'upgraded').length
-      const pending = results.filter(r => r.status === 'pending' || r.status === 'unknown').length
+      const skipped = results.filter(r => isPending(r) && r.upgrade_status === 'not_started').length
+      const pending = results.filter(isPending).length - skipped
       const latest = results.filter(r => r.status === 'latest').length
       const failed = results.filter(
-        r => !r.ok && r.status !== 'pending' && r.status !== 'unknown' && r.status !== 'latest'
+        r => !r.ok && !isPending(r) && r.status !== 'latest'
       ).length
       const parts = [`${upgraded} 台已升级并回读确认`]
-      if (pending) parts.push(`${pending} 台已下发但结果未确认（设备可能重启中，请稍后重新检查版本，勿重复升级）`)
+      if (skipped) parts.push(`${skipped} 台预检未确认，未触发升级`)
+      if (pending) parts.push(`${pending} 台升级结果未确认，请稍后重新检查版本，勿重复升级`)
       if (latest) parts.push(`${latest} 台已是最新`)
       if (failed) parts.push(`${failed} 台失败`)
       setNotice(
         'OTA 升级结果：' + parts.join('；'),
-        pending || failed ? 'warn' : 'ok'
+        pending || skipped || failed ? 'warn' : 'ok'
       )
-      await devicesStore.refresh()
+      await devicesStore.refresh().catch(() => {})
     } catch (e) {
+      if (seq !== _checkSeq) return
       const status = e && e.response && e.response.status
-      if (status && status >= 400 && status < 500) {
+      if ([400, 401, 403, 404, 409, 422, 429].includes(status)) {
         // 明确拒绝：升级未下发到设备，保留检查结果可修正后重试。
         otaUpgradeLaunched.value = false
         setNotice(_setPhase('upgrade-rejected', apiErrorText(e, 'OTA 升级被拒绝')), 'err')
       } else {
         // 超时/断网/5xx：请求已发出，是否被受理未确认，勿重复升级。
+        otaResults.value = mergeUpgradeResults(otaResults.value, targetIds, [])
         setNotice(_setPhase('upgrade-unknown', apiErrorText(e, 'OTA 升级结果未确认')), 'warn')
       }
     } finally {
-      otaUpgrading.value = false
+      if (seq === _checkSeq) otaUpgrading.value = false
     }
   }
 

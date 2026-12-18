@@ -3,6 +3,7 @@
     <button
       type="button"
       class="select-trigger"
+      :disabled="disabled"
       :class="{ open: isOpen }"
       aria-haspopup="listbox"
       :aria-expanded="isOpen"
@@ -75,7 +76,8 @@ import { rememberSenderLabel, senderLabelOf } from '../utils/senderLabelCache'
 import { registerSessionReset } from '../utils/sessionReset'
 
 const props = defineProps({
-  value: { type: String, default: '' }
+  value: { type: String, default: '' },
+  disabled: Boolean
 })
 
 const emit = defineEmits(['update:value'])
@@ -118,7 +120,7 @@ const hasMore = computed(() => pages.value > page.value)
 
 function optionOf(n) {
   return {
-    value: String(n.deviceId) + '|' + String(n.slot),
+    value: [n.deviceId, n.slot, n.number].join('|'),
     label:
       n.number + ' (' + (n.operator || '未知') + ' · ' + (n.ip || n.deviceName || '') +
       ' SIM' + n.slot + ')'
@@ -181,13 +183,15 @@ function loadMore() {
 async function toggle() {
   isOpen.value = !isOpen.value
   if (isOpen.value) {
-    if (!loaded.value) fetchPage(1, false)
+    options.value = []
+    fetchPage(1, false)
     await nextTick()
     if (searchRef.value) searchRef.value.focus()
   }
 }
 
 function select(opt) {
+  if (props.disabled) return
   if (opt) rememberSenderLabel(opt.value, opt.label)
   emit('update:value', opt ? opt.value : '')
   isOpen.value = false

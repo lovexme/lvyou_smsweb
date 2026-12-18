@@ -1,3 +1,9 @@
+# 5.5.5 接口补充
+
+- `POST /api/sms/send-direct` 用单个收件号码，正文最多 500 字。每条新短信生成独立 `client_request_id`，查询使用原参数及 `replay_only: true`。请求缓存过期后仍检查发送台账，已有记录时同号异内容拒绝。同号没有台账、只有过期占位时，普通提交仍可能下发。
+- 短信和 `POST /api/tel/dial` 可携带字符串 `expected_number`，校验目标卡槽最近上报的号码。网页默认携带，不能代替设备实时确认。
+- `POST /api/devices/batch/ota/upgrade` 在 `device_ids`、`confirm: true` 外可传 `expected_versions`，例如 `{"12":"v128"}`。传入时要求覆盖所有目标设备，逐台复核版本。未提供时兼容旧客户端。以逐台 `upgrade_status` 和 `upgrade_triggered` 判断是否已触发，预检超时不能视为已升级。
+
 # 5.4.0 接口增量
 
 健康检查版本为 5.4.0。以下运维接口要求登录，写请求沿用项目的 CSRF 规则。

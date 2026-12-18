@@ -45,7 +45,7 @@
     </div>
 
     <div v-show="mode === 'dial'" class="form-grid">
-      <SenderSelect :value="dialSender" @update:value="emit('update:dialSender', $event)" />
+      <SenderSelect :value="dialSender" :disabled="dialing || hangingUp" @update:value="emit('update:dialSender', $event)" />
       <input :value="dialPhone" class="form-input" placeholder="拨打的号码" inputmode="tel" @input="emit('update:dialPhone', $event.target.value)" />
       <textarea :value="ttsText" class="form-textarea" placeholder="TTS内容（可选，最多500字）..." rows="2" @input="emit('update:ttsText', $event.target.value)"></textarea>
       <div class="dial-actions">
@@ -61,13 +61,14 @@
             @input="emit('update:duration', $event.target.value === '' ? '' : Number($event.target.value))"
           />
         </label>
-        <button class="btn-send" :disabled="dialing || !dialSender || !dialPhone" @click="emit('dial')">
+        <button class="btn-send" :disabled="dialing || hangingUp || !dialSender || !dialPhone" @click="emit('dial')">
           {{ dialing ? '拨号中...' : '拨号' }}
         </button>
-        <button class="btn-hangup" :disabled="hangingUp || !dialSender" @click="emit('hangup')" title="挂断当前所选发送卡的通话（无需确认，目标以点击时所选卡为准）">
-          {{ hangingUp ? '挂机中...' : '挂机' }}
+        <button class="btn-hangup" :disabled="hangingUp || !dialSender" @click="emit('hangup')" :title="checkingDialCard ? '取消尚未发出的拨号' : '挂断当前所选卡的通话，切换目标时需确认'">
+          {{ checkingDialCard ? '取消拨号' : hangingUp ? '挂机中...' : '挂机' }}
         </button>
       </div>
+      <p v-if="dialSender && !checkingDialCard" class="call-status">挂机目标为设备 #{{ dialSender.split('|')[0] }} · SIM{{ dialSender.split('|')[1] }}</p>
       <!-- 拨号/挂机结果持久展示：已受理≠完成；挂机目标为点击时快照，
            切换发送卡不影响已发起挂机的目标展示。 -->
       <p v-if="dialStatusText" :class="['call-status', 'tone-' + dialStatusTone]" role="status">
@@ -126,6 +127,7 @@ defineProps({
   // loading 为旧版兼容 prop；新版按动作分别传 sending/dialing/hangingUp。
   loading: { type: Boolean, default: false },
   sending: { type: Boolean, default: false },
+  checkingDialCard: Boolean,
   dialing: { type: Boolean, default: false },
   hangingUp: { type: Boolean, default: false },
   // 'unknown' | 'failed' | null：当前表单对应未决短信尝试

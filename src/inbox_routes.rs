@@ -1120,23 +1120,21 @@ pub fn cleanup_read_inbox(state: &AppState, days: i64) -> Result<usize, String> 
         return Ok(0);
     }
     ensure_tables(state)?;
-    let cutoff = now_ts() - days * 24 * 3600;
-    let conn = state
+    let now = now_ts();
+    let cutoff = now - days.saturating_mul(86_400);
+    let mut db = state
         .db
         .0
         .lock()
         .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
-    let deleted = conn
-        .execute(
-            "DELETE FROM sms_inbox WHERE is_read=1 AND received_ts>0 AND received_ts<?1",
-            rusqlite::params![cutoff],
-        )
-        .map_err(|e| e.to_string())?;
-    let _ = conn.execute(
+    let conn = db.transaction().map_err(|e| e.to_string())?;
+    let deleted = crate::db::Db::expire_read(&conn, cutoff, now).map_err(|e| e.to_string())?;
+    conn.execute(
         "DELETE FROM sms_push_links WHERE sent_id IS NOT NULL AND updated_ts<?1",
-        rusqlite::params![cutoff],
-    );
-    // 分段和发送历史同寿命，使用事件时间窗避免误匹配。
+        [cutoff],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.commit().map_err(|e| e.to_string())?;
     Ok(deleted)
 }
 

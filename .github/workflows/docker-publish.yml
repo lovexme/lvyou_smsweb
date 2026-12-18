@@ -13,7 +13,7 @@ on:
     # Publish semver tags as releases.
     tags: [ 'v*.*.*' ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "feature/v6-dual-layout" ]
 
 env:
   # Use docker.io for Docker Hub if empty
@@ -24,10 +24,12 @@ env:
 
 jobs:
   build:
-
+    # V6 and other prereleases are validation-only; the composite check also rejects beta publications.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    concurrency: docker-release-ghcr-${{ github.sha }}
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
       # This is used to complete the identity challenge
       # with sigstore/fulcio when running outside of PRs.
@@ -36,6 +38,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # Install the cosign tool except on PR
       # https://github.com/sigstore/cosign-installer
@@ -70,18 +74,24 @@ jobs:
 
       # Extract metadata (tags, labels) for Docker
       # https://github.com/docker/metadata-action
+      - name: Check immutable release tag
+        id: release
+        env:
+          BEFORE: ${{ github.event.before }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        run: bash .github/actions/docker-check/release.sh "${{ steps.checks.outputs.version }}" "$IMAGE"
+
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@96383f45573cb7f253c731d3b3ab81c87ef81934 # v5.0.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
           tags: |
             type=schedule
-            type=ref,event=branch
             type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=sha
-            type=raw,value=${{ steps.checks.outputs.version }},enable=${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+            type=sha,format=long
+            type=raw,value=${{ steps.checks.outputs.version }},enable=${{ steps.release.outputs.publish == 'true' }}
 
       # Build and push Docker image with Buildx (don't push on PR)
       # https://github.com/docker/build-push-action
@@ -97,6 +107,13 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify published architectures and record digest
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          DIGEST: ${{ steps.build-and-push.outputs.digest }}
+        run: bash .github/actions/docker-check/record.sh "$IMAGE" "$DIGEST"
 
       # Sign the resulting Docker image digest except on PRs.
       # This will only write to the public Rekor transparency log when the Docker

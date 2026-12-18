@@ -510,7 +510,7 @@ async fn sms_finalize_failure_marked_then_recoverable() {
     assert_eq!(v["status"], "pending", "{raw}");
     assert_eq!(fx.mock().sms_count(), 2);
 
-    // 解除故障 + pending 过期：恢复路径可重发且 finalize 正常
+    // 解除故障 + pending 过期：台账已有受理记录，只能回放
     {
         let conn = fx.state.db.0.lock().unwrap();
         conn.execute_batch("DROP TRIGGER fail_sms_finalize;")
@@ -529,9 +529,10 @@ async fn sms_finalize_failure_marked_then_recoverable() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
-    assert_eq!(v["recovered_from_unknown"], true, "{raw}");
-    assert_eq!(v["finalize_failed"], false, "{raw}");
-    assert_eq!(fx.mock().sms_count(), 3);
+    assert_eq!(v["recovered_from_unknown"], false, "{raw}");
+    assert_eq!(v["deduplicated"], true, "{raw}");
+    assert_eq!(v["status"], "accepted", "{raw}");
+    assert_eq!(fx.mock().sms_count(), 2);
 }
 
 // ---------- P1-6 restart 四态 ----------
@@ -845,4 +846,114 @@ async fn sms_rejected_before_dispatch_has_no_pending_result() {
         assert_eq!(body["ok"], false);
     }
     assert_eq!(fx.mock().sms_count(), 0);
+}
+
+#[tokio::test]
+async fn sms555_ledger_controls_replay_after_expiration() {
+    let fx = fixture().await;
+    let id = fx.device_id();
+    let path = "/api/sms/send-direct";
+    let mut body =
+        json!({"deviceId":id,"slot":1,"phone":"10086","content":"one","client_request_id":"old"});
+    assert_eq!(fx.post(path, body.clone()).await.1["status"], "accepted");
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE comm_sms_requests SET status='pending',created_ts=created_ts-3600;
+         UPDATE sms_sent SET status='delivered';",
+        )
+        .unwrap();
+    for query in [true, false] {
+        body["replay_only"] = json!(query);
+        let (_, v, raw) = fx.post(path, body.clone()).await;
+        assert_eq!(v["status"], "delivered", "{raw}");
+        assert_eq!(v["deduplicated"], true);
+    }
+    fx.state.db.0.lock().unwrap().execute("INSERT INTO comm_sms_requests(request_key,fingerprint,device_id,status,created_ts,updated_ts)
+            VALUES('cid:old',?1,?2,'done',?3,?3)",rusqlite::params![sms_fingerprint(id,1,"10086","one"),id,now_ts()-8*86400]).unwrap();
+    body["content"] = json!("two");
+    assert_eq!(fx.post(path, body).await.0, StatusCode::CONFLICT);
+    assert_eq!(fx.mock().sms_count(), 1);
+}
+
+#[tokio::test]
+async fn sms555_ledger_write_failures_are_visible() {
+    let fx = fixture().await;
+    let path = "/api/sms/send-direct";
+    let body = json!({"deviceId":fx.device_id(),"slot":1,"phone":"10086","content":"one","client_request_id":"audit"});
+    fx.state.db.0.lock().unwrap().execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON sms_sent BEGIN SELECT RAISE(FAIL,'mock'); END;").unwrap();
+    let (status, v, raw) = fx.post(path, body.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{raw}");
+    assert_eq!(v["status"], "not_dispatched");
+    assert_eq!(fx.mock().sms_count(), 0);
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER fail_insert;
+        CREATE TRIGGER fail_update BEFORE UPDATE ON sms_sent BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    for _ in 0..2 {
+        let (_, v, raw) = fx.post(path, body.clone()).await;
+        assert_eq!(v["status"], "accepted", "{raw}");
+        assert_eq!(v["finalize_failed"], true, "{raw}");
+    }
+    assert_eq!(fx.mock().sms_count(), 1);
+}
+
+#[tokio::test]
+async fn sms555_stale_sender_rejected_before_dispatch() {
+    let fx = fixture().await;
+    let id = fx.device_id();
+    let path = "/api/sms/send-direct";
+    let mut body = json!({"deviceId":id,"slot":1,"phone":"10086","content":"one","client_request_id":"check","expected_number":"10000"});
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE devices SET sim1number='10010',sim1_status='OK',lastSeen=?1",
+            [now_ts()],
+        )
+        .unwrap();
+    assert_eq!(
+        fx.post(path, body.clone()).await.1["status"],
+        "not_dispatched"
+    );
+    assert_eq!(
+        fx.post("/api/tel/dial", body.clone()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    body["expected_number"] = json!("10010");
+    assert_eq!(fx.post(path, body.clone()).await.1["status"], "accepted");
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute("UPDATE devices SET sim1_status='NOSIM'", [])
+        .unwrap();
+    body["replay_only"] = json!(true);
+    assert_eq!(fx.post(path, body.clone()).await.1["status"], "accepted");
+    assert_eq!(
+        fx.post("/api/tel/dial", body).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        fx.post(
+            path,
+            json!({"deviceId":id,"phone":"10010","content":"two","slot":1})
+        )
+        .await
+        .1["status"],
+        "not_dispatched"
+    );
+    assert_eq!(fx.mock().sms_count(), 1);
 }

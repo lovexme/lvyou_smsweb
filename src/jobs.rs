@@ -141,9 +141,9 @@ fn summarize(ids: &[i64], body: &Value, code: u16) -> Value {
                 if let Some(r) = row {
                     if let Some(rb @ ("ok" | "failed" | "conflict")) = r["rollback"].as_str() {
                         out["rollback"] = json!(rb);
-                        if let Some(n) = r["snapshot_id"].as_i64() {
-                            out["snapshot_id"] = json!(n);
-                        }
+                    }
+                    if let Some(n) = r["snapshot_id"].as_i64() {
+                        out["snapshot_id"] = json!(n);
                     }
                 }
                 out
@@ -245,12 +245,12 @@ mod tests {
     fn records_only_status_and_ids() {
         let value = summarize(
             &[1, 2, 3],
-            &json!({"results":[{"id":1,"ok":false,"rollback":"conflict","snapshot_id":4,"error":"private"},{"id":2,"ok":true,"ip":"private"}]}),
+            &json!({"results":[{"id":1,"ok":false,"rollback":"conflict","snapshot_id":4,"error":"private"},{"id":2,"ok":true,"ip":"private","snapshot_id":5,"rollback":"not_needed"}]}),
             200,
         );
         assert_eq!(
             value,
-            json!([{"id":1,"status":"failed","rollback":"conflict","snapshot_id":4},{"id":2,"status":"success"},{"id":3,"status":"unknown"}])
+            json!([{"id":1,"status":"failed","rollback":"conflict","snapshot_id":4},{"id":2,"status":"success","snapshot_id":5},{"id":3,"status":"unknown"}])
         );
         assert_eq!(targets(br#"{"device_ids":[2,1,2]}"#), Some(vec![2, 1]));
     }

@@ -18,10 +18,10 @@ export function smsFingerprint({ deviceId, slot, phone, content }) {
 // pendingByFingerprint: 未决（结果不明/明确失败待重试）尝试，按内容指纹
 // 保存 client_request_id 与首次点击时间；内容改走再改回仍复用原号，
 // 避免原尝试其实已下发时换号重复发送。
-// lastSuccess: 最近一次成功指纹 + 其首次点击时间，5s 拦截从首次点击起算
+// recentSuccess: 按指纹保存首次点击时间，5s 拦截从首次点击起算
 // （不是从收到成功响应起算）。
 export function createSmsSendState() {
-  return { pendingByFingerprint: {}, lastSuccess: null }
+  return { pendingByFingerprint: {}, recentSuccess: new Map() }
 }
 
 // 决定本次点击如何发：
@@ -40,12 +40,10 @@ export function planSmsAttempt(state, fingerprint, now, genId, { forceNew = fals
       reused: true
     }
   }
-  if (
-    !forceNew &&
-    state.lastSuccess &&
-    state.lastSuccess.fingerprint === fingerprint &&
-    now - state.lastSuccess.firstClickedAt < SMS_DEDUP_WINDOW_MS
-  ) {
+  for (const [key, at] of state.recentSuccess) {
+    if (now - at >= SMS_DEDUP_WINDOW_MS) state.recentSuccess.delete(key)
+  }
+  if (!forceNew && state.recentSuccess.has(fingerprint)) {
     return { action: 'blocked', reason: 'dedup-window', reused: false }
   }
   const clientRequestId = genId()
@@ -58,7 +56,7 @@ export function planSmsAttempt(state, fingerprint, now, genId, { forceNew = fals
   return { action: 'send', clientRequestId, firstClickedAt: now, reused: false }
 }
 
-// outcome: 'success' 清未决状态并登记 lastSuccess（锚点=首次点击）；
+// outcome: 'success' 清未决状态并登记 recentSuccess（锚点=首次点击）；
 // 'unknown'/'failed' 保留未决尝试，原样重试复用原号，只有内容改动或
 // 明确「再次发送」(forceNew) 才换新号。
 export function markSmsOutcome(state, fingerprint, outcome, now) {
@@ -71,10 +69,7 @@ export function markSmsOutcome(state, fingerprint, outcome, now) {
   }
   if (pending) delete pending.previous
   if (outcome === 'success') {
-    state.lastSuccess = {
-      fingerprint,
-      firstClickedAt: pending ? pending.firstClickedAt : now
-    }
+    state.recentSuccess.set(fingerprint, pending ? pending.firstClickedAt : now)
     delete state.pendingByFingerprint[fingerprint]
     return
   }
@@ -295,23 +290,23 @@ export function otaPhaseMessage(phase, { launched = false, detail = '' } = {}) {
     case 'check-timeout':
       return '检查超时，未发起升级（本次仅检查版本，升级请求未下发）。'
     case 'rechecking':
-      return '升级已下发，正在回读检查版本...'
+      return '正在重新检查设备版本...'
     case 'rechecked':
       return '升级后回读检查完成，结果见下表。'
     case 'recheck-failed':
       return detail
-        ? `升级后回读检查失败，升级此前已下发、结果未确认：${detail}`
-        : '升级后回读检查失败，升级此前已下发、结果未确认。'
+        ? `升级后回读检查失败，此前升级结果未确认：${detail}`
+        : '升级后回读检查失败，此前升级结果未确认。'
     case 'recheck-timeout':
-      return '升级后回读检查超时，升级此前已下发、结果未确认，请稍后重新检查，勿重复升级。'
+      return '升级后回读检查超时，此前升级结果未确认，请稍后重新检查，勿重复升级。'
     case 'upgrading':
-      return '升级请求下发中（已实际发起升级）...'
+      return '正在提交升级请求，设备将先检查版本...'
     case 'upgrade-done':
-      return '升级请求已下发并返回逐台结果，未确认台请稍后重新检查版本。'
+      return '升级请求处理结束，请按逐台结果核对。'
     case 'upgrade-unknown':
       return detail
-        ? `升级请求已下发但结果未确认：${detail}。请稍后重新检查版本，勿重复升级。`
-        : '升级请求已下发但结果未确认，请稍后重新检查版本，勿重复升级。'
+        ? `升级请求结果未确认，无法确定设备是否收到：${detail}。请稍后重新检查版本，勿重复升级。`
+        : '升级请求结果未确认，无法确定设备是否收到，请稍后重新检查版本，勿重复升级。'
     case 'upgrade-rejected':
       return detail
         ? `升级请求被拒绝，未下发到设备：${detail}`

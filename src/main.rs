@@ -28,7 +28,9 @@ async fn main() -> ExitCode {
         Err(e) => {
             let hint = match e.kind() {
                 std::io::ErrorKind::AddrInUse => "端口已被占用，请检查重复实例或更改 SERVER_PORT",
-                std::io::ErrorKind::PermissionDenied => "无权绑定该端口，请尝试大于 1024 的 SERVER_PORT",
+                std::io::ErrorKind::PermissionDenied => {
+                    "无权绑定该端口，请尝试大于 1024 的 SERVER_PORT"
+                }
                 _ => "请检查 SERVER_PORT 和宿主机网络配置",
             };
             eprintln!("监听 {v4_addr} 失败: {e}。{hint}");
@@ -44,6 +46,7 @@ async fn main() -> ExitCode {
     };
     lvyou_smsweb_rust::operations::start(state.clone());
     lvyou_smsweb_rust::snapshots::start(state.clone());
+    lvyou_smsweb_rust::start_retention(state.clone());
     // v5.4.1：后台定时探活（设备是被动 HTTP 服务，不探活则 lastSeen 不更新，
     // 超过 BMHEARTBEATWINDOWSECS 后全部误判离线）。
     lvyou_smsweb_rust::probe::start(state.clone(), state.config.probe_interval_secs);

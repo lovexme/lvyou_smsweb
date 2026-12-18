@@ -35,6 +35,7 @@
       v-model:duration="dialDuration"
       :sending="sending"
       :dialing="dialing"
+      :checking-dial-card="checkingDialCard"
       :hanging-up="hangingUp"
       :sms-pending="smsPending"
       :dial-status-text="dialStatusText"
@@ -341,7 +342,7 @@ async function chooseSim(device, slot, mode) {
   }
   const sim = device.sims?.['sim' + slot]
   if (!sim?.number || !sim.available || device.status !== 'online') return
-  const key = device.id + '|' + slot
+  const key = [device.id, slot, sim.number].join('|')
   rememberSenderLabel(key, sim.number + ' (' + device.ip + ' · SIM' + slot + ')')
   if (mode === 'sms') fromSelected.value = key
   else dialSender.value = key
@@ -422,6 +423,7 @@ const {
   dialDuration,
   sending,
   dialing,
+  checkingDialCard,
   hangingUp,
   smsPending,
   dialStatusText,
@@ -539,12 +541,13 @@ async function restoreOriginalSender(draft) {
         item.slot === draft.slot && item.available === true && item.number)
     } catch { /* Leave the selector empty when the original slot cannot be verified. */ }
   }
-  if (!active || fromSelected.value || commMode.value !== 'sms' || toPhone.value !== draft.phone) return
+  if (!active || fromSelected.value || commMode.value !== 'sms' ||
+      toPhone.value !== draft.phone || content.value !== draft.content) return
   if (!sender) {
     useNoticeStore().set('原卡不可用或无法确认，请手动选择发送卡', 'warn')
     return
   }
-  const key = sender.deviceId + '|' + sender.slot
+  const key = [sender.deviceId, sender.slot, sender.number].join('|')
   rememberSenderLabel(key, sender.number + ' (' + sender.ip + ' · SIM' + sender.slot + ')')
   fromSelected.value = key
 }

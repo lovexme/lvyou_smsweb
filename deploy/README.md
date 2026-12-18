@@ -1,4 +1,4 @@
-# 绿邮管理台部署指南 · v5.5.1
+# 绿邮管理台部署指南 · 正式版 5.5.5 / V6 测试版
 
 [面板安装](#面板安装) · [升级与回退](#升级与回退) · [故障排查](#故障排查) · [Docker 构建与外部卷部署](#docker) · [systemd](#systemd-安装生产)
 
@@ -19,10 +19,10 @@
 
 适合在 Linux NAS、1Panel 等平台**全新安装**，支持哪些架构以镜像清单为准。发布目标为 Linux AMD64 和 ARM64。只选下面一种方式。升级请跳过新建卷，先看[升级与回退](#升级与回退)。
 
-1. **直接拉取镜像**。填写 `lovexme/lvyou-smsweb:5.5.1` 或 `ghcr.io/lovexme/lvyou_smsweb:5.5.1`，选择 Host，设置上表三个环境变量。创建独立持久卷并挂到上表目录。若用宿主机文件夹，确保容器 UID/GID 1000:1000 对该目录有读写和进入权限。保留默认入口与运行用户，初次关闭自动重启。
+1. **直接拉取镜像**。填写 `lovexme/lvyou-smsweb:5.5.5` 或 `ghcr.io/lovexme/lvyou_smsweb:5.5.5`，选择 Host，设置上表三个环境变量。创建独立持久卷并挂到上表目录。若用宿主机文件夹，确保容器 UID/GID 1000:1000 对该目录有读写和进入权限。保留默认入口与运行用户，初次关闭自动重启。
 2. **纯镜像编排**。将 [compose.panel.yml](compose.panel.yml) 粘贴至面板编排页面。先在项目环境变量中设置 `BMUIPASS`，按需设置 `BMUIUSER`、`SERVER_PORT`、`LVYOU_IMAGE`。这份文件不依赖源码或 `env_file`，默认自动创建或复用 `lvyou-panel-data`。新装前确认该卷名未被其他实例占用。附加应用变量需在服务的 `environment` 中显式声明。面板若不支持项目变量插值，请改用直接拉取方式。
 
-安装完成后，用浏览器访问 `http://<服务器内网IP>:18080/api/health`（使用默认端口时换成 `8000`）。确认 `version` 为 `5.5.1`、`db` 为 `ok`，再去首页登录。重建并保留卷后，复核原数据仍在。
+安装完成后，用浏览器访问 `http://<服务器内网IP>:18080/api/health`（使用默认端口时换成 `8000`）。确认 `version` 为所装版本（正式版 `5.5.5`，V6 测试版 `6.0.0-beta.1`）、`db` 为 `ok`，再去首页登录。重建并保留卷后，复核原数据仍在。
 
 两份 Compose 模板默认 `on-failure:3`，异常退出最多重试三次，Docker 服务重启后不会自动拉起。确认运行正常且需要开机启动时，设置 `LVYOU_RESTART=unless-stopped`，重建容器。面板直接创建的容器则修改面板的重启策略。
 
@@ -38,7 +38,7 @@ docker inspect --format '{{range .Mounts}}{{println .Type .Name .Source .Destina
 
 4. 使用源码版 Compose 时，如挂载类型是 `volume`，在保留的 `deploy/.env` 中填写 `LVYOU_DATA_VOLUME=原卷名`。用 `docker volume inspect 原卷名` 核实。5.5 将已有卷作为外部卷使用，找不到卷时停止启动。升级不要创建新卷。若为 `bind`，沿用原有的宿主目录挂载，替换 Compose 的服务挂载并移除文件底部的外部卷声明。保留原有的自定义数据库路径。
 5. 停止旧服务。使用原 Compose 项目名重建容器。若从直接运行切换到 Compose，可先重命名已停止的同名旧容器以免冲突。按下文 Docker 章节只执行构建或拉取和启动步骤，跳过新装初始化。不要执行带 `-v` 的清理操作。
-6. 检查健康接口返回 `5.5.1`，核对设备、收件箱和配置历史。若出现空库，立即停止服务并检查挂载及数据库路径。回退前另存升级后的数据库，恢复旧镜像、原配置和升级前独立数据库副本。升级后的新增数据不在旧副本中。
+6. 检查健康接口返回目标版本和 `db: ok`，核对设备、收件箱和配置历史。若出现空库，立即停止服务并检查挂载及数据库路径。回退前另存升级后的数据库，恢复旧镜像、原配置和升级前独立数据库副本。升级后的新增数据不在旧副本中。
 
 面板原地更新时沿用原部署的卷名、路径和环境。若从外部卷切换到面板模板，务必先核实卷名，取消底部 `external: true` 的注释并设置 `LVYOU_DATA_VOLUME` 为原卷名，防止拼错名称时自动创建空卷。一次只运行一个写入该库的实例。
 
@@ -60,6 +60,8 @@ docker inspect --format '{{range .Mounts}}{{println .Type .Name .Source .Destina
 
 以下命令在本版源码根目录执行。使用 Linux 和 Docker Compose v2。host 网络直接监听宿主端口，默认 8000。两种镜像来源共用 `deploy/.env` 与同一外部卷。
 
+**V6 测试版未发布到镜像仓库。** 请从 V6 分支源码构建，设置独立端口、容器名和数据卷。建议用升级前备份的副本验收，不要让测试版和正式版写同一个数据库。在面板选本地镜像时，通过 `LVYOU_IMAGE` 指向构建后的镜像，且不要配置强制拉取。
+
 仅全新安装需要初始化文件和数据卷。
 
 ```sh
@@ -75,10 +77,10 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quie
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
 ```
 
-**预编译镜像**需要先确认 5.5.1 已发布且包含目标平台。默认地址为 `lovexme/lvyou-smsweb:5.5.1`。如用 GHCR，在 `deploy/.env` 设置 `LVYOU_IMAGE=ghcr.io/lovexme/lvyou_smsweb:5.5.1` 并同步替换以下第一条命令中的镜像地址。拉取失败时不要继续运行旧镜像。
+**预编译正式版镜像**：V6 源码 Compose 默认指向本地构建用的 beta 标签；要拉正式版，在 `deploy/.env` 显式设置 `LVYOU_IMAGE=lovexme/lvyou-smsweb:5.5.5`，或按需要改为 `ghcr.io/lovexme/lvyou_smsweb:5.5.5`。先确认镜像包含目标平台；使用 GHCR 时也要替换下方检查命令中的镜像地址。拉取失败时不要继续运行旧镜像。
 
 ```sh
-docker buildx imagetools inspect lovexme/lvyou-smsweb:5.5.1
+docker buildx imagetools inspect lovexme/lvyou-smsweb:5.5.5
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml pull && \
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --no-build
 ```
@@ -170,7 +172,7 @@ sudo userdel lvyou
 标准字段解析互斥，切换前记录原配置。消息开关下发未真机验证，
 向导（UI「推送接入」）只生成指引，不自动改设备配置。
 可选 `BMHEARTBEATWINDOWSECS`（默认2700）、`BMPUSHRETENTIONDAYS`
-（默认90，只删超期已读，0=不清理）。轮换密钥=改 env 并同步设备侧。
+（默认 90，范围 0–3650 天；超期事件与已读收件会清理，0 表示关闭）。轮换密钥=改 env 并同步设备侧。
 v5.2.1 推送 GET 形态亦可接收（FORM query 或 ?p={JSON}，鉴权同
 POST），但密钥与正文进 URL 日志，能用 POST+请求头就不要用 GET；
 旧预览升级后失效需重新生成；普通转发/SIM 批量/批量删除 API

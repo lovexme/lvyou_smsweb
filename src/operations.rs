@@ -74,7 +74,8 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
                     "NS" => "未注册网络",
                     "PIN" => "卡被锁定",
                     "LT" => "服务受限",
-                    "OK" if (0..=99).contains(&signal) => {
+                    // Legacy databases use zero for absent samples.
+                    "OK" if (1..=99).contains(&signal) => {
                         out.signal += signal;
                         out.count += 1;
                         if signal < 20 {
@@ -209,6 +210,10 @@ fn hourly(db: &Connection, now: i64) -> Result<Vec<Value>> {
     Ok(hours)
 }
 
+pub(crate) fn week_start(now: i64) -> i64 {
+    (now + ZONE).div_euclid(DAY) * DAY - ZONE - 6 * DAY
+}
+
 fn summary(db: &Connection, now: i64, window: i64) -> Result<Value> {
     let f = fleet(db, now, window, true)?;
     // Match the unfiltered numbers page, including offline cards with known numbers.
@@ -217,14 +222,16 @@ fn summary(db: &Connection, now: i64, window: i64) -> Result<Value> {
         [], |row| row.get(0),
     )?;
     let hours = hourly(db, now)?;
-    let start = (now + ZONE).div_euclid(DAY) * DAY - ZONE - 6 * DAY;
+    let start = week_start(now);
     let mut days = Vec::new();
     for i in 0..7 {
         let a = start + i * DAY;
         let range = [a, (a + DAY).min(now + 1)];
         let count = |sql: &str| db.query_row(sql, range, |r| r.get::<_, i64>(0));
-        let incoming =
-            count("SELECT COUNT(*) FROM sms_inbox WHERE received_ts>=?1 AND received_ts<?2")?;
+        let incoming = count(
+            "SELECT COUNT(*) + COALESCE((SELECT total FROM ops_expired_incoming WHERE day=?1),0)
+                   FROM sms_inbox WHERE received_ts>=?1 AND received_ts<?2",
+        )?;
         let calls =
             count("SELECT COUNT(*) FROM call_records WHERE started_ts>=?1 AND started_ts<?2")?;
         let (sent, failed, delivered): (i64, i64, i64) = db.query_row(
@@ -299,11 +306,11 @@ mod tests {
     fn aggregates_calendar_and_signals_without_filling_gaps() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE devices(id,alias,devId,ip,lastSeen,sim1_status,sim2_status,sim1signal,sim2signal,identity_unconfirmed,sim1number,sim2number);
-        CREATE TABLE sms_sent(created_ts,status); CREATE TABLE sms_inbox(received_ts);
+        CREATE TABLE sms_sent(created_ts,status); CREATE TABLE sms_inbox(received_ts,is_read); CREATE TABLE ops_expired_incoming(day INTEGER PRIMARY KEY,total);
         CREATE TABLE call_records(started_ts);
         INSERT INTO devices VALUES(1,'A','','',864000,'OK','NOSIM',70,0,0,'123',' '),(2,'B','','',863699,'OK','',10,0,0,'456',NULL);
         INSERT INTO sms_sent VALUES(835200,'failed'),(835199,'delivered');
-        INSERT INTO sms_inbox VALUES(864000);INSERT INTO call_records VALUES(863998);").unwrap();
+        INSERT INTO sms_inbox VALUES(864000,0);INSERT INTO call_records VALUES(863998);").unwrap();
         init(&db).unwrap();
         sample(&db, 864000, 300).unwrap();
         let x = summary(&db, 864000, 300).unwrap();
@@ -313,7 +320,7 @@ mod tests {
         assert_eq!(x["hours"][23]["incoming"], 1);
         assert_eq!(x["hours"][15]["outgoing"], 1);
         assert_eq!(x["hours"][14]["outgoing"], 1);
-        db.execute_batch("INSERT INTO sms_inbox VALUES(781199),(781200),(864001)").unwrap();
+        db.execute_batch("INSERT INTO sms_inbox VALUES(781199,1),(781200,1),(864001,0)").unwrap();
         let hours = hourly(&db, 864000).unwrap();
         assert_eq!(hours[0]["incoming"], 1);
         assert_eq!(hours[23]["incoming"], 1);
@@ -326,5 +333,40 @@ mod tests {
         assert_eq!(days[6]["calls"], 1);
         assert_eq!(days[5]["delivered"], 1);
         assert!(days[5]["online"].is_null());
+
+        db.execute_batch("INSERT INTO devices VALUES(3,'C','','',864000,'OK','OK',0,NULL,0,NULL,NULL)")
+            .unwrap();
+        let stats = fleet(&db, 864000, 300, true).unwrap();
+        assert_eq!(
+            (
+                stats.online,
+                stats.count,
+                stats.signal,
+                stats.warnings.len()
+            ),
+            (2, 1, 70, 2)
+        );
+        db.execute_batch("INSERT INTO sms_inbox VALUES(691200,1),(691200,0),(86400,1)")
+            .unwrap();
+        for expected in [2, 0] {
+            let tx = db.unchecked_transaction().unwrap();
+            assert_eq!(
+                crate::db::Db::expire_read(&tx, 777600, 864000).unwrap(),
+                expected
+            );
+            tx.commit().unwrap();
+            let merged = summary(&db, 864000, 300).unwrap();
+            assert_eq!(merged["days"][4]["incoming"], 2);
+            assert_eq!(merged["hours"], serde_json::Value::Array(hours.clone()));
+            assert_eq!(merged["sim_count"], 2);
+        }
+        let tx = db.unchecked_transaction().unwrap();
+        crate::db::Db::expire_read(&tx, 1728000, 1814400).unwrap();
+        assert_eq!(
+            tx.query_row("SELECT COUNT(*) FROM ops_expired_incoming", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 }

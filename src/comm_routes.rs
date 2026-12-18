@@ -67,14 +67,9 @@
 //!   残余 TOCTOU：复核与设备请求之间无与扫描/删除共用的
 //!   per-device 锁（A 路机制尚不存在），窗口已收窄到单台请求
 //!   发起前一瞬；A 路提供锁后应把复核+下发纳入同一临界区。
-//! - 短信 pending 带租约（见 SMS_PENDING_LEASE_MIN_SECS）：过期
-//!   pending 转 unknown，同请求再次提交即恢复重发（响应带
-//!   recovered_from_unknown:true）。语义：原请求结果未知、可能
-//!   已到达设备，恢复重发是新的下发，极端情况下对方可能收到
-//!   两条——这是 unknown 的固有代价，租约足够长以避免误判
-//!   在途请求；不再同内容僵死 7 天。finalize 失败不忽略：
-//!   stderr + 审计 + 响应 finalize_failed:true，pending 留待
-//!   租约过期转 unknown 恢复，租约内重试只得 409 不重复下发。
+//! - 短信带请求号时以持久台账为最终去重依据。租约过期后只允许
+//!   没有下发记录的占位恢复。已有台账仅回放，结果未知时需另行确认。
+//!   新发送先持久化台账，失败不下发。下发后的更新异常标记 finalize_failed。
 
 use crate::ctrl::{
     digest_authorization, parse_digest_challenge, pct_encode, CallStatus, CtrlError,
@@ -124,7 +119,7 @@ const SMS_AUTO_DEDUP_WINDOW_SECS: i64 = 5;
 /// v5.2.1（P1-4）：短信 pending 租约下限（秒）。实际租约取
 /// max(本值, ctrl 单请求超时*4+30)，覆盖 Digest 401/stale 重发
 /// 的最长在途时间（默认超时 8s 时租约 120s）；租约内 pending
-/// 视为在途去重，过期转 unknown 并允许恢复重发。
+/// 视为在途去重，过期转 unknown 后须先核对台账。
 const SMS_PENDING_LEASE_MIN_SECS: i64 = 120;
 /// WiFi preview 确认集有效期（秒）。
 const WIFI_PREVIEW_TTL_SECS: i64 = 600;
@@ -832,7 +827,7 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
     // 判定顺序：先把过期 pending 转 unknown（v5.2.1 P1-4 租约），
     // 再查处理中/已处理记录，最后判 5s 去重窗口。租约内 pending
     // 不被窗口过期逻辑删除重发（丢响应重试不重复下发）；过期
-    // pending 转 unknown 后同请求可恢复重发，不再僵死 7 天。
+    // pending 转 unknown 后同号仅允许无台账的占位恢复。
     // 无请求号路径同样先查同指纹的处理中/已处理记录（含带请求号的记录）。
     let now = now_ts();
     let lease = sms_pending_lease_secs(state);
@@ -852,7 +847,7 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
                 now - lease,
                 json!({
                     "ok": false, "status": "unknown", "recoverable": true,
-                    "detail": "原发送请求超时未确认（pending 租约过期），结果未知；再次提交将恢复重发，原短信可能已到达设备"
+                    "detail": "原发送请求超时未确认（pending 租约过期），结果未知；请先核实发送记录，避免重复发送"
                 })
                 .to_string(),
                 now
@@ -874,7 +869,7 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
         if has_sent {
             if let Err(e) = conn.execute(
                 "UPDATE sms_sent SET status='unknown', \
-                 detail='发送进程中断或结果未确认（pending 租约过期），可恢复重发', updated_ts=?2 \
+                 detail='发送进程中断或结果未确认（pending 租约过期），请核实后再决定是否重新发送', updated_ts=?2 \
                  WHERE status='dispatched' AND created_ts < ?1",
                 rusqlite::params![now - lease, now],
             ) {
@@ -926,8 +921,7 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
             return Ok(ClaimOutcome::InFlight);
         }
         if status == "unknown" {
-            // v5.2.1（P1-4）恢复路径：原请求结果未知，本次提交即
-            // 恢复重发。删 unknown 行后走正常占位（仍在锁内，
+            // 删除过期占位，继续核对持久台账，仅无记录时重新占位（仍在锁内，
             // 并发恢复只有一个能占位）；新下发与原请求的关系在
             // 响应 recovered_from_unknown 中明示。
             conn.execute(
@@ -948,6 +942,46 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
                 "DELETE FROM comm_sms_requests WHERE request_key=?1 AND status='done' AND created_ts=?2",
                 rusqlite::params![claim.key, created_ts],
             );
+        }
+    }
+
+    // 请求缓存只保留七天。台账可能更久，也可能在 finalize 前已收到
+    // 送达回执。同号在台账存在期间只作回放，哪怕旧占位已清理。
+    // 仍在 claim 的 DB 锁内；查询失败不能当作「没有历史记录」。
+    if let Some(key) = claim.key.strip_prefix("cid:") {
+        let row = conn.query_row(
+            "SELECT device_id,slot,phone,content,status FROM sms_sent WHERE request_key=?1",
+            [key],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        );
+        match row {
+            Ok((id, slot, phone, content, status)) => {
+                if sha256_hex(&format!("{id}|{slot}|{phone}|{content}")) != claim.fingerprint {
+                    return Ok(ClaimOutcome::Conflict);
+                }
+                let status = match status.as_str() {
+                    "dispatched" => "pending",
+                    other => other,
+                };
+                return Ok(ClaimOutcome::Replay(
+                    200,
+                    json!({
+                        "ok":matches!(status,"accepted"|"sent"|"delivered"),
+                        "deviceId":id,"slot":slot,"status":status,"request_key":key,
+                        "deduplicated":true,"recovered_from_unknown":false,"finalize_failed":false
+                    }),
+                ));
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(e.to_string()),
         }
     }
 
@@ -1078,9 +1112,7 @@ fn sms_sent_request_key(client_request_id: &Option<String>, fingerprint: &str) -
     }
 }
 
-/// 下发前落 dispatched 行。表按协调者冻结字段 IF NOT EXISTS 兜底
-/// （A 路 db.rs 建表后 no-op）。内容存库供 UI 查看，审计不记内容。
-/// 落库失败不阻断发送（跟踪丢失优于短信发不出），仅 stderr 留痕。
+/// DB 初始化已创建 sms_sent。插入失败或未写入时禁止下发。
 fn sms_sent_insert_dispatched(
     state: &AppState,
     request_key: &str,
@@ -1088,60 +1120,58 @@ fn sms_sent_insert_dispatched(
     slot: i64,
     phone: &str,
     content: &str,
-) {
-    let result = (|| -> Result<(), String> {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sms_sent (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 request_key TEXT NOT NULL UNIQUE,
-                 device_id INTEGER NOT NULL,
-                 slot INTEGER NOT NULL DEFAULT 1,
-                 phone TEXT NOT NULL DEFAULT '',
-                 content TEXT NOT NULL DEFAULT '',
-                 status TEXT NOT NULL DEFAULT 'dispatched',
-                 detail TEXT NOT NULL DEFAULT '',
-                 created_ts INTEGER NOT NULL DEFAULT 0,
-                 updated_ts INTEGER NOT NULL DEFAULT 0,
-                 last_event_id INTEGER
-             );",
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts)
-             VALUES(?1,?2,?3,?4,?5,'dispatched','已下发设备，等待受理确认',?6,?6)
-             ON CONFLICT(request_key) DO NOTHING",
-            rusqlite::params![request_key, device_id, slot, phone, content, now_ts()],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    if let Err(e) = result {
-        eprintln!("sms_sent 落库失败（发送继续）: {e}");
-    }
+) -> bool {
+    matches!(db_exec(
+        state,
+        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts)
+         VALUES(?1,?2,?3,?4,?5,'dispatched','已下发设备，等待受理确认',?6,?6)",
+        &[&request_key,&device_id,&slot,&phone,&content,&now_ts()],
+    ), Ok(1))
 }
 
 /// 下发结果推进状态：只从 dispatched 推进。若 502/503 推送已抢先把
 /// 状态推进到 sent/delivered/failed，本更新不回退（推送证据更强）。
 fn sms_sent_finish(state: &AppState, request_key: &str, status: &str, detail: &str) -> bool {
-    // 0 行可能是 502/503 已抢先推进（正常）；DB 错误才算失败，
-    // 不忽略：stderr 留痕并由调用方标记 finalize_failed。
-    match db_exec(
-        state,
-        "UPDATE sms_sent SET status=?2, detail=?3, updated_ts=?4 \
+    // 推送回执优先。只有核实记录已被推进，才允许 UPDATE 命中 0 行。
+    let Ok(conn) = state.db.0.lock() else {
+        return false;
+    };
+    match conn.execute(
+        "UPDATE sms_sent SET status=?2, detail=?3, updated_ts=?4
          WHERE request_key=?1 AND status IN ('dispatched','unknown')",
-        &[&request_key, &status, &detail, &now_ts()],
+        rusqlite::params![request_key, status, detail, now_ts()],
     ) {
-        Ok(_) => true,
-        Err(e) => {
-            eprintln!("sms_sent 状态推进失败 status={status}: {e}");
-            false
+        Ok(1) => true,
+        Ok(0) => conn
+            .query_row(
+                "SELECT status IN ('sent','delivered','failed') FROM sms_sent WHERE request_key=?1",
+                [request_key],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// 发送前以当前设备行校验卡槽。旧调用未传号码时仍兼容无心跳信息的设备。
+fn verify_sender(state: &AppState, dev: &DeviceRecord, slot: i64, body: &Value) -> ApiResult<()> {
+    let (number, status) = if slot == 1 {
+        (&dev.sim1number, &dev.sim1_status)
+    } else {
+        (&dev.sim2number, &dev.sim2_status)
+    };
+    let expected = body.get("expected_number");
+    let online = expected.is_none()
+        || dev.derived_status_window(now_ts(), state.config.heartbeat_window_secs) == "online";
+    if !crate::devices::sim_availability(status, online).1 {
+        return Err(ApiError::bad_request("所选设备或卡槽不可用，请重新选择"));
+    }
+    if let Some(expected) = expected {
+        if number.trim().is_empty() || expected.as_str().map(str::trim) != Some(number.trim()) {
+            return Err(ApiError::bad_request("所选卡槽号码已变化，请重新选择"));
         }
     }
+    Ok(())
 }
 
 /// POST /api/sms/send-direct {deviceId, phone, content, slot,
@@ -1317,10 +1347,26 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
             return Err(e);
         }
     };
+    if let Err(e) = verify_sender(&state, &dev, slot, &body) {
+        sms_release(&state, &claim);
+        return Err(e);
+    }
     // v1.2 B 路：真正下发前落发送记录（dispatched）。限流/设备不存在
     // 等未下发拒绝不建行；幂等重放已在上方回放、不重复建行。
     let sent_request_key = sms_sent_request_key(&client_request_id, &claim.fingerprint);
-    sms_sent_insert_dispatched(&state, &sent_request_key, device_id, slot, &phone, &content);
+    if !sms_sent_insert_dispatched(&state, &sent_request_key, device_id, slot, &phone, &content) {
+        sms_release(&state, &claim);
+        audit(
+            &state,
+            "sms_send",
+            Some(device_id),
+            &ip,
+            "not_dispatched: ledger insert failed",
+        );
+        return Ok((StatusCode::SERVICE_UNAVAILABLE,Json(json!({
+            "ok":false, "status":"not_dispatched", "detail":"无法保存发送记录，短信未下发，请检查数据库后重试"
+        }))).into_response());
+    }
     let uri = format!(
         "/mgr?a=sendsms&sid={slot}&phone={}&content={}",
         pct_encode(&phone),
@@ -1383,7 +1429,7 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
     };
     // v5.2.1（P1-4）：恢复重发标记进响应与回放体；finalize 失败
     // 不忽略——审计 + finalize_failed 标记（设备结果本身不变，
-    // pending 留待租约过期转 unknown，租约内重试 409 不重发）。
+    // pending 留待租约过期后核对台账，租约内重试 409 不重发）。
     let mut response_body = response_body;
     if let Some(obj) = response_body.as_object_mut() {
         obj.insert(
@@ -1393,6 +1439,9 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
         obj.insert("finalize_failed".into(), json!(false));
     }
     let ledger_ok = sms_sent_finish(&state, &sent_request_key, sent_status, &sent_detail);
+    if !ledger_ok {
+        response_body["finalize_failed"] = json!(true);
+    }
     let finalize_ok = sms_finalize(&state, &claim, http_status, &response_body);
     let finalize_failed = !ledger_ok || !finalize_ok;
     if finalize_failed {
@@ -1485,6 +1534,7 @@ async fn tel_dial(
         "拨号过于频繁，请稍后再试",
     )?;
     let dev = get_device_or_404(&state, device_id, "设备不存在")?;
+    verify_sender(&state, &dev, slot, &body)?;
     let params: Vec<String> = vec![
         slot.to_string(),
         phone.clone(),
@@ -2381,7 +2431,12 @@ async fn ota_check(
 /// OTA 单台升级：预检 -> updOtaOnline -> 版本回读轮询。
 /// 超时/断连/回读未达新版本一律 status=unknown|pending（ok:false，
 /// pending:true），不假成功也不假失败——设备可能正在重启升级。
-async fn ota_upgrade_one(state: Arc<AppState>, dev: DeviceRecord, client_ip: String) -> Value {
+async fn ota_upgrade_one(
+    state: Arc<AppState>,
+    dev: DeviceRecord,
+    client_ip: String,
+    expected: Option<String>,
+) -> Value {
     let finish = |mut v: Value, audit_detail: String| {
         if let Some(obj) = v.as_object_mut() {
             obj.insert("id".into(), json!(dev.id));
@@ -2418,6 +2473,16 @@ async fn ota_upgrade_one(state: Arc<AppState>, dev: DeviceRecord, client_ip: Str
             );
         }
     };
+    if expected.as_ref().is_some_and(|v| v != &info.new) {
+        return finish(
+            json!({"ok": false, "status": "error", "pending": false,
+                   "currentVer": info.current, "newVer": info.new,
+                   "error": "目标固件版本已变化，未触发升级，请重新检查并确认",
+                   "check_status": "changed", "upgrade_status": "not_started",
+                   "readback_status": "not_started", "upgrade_triggered": false}),
+            "target version changed; upgrade cancelled".into(),
+        );
+    }
     if !info.has_update || info.new.is_empty() || info.new == info.current {
         return finish(
             json!({
@@ -2553,6 +2618,19 @@ async fn ota_upgrade(
             "OTA 升级需要确认后才能执行（confirm:true）",
         ));
     }
+    // Older clients omit the map. If supplied, require the entire confirmed set.
+    let versions = body.get("expected_versions").cloned();
+    if let Some(map) = &versions {
+        if map.as_object().map(|m| m.len()) != Some(ids.len())
+            || ids.iter().any(|id| {
+                !map.get(id.to_string())
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
+        {
+            return Err(ApiError::bad_request("请重新检查每台设备的目标固件版本"));
+        }
+    }
     ota_rate_gate(&state, &ip)?;
     let slots = resolve_slots(&state, &ids);
     for slot in &slots {
@@ -2570,7 +2648,14 @@ async fn ota_upgrade(
                    "check_status": "error", "upgrade_status": "not_started",
                    "readback_status": "not_started", "upgrade_triggered": false})
         },
-        move |dev| ota_upgrade_one(state2.clone(), dev, ip.clone()),
+        move |dev| {
+            let expected = versions
+                .as_ref()
+                .and_then(|map| map.get(dev.id.to_string()))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            ota_upgrade_one(state2.clone(), dev, ip.clone(), expected)
+        },
     )
     .await;
     Ok(batch_response(results))
