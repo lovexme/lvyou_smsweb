@@ -20,6 +20,11 @@
       :total="devicesStore.devicesTotal"
       :sim-count="devicesStore.numbersTotal"
     />
+    <p v-if="devicesStore.devicesStale" class="device-status-stale" role="status">
+      {{ devicesStore.devicesUpdatedAt
+        ? '暂时无法获取设备状态，显示上次结果（' + new Date(devicesStore.devicesUpdatedAt).toLocaleTimeString() + '）。'
+        : '暂时无法获取设备状态，当前在线和离线数量未确认。' }}
+    </p>
 
     <MessagePanel
       v-model:mode="commMode"
@@ -439,7 +444,23 @@ const _unregisterSessionReset = registerSessionReset(() => {
   activeTab.value = 'devices'
   batchSlot.value = 1
 })
+// 仅当前可见、已登录的设备页刷新列表快照，不触发后台设备探活。
+let deviceStatusTimer
+let dashboardMounted = false
+const isVisibleDashboard = () => dashboardMounted && !document.hidden && authStore.authed &&
+  router.currentRoute.value.path === '/dashboard'
+function refreshVisibleDeviceStatus() {
+  void devicesStore.refreshDeviceStatus(isVisibleDashboard)
+}
+onMounted(() => {
+  dashboardMounted = true
+  deviceStatusTimer = setInterval(refreshVisibleDeviceStatus, 45000)
+  document.addEventListener('visibilitychange', refreshVisibleDeviceStatus)
+})
 onUnmounted(() => {
+  dashboardMounted = false
+  clearInterval(deviceStatusTimer)
+  document.removeEventListener('visibilitychange', refreshVisibleDeviceStatus)
   _unregisterSessionReset()
   closeDetailModal()
 })
@@ -515,6 +536,7 @@ onMounted(async () => {
 
 <style scoped>
 .dashboard { padding: 24px; max-width: 1440px; margin: 0 auto; }
+.device-status-stale { margin: 0 0 12px; font-size: .9rem; }
 .slot-restart-group {
   display: inline-flex;
   gap: 6px;

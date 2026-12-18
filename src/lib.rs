@@ -40,6 +40,7 @@ pub struct AppState {
     /// CSRF HMAC 密钥（事实源在 DB settings，改密时轮换）。
     pub csrf_secret: RwLock<String>,
     pub ctrl: Arc<ctrl::CtrlClient>,
+    pub(crate) probe_policy_changed: tokio::sync::Notify,
 }
 
 /// AppState 初始化已执行一次，长时间运行的容器每小时再清理一次。
@@ -118,6 +119,7 @@ impl AppState {
             password_hash: RwLock::new(password_hash),
             csrf_secret: RwLock::new(csrf_secret),
             ctrl,
+            probe_policy_changed: tokio::sync::Notify::new(),
         }))
     }
 }
@@ -127,6 +129,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/health", get(routes::health))
         .route("/api/deployment", get(routes::deployment))
         .route("/api/operations", get(operations::overview))
+        .route("/api/probe-policy", get(probe::index).post(probe::save))
         .route(
             "/api/database",
             get(snapshots::index).post(snapshots::manual),

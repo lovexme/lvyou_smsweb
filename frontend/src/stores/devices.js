@@ -45,6 +45,8 @@ export const useDevicesStore = defineStore('devices', () => {
   const groupFilter = ref('all')
   const selectedIds = ref([])
   const loading = ref(false)
+  const devicesStale = ref(false)
+  const devicesUpdatedAt = ref(null)
 
   const uniqueGroups = computed(() => {
     const seen = new Set(['all'])
@@ -70,10 +72,10 @@ export const useDevicesStore = defineStore('devices', () => {
   // 夹紧页码重取末页。如 101 台每页 100 在第 2 页删 1 台剩 100，
   // 重取第 1 页显示 100 台，而不是停在空的第 2 页显示 0 台。
   // 设备与号码列表各自独立夹紧。
-  async function _fetchClamped(fetchFn, page, pageSize, extra) {
+  async function _fetchClamped(fetchFn, page, pageSize, extra, active = () => true) {
     let requested = page
     let result = await fetchFn({ page: requested, pageSize, ...extra })
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 3 && active(); attempt++) {
       const clamped = clampPage(requested, result.total, result.pageSize || pageSize)
       if (clamped === requested) break
       requested = clamped
@@ -83,49 +85,84 @@ export const useDevicesStore = defineStore('devices', () => {
     return { ...result, page: requested }
   }
 
+  function _applyDevicePage(devPage) {
+    devices.value = devPage.items
+    devicesTotal.value = devPage.total
+    devicesOnline.value = devPage.onlineCount || 0
+    devicesOffline.value =
+      devPage.offlineCount ?? Math.max((devPage.total || 0) - (devPage.onlineCount || 0), 0)
+    devicesPage.value = devPage.page
+    devicesPageSize.value = devPage.pageSize
+    devicesPages.value = devPage.pages
+    devicesUpdatedAt.value = Date.now()
+    devicesStale.value = false
+  }
+
+  async function _refreshDevicePage(seq, extra, visible = () => true) {
+    const active = () => seq === _refreshSeq && visible()
+    try {
+      const page = await _fetchClamped(fetchDevicesPage, devicesPage.value, devicesPageSize.value, extra, active)
+      if (!active()) return false
+      _applyDevicePage(page)
+      return true
+    } catch (e) {
+      if (!active()) return false
+      devicesStale.value = true
+      throw e
+    }
+  }
+
+  let _statusBusy = false
+  async function refreshDeviceStatus(visible = () => true) {
+    if (loading.value || _statusBusy || _searchDebounce !== null || !visible()) return false
+    _statusBusy = true
+    const seq = ++_refreshSeq
+    try {
+      return await _refreshDevicePage(seq, { q: searchText.value.trim(), group: groupFilter.value }, visible)
+    } catch {
+      return false // stale banner communicates failure without repeating toasts
+    } finally {
+      _statusBusy = false
+    }
+  }
+
   async function refresh() {
     const notice = useNoticeStore()
     const seq = ++_refreshSeq
     loading.value = true
-    const q = searchText.value.trim()
-    const group = groupFilter.value
+    const extra = { q: searchText.value.trim(), group: groupFilter.value }
     try {
-      const [devPage, numPage] = await Promise.all([
-        _fetchClamped(fetchDevicesPage, devicesPage.value, devicesPageSize.value, { q, group }),
-        _fetchClamped(fetchNumbersPage, numbersPage.value, numbersPageSize.value, { q, group })
+      // Device data becomes visible as soon as its own request finishes. An
+      // unavailable or slow numbers endpoint must not hold that snapshot back.
+      const [devResult, numResult] = await Promise.allSettled([
+        _refreshDevicePage(seq, extra),
+        _fetchClamped(fetchNumbersPage, numbersPage.value, numbersPageSize.value, extra).then(page => {
+          if (seq !== _refreshSeq) return
+          numbers.value = page.items
+          numbersTotal.value = page.total
+          numbersPage.value = page.page
+          numbersPageSize.value = page.pageSize
+          numbersPages.value = page.pages
+        })
       ])
       if (seq !== _refreshSeq) return false
-      devices.value = devPage.items
-      devicesTotal.value = devPage.total
-      devicesOnline.value = devPage.onlineCount || 0
-      devicesOffline.value =
-        devPage.offlineCount || Math.max((devPage.total || 0) - (devPage.onlineCount || 0), 0)
-      devicesPage.value = devPage.page
-      devicesPageSize.value = devPage.pageSize
-      devicesPages.value = devPage.pages
+      const httpStatus = result => result.reason?.response?.status
+      if ([devResult, numResult].some(result => httpStatus(result) === 401)) return false
+      if (devResult.status === 'rejected') {
+        notice.set(apiErrorText(devResult.reason, '设备状态获取失败，已保留上次结果'), 'err')
+      } else if (numResult.status === 'rejected') {
+        notice.set('号码列表获取失败，已保留上次结果', 'warn')
+      }
 
-      numbers.value = numPage.items
-      numbersTotal.value = numPage.total
-      numbersPage.value = numPage.page
-      numbersPageSize.value = numPage.pageSize
-      numbersPages.value = numPage.pages
-
-      // 分组为辅助数据：失败保留旧值并提示，不拖垮主列表，
-      // 也不冒充「无分组」。
+      // 分组为辅助数据：失败保留旧值，不遮盖设备/号码错误。
       const [groupResult] = await Promise.allSettled([fetchDeviceGroups()])
       if (seq !== _refreshSeq) return false
       if (groupResult.status === 'fulfilled') {
         groups.value = groupResult.value
-      } else if (!(groupResult.reason && groupResult.reason.response && groupResult.reason.response.status === 401)) {
+      } else if (devResult.status === 'fulfilled' && numResult.status === 'fulfilled' && httpStatus(groupResult) !== 401) {
         notice.set('分组列表获取失败，已保留上次结果', 'warn')
       }
-      return true
-    } catch (e) {
-      if (seq !== _refreshSeq) return false
-      if (!(e && e.response && e.response.status === 401)) {
-        notice.set(apiErrorText(e, '获取数据失败，请检查网络连接'), 'err')
-      }
-      return false
+      return devResult.status === 'fulfilled' && devResult.value
     } finally {
       if (seq === _refreshSeq) loading.value = false
     }
@@ -135,6 +172,7 @@ export const useDevicesStore = defineStore('devices', () => {
   watch(searchText, () => {
     if (_searchDebounce) clearTimeout(_searchDebounce)
     _searchDebounce = setTimeout(() => {
+      _searchDebounce = null
       devicesPage.value = 1
       numbersPage.value = 1
       refresh()
@@ -314,6 +352,9 @@ export const useDevicesStore = defineStore('devices', () => {
   // 会话失效/登出时清全部登录后数据（含 online/groups，修陈旧残留）。
   function reset() {
     _refreshSeq++
+    if (_searchDebounce !== null) clearTimeout(_searchDebounce)
+    _searchDebounce = null
+    devicesStale.value = false; devicesUpdatedAt.value = null
     devices.value = []; numbers.value = []; groups.value = []
     devicesTotal.value = 0; numbersTotal.value = 0
     devicesOnline.value = 0; devicesOffline.value = 0
@@ -345,6 +386,9 @@ export const useDevicesStore = defineStore('devices', () => {
     selectedCount,
     filteredDevices,
     filteredNumbers,
+    devicesStale,
+    devicesUpdatedAt,
+    refreshDeviceStatus,
     refresh,
     setDevicesPage,
     setNumbersPage,

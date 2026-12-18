@@ -12,7 +12,7 @@
 
 **全新安装，以下方式二选一。** 已有数据请先看[升级与回退](deploy/README.md#升级与回退)，保留原卷、数据库路径和环境配置。
 
-- **面板编排**。新建 Compose 项目或 Stack，粘贴[纯镜像 Compose 模板](deploy/compose.panel.yml)，在项目环境变量中填写 `BMUIPASS`，按需设置 `SERVER_PORT` 和 `BMUIUSER`，再部署。默认创建或复用 `lvyou-panel-data` 卷，请先确认该卷名未被其他实例占用。
+- **面板编排**。新建 Compose 项目或 Stack，粘贴[纯镜像 Compose 模板](deploy/compose.panel.yml)，在项目环境变量中填写 `BMUIPASS`，按需设置 `SERVER_PORT`、`BMUIUSER` 和在线判定参数，再部署。默认创建或复用 `lvyou-panel-data` 卷，请先确认该卷名未被其他实例占用。
 - **直接创建容器**。在面板中拉取下表的镜像，按表填写参数。若面板不支持项目变量插值，建议使用这种方式。
 
 ### Docker 管理面板安装参数
@@ -25,6 +25,8 @@
 | 环境变量 `SERVER_PORT` | 可选 | 默认 `8000`，可填未占用的端口，例如 `18080` |
 | 环境变量 `BMUIUSER` | 可选 | 默认 `admin`，自动去除用户名首尾空白，不能为空 |
 | 环境变量 `BMUIPASS` | 首次初始化必填 | 自己设置随机强密码。没有默认密码，空值、`admin` 和已知占位值会被拒绝 |
+| 环境变量 `BMHEARTBEATWINDOWSECS` | 可选 | 在线判定窗口，默认 2700 秒 |
+| 环境变量 `BMPROBEINTERVALSECS` | 可选 | 后台探活间隔，默认 2400 秒，0 为关闭；启用时应短于在线窗口 |
 | 容器数据目录 | 持久化必配 | 将可写卷或宿主机文件夹挂到 `/var/lib/lvyou-smsweb`，默认数据库为目录下的 `data.db`（`BMDB`） |
 | 运行用户与启动命令 | 保持默认 | 镜像用户 UID/GID 为 `1000:1000`，保留原入口和命令 |
 | 重启策略 | 建议 | 直接建容器时首次关闭自动重启或限制重试。Compose 模板默认 `on-failure:3`，异常退出最多重试 3 次 |
@@ -35,7 +37,7 @@
 
 1. 设置了 `SERVER_PORT=18080` 时，浏览器打开 `http://<服务器内网IP>:18080`。使用默认端口时打开 `http://<服务器内网IP>:8000`。将占位符替换为服务器内网 IP。
 2. 使用 `BMUIUSER`（默认 `admin`）和首次设置的 `BMUIPASS` 登录。之后到「设置 → 修改密码」改密，再重新登录。已有库不会因更改 `BMUIPASS` 而重置密码，Compose 每次解析仍要求该变量非空。
-3. 修改端口或用户名后，保留原卷并重建容器。只点“重启”不会应用新环境变量。确认运行稳定后，如需随 Docker 服务启动，可将重启策略改为 `unless-stopped`。使用模板时设置 `LVYOU_RESTART=unless-stopped` 并重新部署。
+3. 修改端口、用户名或探活等环境变量后，保留原卷并重建容器。只点“重启”不会应用新环境变量。确认运行稳定后，如需随 Docker 服务启动，可将重启策略改为 `unless-stopped`。使用模板时设置 `LVYOU_RESTART=unless-stopped` 并重新部署。
 
 ### 启动失败怎么办
 
@@ -44,6 +46,7 @@
 | 退出或反复重启 | 暂停自动重启，查看容器日志，核对首次密码、端口占用和目录写权限 |
 | 提示无法打开数据库 | 核实挂载路径、读写权限及剩余空间，保留原库 |
 | 页面打不开 | 核对实际的 `SERVER_PORT`。在访问地址后加 `/api/health`，本版正常时返回 `version` 为 `5.5.5`、`db` 为 `ok` |
+| 页面正常但找不到设备 | 确认宿主机能访问设备所在内网，并使用对应网段。Host 模式不会绕过 VLAN 或防火墙隔离 |
 | 旧密码不生效或数据为空 | 核对用户名和原卷。发现空库时先停服务，确认原数据库路径后再启动 |
 
 [面板安装详解](deploy/README.md#面板安装) · [更多故障排查](deploy/README.md#故障排查) · [本地构建与外部卷部署](deploy/README.md#docker)
@@ -174,7 +177,7 @@ OTA 检查与升级区分、末页删除分页），另统一 Docker env 到
 | `BMDEVALLOWLOOPBACK` | 关（阶段 2 新增） | 仅开发 mock 时放行回环设备地址过 SSRF 白名单；生产不开 |
 | `BMCTRLTIMEOUTMS` | `8000` | 通用 `/ctrl` 客户端超时（毫秒） |
 | `BMPUSHSECRET` | （空=禁用） | 推送接收共享密钥，>=32 字符随机串，只内网 |
-| `BMHEARTBEATWINDOWSECS` | `300` | 在线派生窗口（秒） |
+| `BMHEARTBEATWINDOWSECS` | `2700` | 在线派生窗口（秒）；旧版曾用 `300` |
 | `BMPUSHRETENTIONDAYS` | `90` | 事件和已读收件箱保留天数，范围 0–3650，0 表示关闭清理 |
 
 ## 已实现接口（阶段 0）

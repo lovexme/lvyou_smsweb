@@ -119,6 +119,15 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64, cache: &mut Verified) -> Re
         builder.mode(0o700);
     }
     builder.recursive(true).create(&dir)?;
+    // Persist the backup directory itself when it was just created. The DB's
+    // parent already exists, even when BMDB is a relative filename.
+    #[cfg(unix)]
+    fs::File::open(
+        dir.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )?
+    .sync_all()?;
     let name = format!("{}-{ts}.sqlite", if auto { "auto" } else { "manual" });
     let dest = dir.join(&name);
     if dest.try_exists()? {
@@ -141,6 +150,10 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64, cache: &mut Verified) -> Re
         drop(file);
         Verified::default().check(&part)?;
         fs::rename(&part, &dest)?;
+        // Sync the new name, not just the SQLite contents, before deleting
+        // any earlier recovery point. A crash can otherwise lose the rename.
+        #[cfg(unix)]
+        fs::File::open(&dir)?.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
@@ -261,6 +274,15 @@ mod tests {
         fs::write(dir.join("auto-105.sqlite"), b"malformed")?;
         assert!(create(&db, true, keep_two, 107, &mut cache)?);
         assert!(dir.join("auto-101.sqlite").exists());
+        // A new candidate that fails validation must leave prior recoverable
+        // copies in place and leave no incomplete artifact behind.
+        conn.execute_batch("DROP TABLE devices;")?;
+        assert!(create(&db, true, p, 30101, &mut cache).is_err());
+        assert!(dir.join("auto-107.sqlite").is_file());
+        assert!(dir.join("auto-101.sqlite").is_file());
+        assert!(!dir.join("auto-30101.sqlite.part").exists());
+        assert!(!dir.join("auto-30101.sqlite").exists());
+        conn.execute_batch("CREATE TABLE devices(id);")?;
         create(&db, true, p, 30101, &mut cache)?;
         assert_eq!(list(&dir)?.len(), 2);
         assert!(!dir.join("auto-101.sqlite").exists());

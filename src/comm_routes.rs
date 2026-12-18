@@ -1263,13 +1263,23 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
             .0
             .lock()
             .map_err(|_| ApiError::internal("读取发送记录失败"))?;
+        // A service restart can leave a dispatched ledger row behind.
+        // Use the same lease as sms_claim without waiting for another send
+        // or writing to the ledger; a later receipt can still settle it.
+        let cutoff = now_ts().saturating_sub(sms_pending_lease_secs(&state));
         let status = match conn.query_row(
-            "SELECT status FROM sms_sent WHERE request_key=?1 AND device_id=?2 AND slot=?3 AND phone=?4 AND content=?5",
+            "SELECT status, created_ts FROM sms_sent WHERE request_key=?1 AND device_id=?2 AND slot=?3 AND phone=?4 AND content=?5",
             rusqlite::params![key, device_id, slot, phone, content],
-            |r| r.get::<_, String>(0)
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
         ) {
-            Ok(s) if s == "dispatched" => "pending".to_string(),
-            Ok(s) => s,
+            Ok((s, created)) if s == "dispatched" => {
+                if created.is_some_and(|t| t >= cutoff) {
+                    "pending".to_string()
+                } else {
+                    "unknown".to_string()
+                }
+            }
+            Ok((s, _)) => s,
             Err(rusqlite::Error::QueryReturnedNoRows) => "unknown".to_string(),
             Err(_) => return Err(ApiError::internal("读取发送记录失败")),
         };

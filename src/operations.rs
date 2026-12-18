@@ -75,7 +75,7 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
                     "PIN" => "卡被锁定",
                     "LT" => "服务受限",
                     // Legacy databases use zero for absent samples.
-                    "OK" if (1..=99).contains(&signal) => {
+                    "OK" if (1..=100).contains(&signal) => {
                         out.signal += signal;
                         out.count += 1;
                         if signal < 20 {
@@ -310,6 +310,13 @@ mod tests {
             ),
             (2, 1, 70, 2)
         );
+        db.execute_batch("INSERT INTO devices VALUES(4,'D','','',864000,'OK','OK',100,-70,0)")
+            .unwrap();
+        let stats = fleet(&db, 864000, 300, true).unwrap();
+        assert_eq!((stats.online, stats.count, stats.signal), (3, 2, 170));
+        sample(&db, 864000, 300).unwrap();
+        assert_eq!(summary(&db, 864000, 300).unwrap()["days"][6]["signal"], 85.0);
+
         db.execute_batch("INSERT INTO sms_inbox VALUES(691200,1),(691200,0),(86400,1)")
             .unwrap();
         for expected in [2, 0] {

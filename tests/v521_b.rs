@@ -957,3 +957,46 @@ async fn sms555_stale_sender_rejected_before_dispatch() {
     );
     assert_eq!(fx.mock().sms_count(), 1);
 }
+
+#[tokio::test]
+async fn sms_lookup_marks_expired_dispatch_unknown_without_any_send() {
+    // A restarted service can retain an unfinished ledger row. No device
+    // exists in this fixture, so the lookup must depend only on the ledger.
+    let fx = fixture_n(0).await;
+    let now = now_ts();
+    let path = "/api/sms/send-direct";
+    let cases = [
+        ("fresh", "dispatched", now, "pending"),
+        ("expired", "dispatched", now - 3600, "unknown"),
+        ("delivered", "delivered", now - 3600, "delivered"),
+    ];
+    for (key, stored, created, expected) in cases {
+        fx.state
+            .db
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,created_ts,updated_ts)\
+                 VALUES (?1,7,1,'10086','fixture',?2,?3,?3)",
+                rusqlite::params![key, stored, created],
+            )
+            .unwrap();
+        let body = json!({
+            "deviceId": 7, "slot": 1, "phone": "10086", "content": "fixture",
+            "client_request_id": key, "replay_only": true
+        });
+        let (http, result, raw) = fx.post(path, body).await;
+        assert_eq!(http, StatusCode::OK, "{raw}");
+        assert_eq!(result["status"], expected, "{raw}");
+        let persisted: String = fx
+            .state
+            .db
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT status FROM sms_sent WHERE request_key=?1", [key], |row| row.get(0))
+            .unwrap();
+        assert_eq!(persisted, stored, "a lookup must not mutate the ledger");
+    }
+}

@@ -292,3 +292,63 @@ async fn malformed_login_body_400_not_500() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn probe_policy_settings_follow_deploy_can_override_disable_and_restore() {
+    use serde_json::{json, Value};
+    let app = test_app("Str0ng!pass");
+    let (status, headers, _) = login(&app, "Str0ng!pass").await;
+    assert_eq!(status, StatusCode::OK);
+    let auth = cookie_pair(&headers, "board_mgr_auth").unwrap();
+    let csrf = cookie_pair(&headers, "board_mgr_csrf").unwrap();
+    let value = csrf.split_once('=').unwrap().1;
+    let cookie = format!("{auth}; {csrf}");
+    let endpoint = "/api/probe-policy";
+    let request = |change: Option<Value>| {
+        let mut q = req(
+            if change.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            },
+            endpoint,
+            change.map(|body| body.to_string()),
+        );
+        q.headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        q.headers_mut()
+            .insert("X-CSRF-Token", value.parse().unwrap());
+        q
+    };
+    let (status, _, body) = send(&app, request(None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["saved_interval_seconds"], Value::Null);
+    assert_eq!(v["effective_interval_seconds"], 2400);
+    assert_eq!(v["offline_window_seconds"], 2700);
+    for (seconds, expected) in [
+        (600, StatusCode::OK),
+        (2700, StatusCode::BAD_REQUEST),
+        (0, StatusCode::OK),
+    ] {
+        let (status, _, body) = send(
+            &app,
+            request(Some(json!({
+                "mode": "custom", "interval_seconds": seconds
+            }))),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+        if status == StatusCode::OK {
+            let (_, _, body) = send(&app, request(None)).await;
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["effective_interval_seconds"], seconds);
+            assert_eq!(v["override_applied"], true);
+        }
+    }
+    let (status, _, body) = send(&app, request(Some(json!({"mode": "deployment"})))).await;
+    assert_eq!(status, StatusCode::OK);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["saved_interval_seconds"], Value::Null);
+    assert_eq!(v["effective_interval_seconds"], 2400);
+}

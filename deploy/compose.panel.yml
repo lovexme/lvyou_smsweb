@@ -13,6 +13,9 @@ services:
       BMNETWORKMODE: "host"
       SERVER_PORT: "${SERVER_PORT:-8000}"
       BMUIUSER: "${BMUIUSER:-admin}"
+      # 未设置时由程序取默认值；显式 0 关闭后台探活。
+      BMHEARTBEATWINDOWSECS: "${BMHEARTBEATWINDOWSECS:-}"
+      BMPROBEINTERVALSECS: "${BMPROBEINTERVALSECS:-}"
       # 仅首次初始化时写入数据库。之后改密码请用 UI 设置。
       BMUIPASS: "${BMUIPASS:?请在面板项目环境变量中设置 BMUIPASS 强口令}"
     volumes:

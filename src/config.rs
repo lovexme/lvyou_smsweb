@@ -51,7 +51,7 @@ pub struct Config {
     /// 说明见 devices::ONLINE_WINDOW_SECS 与 push status 暴露。
     /// v5.4.2 起默认由 300 调为 2700：探活间隔改为 40 分钟后，窗口必须
     /// 大于间隔（否则设备会在两次探活之间反复掉线）；2700 = 2400 + 300，
-    /// 漏一次探活仍在线，连续漏两次才判离线。
+    /// 单轮失败仍可能使时间窗到期；后台探活对暂时的网络失败会重试一次。
     pub heartbeat_window_secs: i64,
     /// v5.4.1：后台定时探活间隔秒（BMPROBEINTERVALSECS，默认 2400 = 40 分钟；
     /// 0 = 关闭探活）。Rust 版在线状态由 lastSeen 派生，但设备是被动

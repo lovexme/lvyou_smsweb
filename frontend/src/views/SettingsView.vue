@@ -86,6 +86,11 @@
         </p>
       </div>
 
+      <section class="settings-card" aria-labelledby="probe-card-title">
+        <h3 id="probe-card-title">在线探活</h3>
+        <ProbePolicyCard />
+      </section>
+
       <div class="settings-card">
         <h3>关于</h3>
         <div class="about-info">
@@ -164,6 +169,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores'
+import ProbePolicyCard from '../components/ProbePolicyCard.vue'
 import { useTheme } from '../composables/useTheme'
 import { useNotice } from '../composables/useNotice'
 import { api, ensureOk, errText, unwrap } from '../api/client'
@@ -353,8 +359,8 @@ onMounted(() => {
 .settings-card h3 { font-size: 16px; font-weight: 600; margin-bottom: 18px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
 .setting-item { display: flex; justify-content: space-between; align-items: center; }
 .setting-info { display: flex; flex-direction: column; gap: 4px; }
-.setting-label { font-size: 14px; font-weight: 500; }
-.setting-desc { font-size: 12px; color: var(--text-muted); line-height: 1.6; }
+.setting-label, .settings-card :deep(.setting-label) { font-size: 14px; font-weight: 500; }
+.setting-desc, .settings-card :deep(.setting-desc) { font-size: 12px; color: var(--text-muted); line-height: 1.6; }
 .theme-toggle {
   display: flex;
   align-items: center;

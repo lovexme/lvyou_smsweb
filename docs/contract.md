@@ -637,7 +637,7 @@ health 去 db_error；校验错误统一 400。
 - `POST /api/devices/batch/enhanced-forward/preview`：增强转发预览
   绑定设备实例身份+payload 哈希，执行带 preview_id 时校验
   确认集=执行集、原子消费；不带保持旧 API 兼容。
-- 在线派生窗口 `BMHEARTBEATWINDOWSECS` 默认 300 秒，设备 API 增
+- 在线派生窗口 `BMHEARTBEATWINDOWSECS` 在本节原始版本为 300 秒，v5.4.2 起默认 2700 秒。设备 API 增
   `lastSeenSource`（heartbeat/probe/scan）/`lastHeartbeatTs`。
 - 与第三方转发二选一：setinf 多 URL 轮询分流不能并行、clean 模板
   与标准字段解析互斥；开关下发未真机验证，向导不自动改设备配置。
@@ -654,3 +654,8 @@ health 去 db_error；校验错误统一 400。
 - 推送 GET 形态可用（FORM query / `?p={JSON}`），鉴权同 POST；501 幂等键细化；
   敏感字段落库脱敏；502/503 按 smsSendMr 精确关联。
 - schema v4：devices AUTOINCREMENT + identity_unconfirmed 列，旧库自动迁移。
+
+
+### 在线探活设置
+- 登录后 `GET /api/probe-policy` 返回部署间隔、网页保存的设置、生效间隔、在线窗口、最小间隔、设备数及并发上限，时间字段均为秒。
+- 登录后 `POST /api/probe-policy` 接收 `{"mode":"deployment"}`（跟随部署）或 `{"mode":"custom","interval_seconds":1200}`（网页覆盖；0 为关闭）。自定义间隔须为至少 5 分钟的整数分钟且小于在线窗口，否则返回 400。设置持久化到数据库，已开始的探活轮次不会被中断。

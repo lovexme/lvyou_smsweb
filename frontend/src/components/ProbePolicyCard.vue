@@ -1,0 +1,131 @@
+<template>
+  <div class="probe-card">
+    <p v-if="loading" class="setting-desc" role="status">正在读取探活设置…</p>
+    <template v-else-if="policy">
+      <p class="setting-desc">
+        当前：{{ describe(policy.effective_interval_seconds) }}。在线判定窗口：{{ describe(policy.offline_window_seconds, true) }}。
+      </p>
+      <form class="form-grid probe-form" @submit.prevent="save">
+        <label for="probe-interval" class="setting-label">后台探活间隔</label>
+        <select id="probe-interval" v-model="mode" class="form-select" :disabled="saving" aria-describedby="probe-help">
+          <option value="deployment">跟随部署配置（{{ describe(policy.configured_interval_seconds) }}）</option>
+          <option v-for="minute in presets" :key="minute" :value="String(minute)">每 {{ minute }} 分钟</option>
+          <option value="custom" :disabled="!canCustomize && mode !== 'custom'">自定义</option>
+          <option value="off">关闭后台探活</option>
+        </select>
+        <template v-if="mode === 'custom'">
+          <label for="probe-custom" class="setting-label">
+            自定义分钟数<span v-if="canCustomize">（{{ minMinutes }}–{{ maxMinutes }}）</span>
+          </label>
+          <input id="probe-custom" v-model.number="customMinutes" class="form-input" type="number" :min="minMinutes"
+            :max="maxMinutes" step="1" :disabled="saving" aria-describedby="probe-help" />
+        </template>
+        <p id="probe-help" class="setting-desc">
+          每轮最多同时探测 {{ policy.max_parallel }} 台，不会叠加下一轮。设备多时可先保留当前间隔。
+        </p>
+        <p v-if="estimate !== null" class="setting-desc">
+          {{ policy.device_count }} 台设备，预计每小时约 {{ estimate }} 次基础探活（不含重试；大批设备耗时较长时实际会更少）。
+        </p>
+        <p v-if="warning" class="setting-desc probe-warning" role="status">{{ warning }}</p>
+        <p class="setting-desc">如果设备反复离线，先查看设备详情的「最近在线」和容器探活日志。</p>
+        <div>
+          <button class="btn-confirm" type="submit" :disabled="!request || saving || !dirty">
+            {{ saving ? '保存中…' : '保存' }}
+          </button>
+        </div>
+      </form>
+    </template>
+    <p v-if="message" class="setting-desc" role="status">{{ message }}</p>
+    <button v-if="!policy && !loading" class="btn-cancel" type="button" @click="load">重试</button>
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, ref } from 'vue'
+import { api, ensureOk, errText, unwrap } from '../api/client'
+import { asProbePolicy, probeChoice, probeLoad, PROBE_PRESET_MINUTES } from '../utils/probePolicy'
+
+const endpoint = '/api/probe-policy'
+const policy = ref(null)
+const mode = ref('deployment')
+const customMinutes = ref('')
+const loading = ref(true)
+const saving = ref(false)
+const message = ref('')
+
+const minMinutes = computed(() => Math.ceil((policy.value?.minimum_interval_seconds ?? 300) / 60))
+const maxMinutes = computed(() => Math.floor(((policy.value?.offline_window_seconds ?? 0) - 1) / 60))
+const canCustomize = computed(() => maxMinutes.value >= minMinutes.value)
+const presets = computed(() => PROBE_PRESET_MINUTES.filter(n => n >= minMinutes.value && n <= maxMinutes.value))
+const request = computed(() => asProbePolicy(mode.value, customMinutes.value, policy.value))
+const chosenSeconds = computed(() => request.value?.mode === 'deployment'
+  ? policy.value.configured_interval_seconds : request.value?.interval_seconds)
+const dirty = computed(() => {
+  if (!request.value) return false
+  const saved = policy.value.saved_interval_seconds
+  return request.value.mode === 'deployment' ? saved != null : saved !== request.value.interval_seconds
+})
+const estimate = computed(() => probeLoad(policy.value?.device_count, chosenSeconds.value))
+const warning = computed(() => {
+  if (!policy.value) return ''
+  if (!request.value && mode.value === 'custom' && !canCustomize.value)
+    return '当前在线窗口太短，不能从页面设置自定义间隔。可改回跟随部署，或先调整容器的在线判定窗口。'
+  if (policy.value.saved_interval_seconds != null && !policy.value.override_applied && !dirty.value)
+    return '已保存的间隔不再短于在线窗口，当前先使用部署配置。请选择一个有效间隔并保存。'
+  if (chosenSeconds.value === 0) return '关闭后，系统只靠设备上报或手动操作刷新在线状态。'
+  if (chosenSeconds.value >= policy.value.offline_window_seconds)
+    return '当前部署间隔不短于在线窗口，设备可能在两次探活之间显示离线。'
+  if (chosenSeconds.value * 2 >= policy.value.offline_window_seconds)
+    return '整轮探活未能确认在线时，可能在下次成功前显示离线。'
+  return ''
+})
+
+function describe(seconds, window = false) {
+  if (seconds === 0) return '关闭'
+  const duration = seconds % 60 === 0 ? `${seconds / 60} 分钟` : `${seconds} 秒`
+  return window ? duration : `每 ${duration}`
+}
+
+function apply(data) {
+  policy.value = data
+  const choice = probeChoice(data)
+  mode.value = choice.mode
+  customMinutes.value = choice.customMinutes
+}
+
+async function load() {
+  loading.value = true
+  message.value = ''
+  try {
+    apply(ensureOk(unwrap(await api.get(endpoint)), '读取探活设置失败'))
+  } catch (e) {
+    message.value = errText(e, '读取探活设置失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+async function save() {
+  if (!request.value || saving.value || !dirty.value) return
+  saving.value = true
+  message.value = ''
+  try {
+    apply(ensureOk(unwrap(await api.post(endpoint, request.value)), '保存探活设置失败'))
+    message.value = '已保存，无需重启。若当前正在探活，本轮结束后按新设置执行。'
+  } catch (e) {
+    message.value = errText(e, '保存探活设置失败')
+  } finally {
+    saving.value = false
+  }
+}
+
+onMounted(load)
+</script>
+
+<style scoped>
+.probe-card { display: grid; min-width: 0; gap: 12px; }
+.probe-form { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.probe-form .form-select, .probe-form .form-input { width: 100%; min-width: 0; }
+.probe-form .probe-warning { color: var(--text-secondary); font-weight: 500; }
+.probe-card > .btn-cancel { justify-self: start; }
+</style>

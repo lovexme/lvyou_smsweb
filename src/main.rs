@@ -49,7 +49,7 @@ async fn main() -> ExitCode {
     lvyou_smsweb_rust::start_retention(state.clone());
     // v5.4.1：后台定时探活（设备是被动 HTTP 服务，不探活则 lastSeen 不更新，
     // 超过 BMHEARTBEATWINDOWSECS 后全部误判离线）。
-    lvyou_smsweb_rust::probe::start(state.clone(), state.config.probe_interval_secs);
+    lvyou_smsweb_rust::probe::start(state.clone());
     let app = build_app(state);
 
     println!("listening on http://0.0.0.0:{port} (IPv4)");
