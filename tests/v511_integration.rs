@@ -212,10 +212,11 @@ async fn v511_http_log_end_no_record() {
 #[tokio::test]
 async fn v511_wifi_delete_readback_verified() {
     let fx = fixture().await;
+    let instance = fx.state.db.get_device(fx.device_id).unwrap().unwrap().instance_id;
     let (status, v, raw) = fx
         .post(
             &format!("/api/devices/{}/wifi/delete", fx.device_id),
-            serde_json::json!({"ssid": "mockwifi", "confirm": true}),
+            serde_json::json!({"ssid": "mockwifi", "confirm": true, "expected_instance_id": instance}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
@@ -225,9 +226,10 @@ async fn v511_wifi_delete_readback_verified() {
     let (status, v, raw) = fx
         .post(
             &format!("/api/devices/{}/wifi/delete", fx.device_id),
-            serde_json::json!({"ssid": "MOCKWIFI", "confirm": true}),
+            serde_json::json!({"ssid": "MOCKWIFI", "confirm": true, "expected_instance_id": instance}),
         )
         .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["verified"], false, "{raw}");
     assert_eq!(v["status"], "unconfirmed", "{raw}");
 }

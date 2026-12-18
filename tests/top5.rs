@@ -279,6 +279,15 @@ async fn hangup_and_wifi_store_and_detail() {
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["ok"], true);
+    assert_eq!(
+        v["instance_id"],
+        fx.state
+            .db
+            .get_device(fx.device_id)
+            .unwrap()
+            .unwrap()
+            .instance_id
+    );
     assert!(v["wifilist"].is_array(), "{raw}");
     assert!(!v["wifilist"].as_array().unwrap().is_empty(), "{raw}");
     assert!(!raw.contains("mockpass123"), "wifi 密码泄漏: {raw}");
@@ -543,4 +552,95 @@ async fn batch_restart_missing_id_explicit_and_confirm_gate() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+}
+
+async fn replace_while_reading(fx: &Fixture, cmd: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while !fx.mock_received_cmd(cmd) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("device read started");
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE devices SET instance_id='replacement', lastSeen=0 WHERE id=?1",
+            [fx.device_id],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn wifi_delete_rejects_unbound_stale_and_midflight_replacements() {
+    let fx = fixture().await;
+    let uri = format!("/api/devices/{}/wifi/delete", fx.device_id);
+    let instance = fx
+        .state
+        .db
+        .get_device(fx.device_id)
+        .unwrap()
+        .unwrap()
+        .instance_id;
+    let body = serde_json::json!({"ssid":"mockwifi","confirm":true});
+    assert_eq!(fx.post(&uri, body.clone()).await.0, StatusCode::BAD_REQUEST);
+    let mut body = body;
+    body["expected_instance_id"] = serde_json::json!("stale");
+    assert_eq!(fx.post(&uri, body.clone()).await.0, StatusCode::CONFLICT);
+    assert!(fx.mock.requests_snapshot().is_empty());
+    body["expected_instance_id"] = serde_json::json!(instance);
+    fx.mock.set_delay_ms(120);
+    let ((status, _, _), ()) = tokio::join!(
+        fx.post(&uri, body),
+        replace_while_reading(&fx, "askwfstore")
+    );
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!fx.mock_received_cmd("delwf"));
+    assert_eq!(fx.mock.wifi_store.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn http_log_reads_refresh_only_successful_responses_for_same_instance() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    let clear = || {
+        fx.state
+            .db
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE devices SET lastSeen=0,last_seen_source='' WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+    };
+    let device = || fx.state.db.get_device(id).unwrap().unwrap();
+    for part in ["switch", "count", "0?kind=err", "1?kind=err"] {
+        clear();
+        let (status, v, raw) = fx.get(&format!("/api/devices/{id}/http-log/{part}")).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        if part == "1?kind=err" {
+            assert_eq!(v["no_record"], true);
+        }
+        assert!(device().last_seen > 0, "{part}");
+        assert_eq!(device().last_seen_source, "probe");
+    }
+    clear();
+    let uri = format!("/api/devices/{id}/http-log/count");
+    fx.mock.set_next_ctrl_response(
+        "askhttplogcnt",
+        serde_json::json!({"type":402,"subType":73,"code":200,"note":"failed"}),
+    );
+    assert_ne!(fx.get(&uri).await.0, StatusCode::OK);
+    assert_eq!(device().last_seen, 0);
+    fx.mock.requests.lock().unwrap().clear();
+    fx.mock.set_delay_ms(120);
+    let ((status, _, _), ()) =
+        tokio::join!(fx.get(&uri), replace_while_reading(&fx, "askhttplogcnt"));
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(device().last_seen, 0);
 }

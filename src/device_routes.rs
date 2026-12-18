@@ -609,12 +609,13 @@ async fn wifi_store(
     Ok(json_ok(json!({
         "ok": true,
         "deviceId": id,
+        "instance_id": dev.instance_id,
         "code": outcome.code,
         "wifilist": extract_wifi_list(&outcome.value),
     })))
 }
 
-/// POST /api/devices/{id}/wifi/delete {ssid, confirm:true} -> delwf
+/// POST /api/devices/{id}/wifi/delete {ssid, confirm:true, expected_instance_id} -> delwf
 /// 无 confirm 400 且不发请求。删当前热点可能失联，前端须强提示。
 async fn wifi_delete(
     State(state): State<Arc<AppState>>,
@@ -643,7 +644,11 @@ async fn wifi_delete(
         Some(_) => return Err(ApiError::bad_request("请求体格式错误")),
         None => return Err(ApiError::bad_request("ssid required")),
     };
+    let expected = required_instance(&body)?;
     let dev = get_device_or_404(&state, id)?;
+    if dev.instance_id != expected {
+        return Err(ApiError::new(StatusCode::CONFLICT, TARGET_CHANGED));
+    }
     let _guard = tokio::time::timeout(
         Duration::from_secs(5),
         crate::db::device_write_lock(id).lock_owned(),
@@ -665,6 +670,10 @@ async fn wifi_delete(
             .unwrap_or(false),
         Err(_) => false,
     };
+    // The baseline query awaits the device. Recheck the endpoint after that wait.
+    if !crate::comm_routes::same_target(&state, &dev) {
+        return Err(ApiError::new(StatusCode::CONFLICT, TARGET_CHANGED));
+    }
     match state
         .ctrl
         .call_typed(&dev.to_target(), "delwf", &[&ssid])
@@ -879,9 +888,9 @@ fn restart_response(id: i64, slot: Option<i64>, label: &str, r: &RestartResult) 
     (r.http_status, Json(body)).into_response()
 }
 
-const RESTART_TARGET_CHANGED: &str = "设备身份已变化，请刷新并重新确认";
+const TARGET_CHANGED: &str = "设备身份已变化，请刷新并重新确认";
 
-fn restart_expected_instance(body: &Value) -> ApiResult<&str> {
+fn required_instance(body: &Value) -> ApiResult<&str> {
     body.get("expected_instance_id")
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
@@ -940,10 +949,10 @@ async fn restart_one(
         );
         return Err(e);
     }
-    let expected = restart_expected_instance(&body)?;
+    let expected = required_instance(&body)?;
     let dev = get_device_or_404(&state, id)?;
     if dev.instance_id != expected {
-        return Err(ApiError::new(StatusCode::CONFLICT, RESTART_TARGET_CHANGED));
+        return Err(ApiError::new(StatusCode::CONFLICT, TARGET_CHANGED));
     }
     let r = restart_device(&state, &dev, "restart", &[]).await;
     audit(
@@ -986,10 +995,10 @@ async fn slot_restart_one(
         );
         return Err(e);
     }
-    let expected = restart_expected_instance(&body)?;
+    let expected = required_instance(&body)?;
     let dev = get_device_or_404(&state, id)?;
     if dev.instance_id != expected {
-        return Err(ApiError::new(StatusCode::CONFLICT, RESTART_TARGET_CHANGED));
+        return Err(ApiError::new(StatusCode::CONFLICT, TARGET_CHANGED));
     }
     if restart_explicit_slot(&body)? != slot {
         return Err(ApiError::bad_request(
@@ -1091,7 +1100,7 @@ async fn run_batch(
             }),
             Slot::Changed(id) => json!({
                 "id": id, "ip": "", "ok": false, "status": "failed",
-                "device_type": null, "code": null, "error": RESTART_TARGET_CHANGED
+                "device_type": null, "code": null, "error": TARGET_CHANGED
             }),
             Slot::Device(dev) => json!({
                 "id": dev.id, "ip": dev.ip, "ok": false, "status": "unknown"
@@ -1175,13 +1184,7 @@ async fn run_batch(
     for slot in &slots {
         match slot {
             Slot::Missing(id) => audit(&state, action, Some(*id), &client_ip, "failed: 设备不存在"),
-            Slot::Changed(id) => audit(
-                &state,
-                action,
-                Some(*id),
-                &client_ip,
-                RESTART_TARGET_CHANGED,
-            ),
+            Slot::Changed(id) => audit(&state, action, Some(*id), &client_ip, TARGET_CHANGED),
             Slot::Device(_) => {}
         }
     }
@@ -1426,6 +1429,7 @@ async fn http_log_switch(
     let dev = get_device_or_404(&state, id)?;
     match state.ctrl.call(&dev.to_target(), "askreqlog", &[]).await {
         Ok(outcome) => {
+            saved_for_device(state.db.touch_instance(&dev, now_ts(), "probe"))?;
             audit(&state, "http_log_switch_read", Some(id), &ip, "ok");
             Ok(json_ok(json!({
                 "ok": true,
@@ -1463,6 +1467,7 @@ async fn http_log_count(
         .await
     {
         Ok(outcome) => {
+            saved_for_device(state.db.touch_instance(&dev, now_ts(), "probe"))?;
             audit(&state, "http_log_count_read", Some(id), &ip, "ok");
             let count = match &outcome.value {
                 Value::String(s) => serde_json::from_str::<Value>(s.trim())
@@ -1523,6 +1528,7 @@ async fn http_log_entry(
         .await
     {
         Ok(outcome) => {
+            saved_for_device(state.db.touch_instance(&dev, now_ts(), "probe"))?;
             // v5.1.1（08）：日志末尾无记录不是网关错误。
             if outcome.no_record {
                 audit(

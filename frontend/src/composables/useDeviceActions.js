@@ -134,25 +134,33 @@ export function useDeviceActions() {
   }
 
   async function deleteDevice(device) {
+    const seq = _sessionSeq
+    const { id, instance_id: expected } = device
+    if (!expected?.trim()) {
+      setNotice('缺少设备身份，请刷新设备列表后重试。', 'warn')
+      return
+    }
     const ok = await dialogStore.confirm({
       title: '删除设备',
       message: `确认删除设备 ${displayName(device)}（${device.ip || ''}）？仅删除本系统记录，不影响设备本身。`,
       confirmText: '删除',
       danger: true
     })
-    if (!ok) return
-    await devicesStore.deleteOne(device)
+    if (!ok || seq !== _sessionSeq) return
+    if (devicesStore.devices.find(row => row.id === id)?.instance_id !== expected) {
+      setNotice('设备已变化，请刷新列表后重新确认。', 'warn')
+      return
+    }
+    await devicesStore.deleteOne(id, expected)
   }
 
   async function batchDeleteSelected() {
-    // 确认前快照：弹窗期间选择变化不影响执行集。
-    const ids = [...selectedIds.value]
-    if (!ids.length) {
-      setNotice('请先勾选设备', 'err')
-      return
-    }
-    if (ids.length > BATCH_MAX) {
-      setNotice(`单次批量删除最多 ${BATCH_MAX} 台，当前选择 ${ids.length} 台`, 'err')
+    const ids = _guardBatch('批量删除')
+    if (!ids) return
+    const seq = _sessionSeq
+    const expected = Object.fromEntries(ids.map(id => [id, devicesStore.selectedInstances[id]]))
+    if (ids.some(id => !expected[id]?.trim())) {
+      setNotice('缺少设备身份，请取消选择并重新勾选设备。', 'warn')
       return
     }
     const ok = await dialogStore.confirm({
@@ -161,8 +169,15 @@ export function useDeviceActions() {
       confirmText: '删除',
       danger: true
     })
-    if (!ok) return
-    await devicesStore.batchDeleteSelected(ids)
+    if (!ok || seq !== _sessionSeq) return
+    const changed = selectedIds.value.length !== ids.length ||
+      ids.some(id => devicesStore.selectedInstances[id] !== expected[id]) ||
+      devicesStore.devices.some(row => Object.hasOwn(expected, row.id) && row.instance_id !== expected[row.id])
+    if (changed) {
+      setNotice('设备或选择已变化，请重新勾选后确认。', 'warn')
+      return
+    }
+    await devicesStore.batchDeleteSelected(ids, expected)
   }
 
   function _guardBatch(label) {

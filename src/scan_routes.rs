@@ -1906,36 +1906,68 @@ async fn set_group(
     Ok(json_ok(json!({ "ok": true, "id": id, "group": group })))
 }
 
-/// 删除一台并返回其 ip；不存在返回 None。
-fn delete_one(state: &AppState, id: i64) -> ApiResult<Option<String>> {
-    let conn = db_lock(state)?;
-    let ip: Option<String> = conn
-        .query_row("SELECT ip FROM devices WHERE id=?1", params![id], |r| {
-            r.get(0)
-        })
-        .optional()
-        .map_err(|_| ApiError::internal("服务器内部错误"))?;
-    let Some(ip) = ip else {
-        return Ok(None);
-    };
-    let changed = conn
-        .execute("DELETE FROM devices WHERE id=?1", params![id])
-        .map_err(|_| ApiError::internal("服务器内部错误"))?;
-    Ok(if changed > 0 { Some(ip) } else { None })
+enum DeleteOutcome {
+    Deleted(String),
+    Missing,
+    Replaced,
 }
 
-/// DELETE /api/devices/{id}（原版 {ok:true}；不存在 404；补审计）
+fn expected_instance(value: Option<&str>) -> ApiResult<&str> {
+    value
+        .filter(|s| !s.is_empty() && s.trim() == *s && !has_control(s))
+        .ok_or_else(|| ApiError::bad_request("缺少有效设备标识，请刷新页面并重新选择"))
+}
+
+// 选择与确认之间可发生重扫。共用扫描/写入的设备锁，并把确认时的实例
+// 直接作为删除条件。冲突时不得返回替换后设备的 IP，也不能改删新实例。
+async fn delete_one(state: &AppState, id: i64, instance: &str) -> ApiResult<DeleteOutcome> {
+    let _guard = crate::db::device_write_lock(id).lock_owned().await;
+    let conn = db_lock(state)?;
+    let ip: Option<String> = conn
+        .query_row(
+            "DELETE FROM devices WHERE id=?1 AND instance_id=?2 RETURNING ip",
+            params![id, instance],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| ApiError::internal("服务器内部错误"))?;
+    if let Some(ip) = ip {
+        return Ok(DeleteOutcome::Deleted(ip));
+    }
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(|_| ApiError::internal("服务器内部错误"))?;
+    Ok(if exists {
+        DeleteOutcome::Replaced
+    } else {
+        DeleteOutcome::Missing
+    })
+}
+
+const DEVICE_REPLACED: &str = "设备身份已变化，未删除，请刷新并重新选择";
+
+/// DELETE /api/devices/{id}?expected_instance_id=...（不存在 404，已替换 409）
 async fn delete_device(
     State(state): State<Arc<AppState>>,
     addr: ClientIp,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> ApiResult<Response> {
     let id = parse_id(&id)?;
-    // P1-2：与配置写入/转发/扫描共用 per-device 锁，删除与
-    // 在途写入互斥（写入先完成，或删除先完成使写入复核失败）。
-    let _guard = crate::db::device_write_lock(id).lock_owned().await;
-    match delete_one(&state, id)? {
-        Some(ip) => {
+    let params = query_params(&uri);
+    let mut bindings = params
+        .iter()
+        .filter(|(key, _)| key == "expected_instance_id");
+    let expected = expected_instance(bindings.next().map(|(_, value)| value.as_str()))?;
+    if bindings.next().is_some() {
+        return Err(ApiError::bad_request("设备标识重复，请刷新页面并重新选择"));
+    }
+    match delete_one(&state, id, expected).await? {
+        DeleteOutcome::Deleted(ip) => {
             audit(
                 &state,
                 "device_delete",
@@ -1945,11 +1977,15 @@ async fn delete_device(
             );
             Ok(json_ok(json!({ "ok": true, "id": id, "deleted": 1 })))
         }
-        None => Err(ApiError::not_found("Device not found")),
+        DeleteOutcome::Missing => Err(ApiError::not_found("Device not found")),
+        DeleteOutcome::Replaced => {
+            audit(&state, "device_delete", Some(id), &addr.0, DEVICE_REPLACED);
+            Err(ApiError::new(StatusCode::CONFLICT, DEVICE_REPLACED))
+        }
     }
 }
 
-/// POST /api/devices/batch/delete {device_ids:[int], confirm:true}
+/// POST /api/devices/batch/delete {device_ids:[int], expected_instances:{id:instance}, confirm:true}
 /// v5.2.1 P1-1：必须带 confirm:true，无 confirm -> 400 零删除
 /// （前端 D 路同步传 confirm）。{ok,deleted,results}：顶层 ok
 /// 与 results 口径一致（全部成功才 true，全缺失/部分失败 false，
@@ -1991,13 +2027,25 @@ async fn batch_delete(
             "单次批量删除不得超过 {BATCH_DELETE_MAX} 台"
         )));
     }
-    let mut results: Vec<Value> = Vec::with_capacity(ids.len());
+    // 整批先校验绑定格式，避免后半段缺失标识时已有设备被删。
+    let expected = body
+        .get("expected_instances")
+        .and_then(Value::as_object)
+        .filter(|bindings| bindings.len() == ids.len())
+        .ok_or_else(|| ApiError::bad_request("设备标识不完整，请刷新页面并重新选择"))?;
+    let targets = ids
+        .into_iter()
+        .map(|id| {
+            let instance =
+                expected_instance(expected.get(&id.to_string()).and_then(Value::as_str))?;
+            Ok((id, instance))
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    let mut results: Vec<Value> = Vec::with_capacity(targets.len());
     let mut deleted: i64 = 0;
-    for id in ids {
-        // P1-2：逐台持共享 per-device 锁删除
-        let _guard = crate::db::device_write_lock(id).lock_owned().await;
-        match delete_one(&state, id)? {
-            Some(ip) => {
+    for (id, instance) in targets {
+        match delete_one(&state, id, instance).await? {
+            DeleteOutcome::Deleted(ip) => {
                 deleted += 1;
                 audit(
                     &state,
@@ -2008,16 +2056,21 @@ async fn batch_delete(
                 );
                 results.push(json!({ "id": id, "ip": ip, "ok": true }));
             }
-            None => {
+            failed => {
+                let error = if matches!(failed, DeleteOutcome::Missing) {
+                    "设备不存在"
+                } else {
+                    DEVICE_REPLACED
+                };
                 audit(
                     &state,
                     "device_batch_delete",
                     Some(id),
                     &addr.0,
-                    "failed: 设备不存在",
+                    &format!("failed: {error}"),
                 );
                 results.push(json!({
-                    "id": id, "ip": "", "ok": false, "error": "设备不存在"
+                    "id": id, "ip": "", "ok": false, "error": error
                 }));
             }
         }

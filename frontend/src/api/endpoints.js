@@ -141,18 +141,21 @@ export function setDeviceGroup(deviceId, group) {
   return api.post('/api/devices/' + encodeURIComponent(deviceId) + '/group', { group }, T_NORMAL)
 }
 
-export function deleteDeviceById(deviceId) {
-  return api.delete('/api/devices/' + encodeURIComponent(deviceId), T_NORMAL)
+export function deleteDeviceById(deviceId, expectedInstanceId) {
+  return api.delete('/api/devices/' + encodeURIComponent(deviceId), {
+    ...T_NORMAL,
+    params: { expected_instance_id: expectedInstanceId }
+  })
 }
 
 // 响应 {ok, deleted, results:[{id,ip,ok,error?}]}，缺失 id 显式失败。
 // v5.2.1 P1-1：调用方必须先经确认弹窗（useDeviceActions
 // batchDeleteSelected 快照确认集）；此处带 confirm:true，后端
 // 无 confirm 整批 400。
-export function batchDeleteDevices(deviceIds) {
+export function batchDeleteDevices(deviceIds, expectedInstances) {
   return api.post(
     '/api/devices/batch/delete',
-    withConfirm({ device_ids: deviceIds }),
+    withConfirm({ device_ids: deviceIds, expected_instances: expectedInstances }),
     T_BATCH
   )
 }
@@ -328,10 +331,10 @@ export function fetchWifiStore(deviceId) {
 }
 
 // 调用方必须先强确认（删当前热点会失联）；此处带 confirm:true。
-export function deleteWifi(deviceId, ssid) {
+export function deleteWifi(deviceId, ssid, expectedInstanceId) {
   return api.post(
     '/api/devices/' + encodeURIComponent(deviceId) + '/wifi/delete',
-    { ssid, confirm: true },
+    { ssid, confirm: true, expected_instance_id: expectedInstanceId },
     T_COMM
   )
 }

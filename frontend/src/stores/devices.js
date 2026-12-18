@@ -313,75 +313,76 @@ export const useDevicesStore = defineStore('devices', () => {
     }
   }
 
-  let _deleteBusy = false
-  async function deleteOne(device) {
+  // 只清理确认过且明确删除成功的实例。登出后旧响应不得清空新会话的选择。
+  let deleteSession = 0
+  let deleteBusy = false
+  async function deleteOne(id, expected) {
     const notice = useNoticeStore()
-    if (_deleteBusy) return false
-    _deleteBusy = true
-    loading.value = true
+    if (deleteBusy || !expected?.trim()) return false
+    const session = deleteSession
+    deleteBusy = true
     try {
-      _assertOk(await deleteDeviceById(device.id), '删除失败')
-      replaceSelection(selectedIds.value.filter(id => id !== device.id))
+      const response = await deleteDeviceById(id, expected)
+      if (session !== deleteSession) return false
+      const data = _assertOk(response, '删除失败')
+      if (data.ok !== true || data.id !== id || data.deleted !== 1) {
+        notice.set('未收到删除结果，请刷新列表核对。', 'warn')
+        return false
+      }
+      if (selectedInstances.value[id] === expected) {
+        replaceSelection(selectedIds.value.filter(item => item !== id))
+      }
       notice.set('已删除', 'ok')
       await refresh()
       return true
     } catch (e) {
-      notice.set(apiErrorText(e, '删除失败'), 'err')
+      if (session === deleteSession) notice.set(apiErrorText(e, '删除失败'), 'err')
       return false
     } finally {
-      _deleteBusy = false
-      loading.value = false
+      if (session === deleteSession) deleteBusy = false
     }
   }
 
-  // ids 为确认弹窗快照（确认集=执行集）；缺省用当前选择。
-  // 返回逐台 results（失败返回 null），供调用方保留明细。
-  let _batchDeleteBusy = false
-  async function batchDeleteSelected(ids) {
+  async function batchDeleteSelected(ids, expected) {
     const notice = useNoticeStore()
-    if (_batchDeleteBusy) return null
-    const targetIds = Array.from(new Set(ids && ids.length ? ids : selectedIds.value))
-    if (!targetIds.length) {
-      notice.set('请先勾选设备', 'err')
-      return null
-    }
-    if (targetIds.length > BATCH_MAX) {
-      notice.set(`单次批量删除最多 ${BATCH_MAX} 台，当前选择 ${targetIds.length} 台`, 'err')
-      return null
-    }
-    _batchDeleteBusy = true
-    loading.value = true
+    if (deleteBusy || !ids?.length || ids.length > BATCH_MAX || ids.some(id => !expected?.[id]?.trim())) return null
+    const session = deleteSession
+    deleteBusy = true
     try {
-      const response = await batchDeleteDevices(targetIds)
-      const data = (response && response.data) || {}
-      const results = Array.isArray(data.results) ? data.results : []
+      const response = await batchDeleteDevices(ids, expected)
+      if (session !== deleteSession) return null
+      const rows = response?.data?.results
+      const results = ids.map(id => {
+        const matches = Array.isArray(rows) ? rows.filter(row => row?.id === id) : []
+        return matches.length === 1 && typeof matches[0].ok === 'boolean'
+          ? matches[0] : { id, ok: false, error: '结果未确认，请刷新核对' }
+      })
       const deletedIds = new Set(results.filter(r => r.ok).map(r => r.id))
       const failed = results.filter(r => !r.ok)
-      // 只清已删台；失败台保留选择，方便核对/重试。
-      replaceSelection(selectedIds.value.filter(id => !deletedIds.has(id)))
-      const deleted = typeof data.deleted === 'number' ? data.deleted : deletedIds.size
+      replaceSelection(selectedIds.value.filter(id => !deletedIds.has(id) || selectedInstances.value[id] !== expected[id]))
+      const summary = `已删除 ${deletedIds.size}/${ids.length} 台`
       if (failed.length) {
         const detail = failed
           .map(r => `#${r.id}${r.ip ? ' ' + r.ip : ''} ${r.error || '删除失败'}`)
           .join('；')
-        notice.set(`删除完成：${deleted}/${targetIds.length}，失败 ${failed.length} 台：${detail}`, 'warn')
+        notice.set(`${summary}，失败或未确认 ${failed.length} 台：${detail}`, 'warn')
       } else {
-        notice.set(`删除完成：${deleted}/${targetIds.length}`, deleted ? 'ok' : 'warn')
+        notice.set(summary, 'ok')
       }
       await refresh()
       return results
     } catch (e) {
-      // 整批被拒/网络失败：选择保留，不假装已删。
-      notice.set(apiErrorText(e, '删除失败'), 'err')
+      if (session === deleteSession) notice.set(apiErrorText(e, '删除失败'), 'err')
       return null
     } finally {
-      _batchDeleteBusy = false
-      loading.value = false
+      if (session === deleteSession) deleteBusy = false
     }
   }
 
   // 会话失效/登出时清全部登录后数据（含 online/groups，修陈旧残留）。
   function reset() {
+    deleteSession++
+    deleteBusy = false
     _refreshSeq++
     if (_searchDebounce !== null) clearTimeout(_searchDebounce)
     _searchDebounce = null

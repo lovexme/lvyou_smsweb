@@ -715,12 +715,18 @@ async fn delete_and_batch_delete_missing_explicit() {
     let id2 = mk("192.168.1.32", "del2");
     let id3 = mk("192.168.1.33", "del3");
 
-    let (status, v, raw) = fx.delete(&format!("/api/devices/{id1}")).await;
+    let a = fx.state.db.get_device(id1).unwrap().unwrap().instance_id;
+    let b = fx.state.db.get_device(id2).unwrap().unwrap().instance_id;
+    let (status, v, raw) = fx
+        .delete(&format!("/api/devices/{id1}?expected_instance_id={a}"))
+        .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["ok"], true);
     assert!(fx.state.db.get_device(id1).unwrap().is_none());
     // 重复删除 404
-    let (status, v, _) = fx.delete(&format!("/api/devices/{id1}")).await;
+    let (status, v, _) = fx
+        .delete(&format!("/api/devices/{id1}?expected_instance_id={a}"))
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(v["detail"], "Device not found");
 
@@ -728,7 +734,7 @@ async fn delete_and_batch_delete_missing_explicit() {
     let (status, v, raw) = fx
         .post(
             "/api/devices/batch/delete",
-            serde_json::json!({"device_ids": [id2, 99999, id2], "confirm": true}),
+            serde_json::json!({"device_ids": [id2, 99999, id2], "expected_instances":{(id2.to_string()):b,"99999":"missing"}, "confirm": true}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
@@ -846,4 +852,116 @@ async fn unauthenticated_401_and_csrf_403() {
         fx.mock.requests_snapshot().is_empty(),
         "未登录/CSRF 失败不得触达设备"
     );
+}
+
+#[tokio::test]
+async fn delete_rechecks_instance_after_waiting_for_scan() {
+    let fx = fixture().await;
+    let id = fx.insert_device(NewDevice {
+        ip: "192.168.1.42".into(),
+        dev_id: "original".into(),
+        ..Default::default()
+    });
+    let old = fx.state.db.get_device(id).unwrap().unwrap().instance_id;
+    let url = format!("/api/devices/{id}?expected_instance_id={old}");
+    for invalid in [
+        format!("/api/devices/{id}"),
+        format!("/api/devices/{id}?expected_instance_id="),
+        format!("{url}&expected_instance_id=unexpected"),
+    ] {
+        assert_eq!(fx.delete(&invalid).await.0, StatusCode::BAD_REQUEST);
+    }
+    let scan = lvyou_smsweb_rust::db::device_write_lock(id)
+        .lock_owned()
+        .await;
+    let request = fx.delete(&url);
+    tokio::pin!(request);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), &mut request)
+            .await
+            .is_err(),
+        "必须等待同一设备的重扫结束"
+    );
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE devices SET instance_id='replacement',devId='new-unit' WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    drop(scan);
+    let (status, v, _) = request.await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(v["detail"].as_str().unwrap().contains("身份已变化"));
+    assert_eq!(
+        fx.state.db.get_device(id).unwrap().unwrap().dev_id,
+        "new-unit"
+    );
+}
+
+#[tokio::test]
+async fn batch_delete_requires_complete_snapshot_and_preserves_replacement() {
+    use serde_json::json;
+    let fx = fixture().await;
+    let insert = |ip: &str| {
+        fx.insert_device(NewDevice {
+            ip: ip.into(),
+            dev_id: ip.into(),
+            ..Default::default()
+        })
+    };
+    let one = insert("192.168.1.46");
+    let two = insert("192.168.1.47");
+    let a = fx.state.db.get_device(one).unwrap().unwrap().instance_id;
+    let b = fx.state.db.get_device(two).unwrap().unwrap().instance_id;
+    let endpoint = "/api/devices/batch/delete";
+    let body = json!({"device_ids":[one,two], "confirm":true});
+    assert_eq!(
+        fx.post(endpoint, body.clone()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for wrong in [
+        json!({(one.to_string()):a}),
+        json!({(one.to_string()):a, (two.to_string()):""}),
+        json!({(one.to_string()):a, (two.to_string()):false}),
+        json!({(one.to_string()):a, "99999":b}),
+        json!({(one.to_string()):a, (two.to_string()):b,"99999":b}),
+    ] {
+        let mut invalid = body.clone();
+        invalid["expected_instances"] = wrong;
+        assert_eq!(fx.post(endpoint, invalid).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert!(fx.state.db.get_device(one).unwrap().is_some());
+    assert!(fx.state.db.get_device(two).unwrap().is_some());
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE devices SET instance_id='replaced',devId='new-unit' WHERE id=?1",
+            [one],
+        )
+        .unwrap();
+    let mut valid = body;
+    valid["expected_instances"] = json!({(one.to_string()):a, (two.to_string()):b});
+    let (status, v, raw) = fx.post(endpoint, valid).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["deleted"], 1);
+    assert_eq!(v["results"][0]["ok"], false);
+    assert_eq!(v["results"][0]["ip"], "");
+    assert!(v["results"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("身份已变化"));
+    assert_eq!(v["results"][1]["ok"], true);
+    assert_eq!(
+        fx.state.db.get_device(one).unwrap().unwrap().dev_id,
+        "new-unit"
+    );
+    assert!(fx.state.db.get_device(two).unwrap().is_none());
 }

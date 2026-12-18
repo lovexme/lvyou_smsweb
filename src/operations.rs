@@ -11,7 +11,17 @@ use std::sync::Arc;
 const DAY: i64 = 86400;
 const ZONE: i64 = 8 * 3600;
 pub fn init(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
+    let tx = conn.unchecked_transaction()?;
+    // The legacy key was (device_id, ts). A registration can change without
+    // changing the row id. Preserve old samples without guessing their owner.
+    let old: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='fleet_history')
+           AND NOT EXISTS(SELECT 1 FROM pragma_table_info('fleet_history') WHERE name='instance_id')",
+        [], |r| r.get(0))?;
+    if old {
+        tx.execute_batch("ALTER TABLE fleet_history RENAME TO fleet_history_before_557;")?;
+    }
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS fleet_samples(
           ts INTEGER PRIMARY KEY, total INTEGER NOT NULL, online INTEGER NOT NULL,
           signal_sum INTEGER NOT NULL, signal_n INTEGER NOT NULL
@@ -19,11 +29,19 @@ pub fn init(conn: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS fleet_history(
            device_id INTEGER NOT NULL, ts INTEGER NOT NULL, online INTEGER NOT NULL,
            issues TEXT NOT NULL, signal INTEGER, change TEXT NOT NULL,
-           PRIMARY KEY(device_id,ts));
-         CREATE INDEX IF NOT EXISTS fleet_history_ts ON fleet_history(ts);
+           instance_id TEXT NOT NULL, PRIMARY KEY(device_id,instance_id,ts));
          CREATE INDEX IF NOT EXISTS ops_sent_created ON sms_sent(created_ts);
          CREATE INDEX IF NOT EXISTS ops_calls_started ON call_records(started_ts);",
-    )
+    )?;
+    if old {
+        tx.execute_batch(
+            "INSERT INTO fleet_history(device_id,ts,online,issues,signal,change,instance_id)
+             SELECT device_id,ts,online,issues,signal,change,'' FROM fleet_history_before_557;
+             DROP TABLE fleet_history_before_557;",
+        )?;
+    }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS fleet_history_ts ON fleet_history(ts)")?;
+    tx.commit()
 }
 
 #[derive(Default)]
@@ -93,7 +111,15 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
         let n = out.count - start_count;
         let signal = (n > 0).then(|| (out.signal - start_signal) / n);
         if !details {
-            record(db, id, now, online, &issues.join(" / "), signal)?;
+            record(
+                db,
+                id,
+                &r.get::<_, String>(8)?,
+                now,
+                online,
+                &issues.join(" / "),
+                signal,
+            )?;
         } else {
             out.devices
                 .push(json!({"id":id,"name":r.get::<_,String>(1)?,"online":online,
@@ -111,14 +137,15 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
 fn record(
     db: &Connection,
     id: i64,
+    instance: &str,
     now: i64,
     online: bool,
     issues: &str,
     signal: Option<i64>,
 ) -> Result<()> {
     use rusqlite::OptionalExtension;
-    let previous = db.prepare_cached("SELECT online, issues, signal FROM fleet_history WHERE device_id=?1 ORDER BY ts DESC LIMIT 1")?
-        .query_row([id], |r| Ok((r.get::<_,bool>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<i64>>(2)?))).optional()?;
+    let previous = db.prepare_cached("SELECT online, issues, signal FROM fleet_history WHERE device_id=?1 AND instance_id=?2 ORDER BY ts DESC LIMIT 1")?
+        .query_row(rusqlite::params![id,instance], |r| Ok((r.get::<_,bool>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<i64>>(2)?))).optional()?;
     let change = match previous {
         None => "首次采样",
         Some((was, _, _)) if was != online => {
@@ -138,21 +165,28 @@ fn record(
         Some((_, _, old)) if old != signal => "信号变化",
         _ => return Ok(()),
     };
-    db.prepare_cached("INSERT OR REPLACE INTO fleet_history(device_id,ts,online,issues,signal,change) VALUES(?1,?2,?3,?4,?5,?6)")?
-        .execute(rusqlite::params![id,now,online,issues,signal,change])?;
+    db.prepare_cached("INSERT OR REPLACE INTO fleet_history(device_id,ts,online,issues,signal,change,instance_id) VALUES(?1,?2,?3,?4,?5,?6,?7)")?
+        .execute(rusqlite::params![id,now,online,issues,signal,change,instance])?;
     Ok(())
 }
-fn history(db: &Connection, id: Option<i64>) -> Result<Vec<Value>> {
-    let filter = if id.is_some() {
-        "WHERE h.device_id=?1"
+fn history(db: &Connection, id: Option<i64>, archived: bool) -> Result<Vec<Value>> {
+    let filter = if archived {
+        "d.id IS NULL"
+    } else if id.is_some() {
+        "d.id IS NOT NULL AND h.device_id=?1"
     } else {
-        ""
+        "d.id IS NOT NULL"
     };
-    let sql = format!("SELECT h.device_id, h.ts, h.online, h.issues, h.signal, h.change
-        FROM fleet_history h JOIN devices d ON h.device_id=d.id {filter} ORDER BY h.ts DESC, h.device_id DESC LIMIT 100");
+    let sql = format!(
+        "SELECT h.device_id, h.ts, h.online, h.issues, h.signal, h.change, h.instance_id
+        FROM fleet_history h LEFT JOIN devices d ON h.device_id=d.id
+        AND h.instance_id<>'' AND h.instance_id=d.instance_id
+        WHERE {filter} ORDER BY h.ts DESC, h.device_id DESC LIMIT 100"
+    );
+    let id = if archived { None } else { id };
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(id), |r| Ok(json!({
-        "id":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,"online":r.get::<_,bool>(2)?,
+        "id":r.get::<_,i64>(0)?,"archived":archived,"instance_id":r.get::<_,String>(6)?,"ts":r.get::<_,i64>(1)?,"online":r.get::<_,bool>(2)?,
         "issues":r.get::<_,String>(3)?,"signal":r.get::<_,Option<i64>>(4)?,"change":r.get::<_,String>(5)?
     })))?;
     rows.collect()
@@ -256,6 +290,8 @@ fn status_only(db: &Connection, now: i64, window: i64) -> Result<Value> {
 pub struct HistoryQuery {
     #[serde(default)]
     status_only: bool,
+    #[serde(default)]
+    archived: bool,
     device_id: Option<i64>,
 }
 pub async fn overview(
@@ -272,7 +308,8 @@ pub async fn overview(
         }
         let mut data =
             summary(&db, now_ts(), st.config.heartbeat_window_secs).map_err(|_| err())?;
-        data["history"] = Value::Array(history(&db, query.device_id).map_err(|_| err())?);
+        data["history"] =
+            Value::Array(history(&db, query.device_id, query.archived).map_err(|_| err())?);
         Ok(Json(data))
     })
     .await
@@ -285,22 +322,48 @@ mod tests {
     #[test]
     fn tracks_changes_without_duplicate_reminders() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE devices(id INTEGER PRIMARY KEY);INSERT INTO devices VALUES(1),(2);CREATE TABLE sms_sent(created_ts);CREATE TABLE call_records(started_ts);").unwrap();
+        db.execute_batch("CREATE TABLE devices(id INTEGER PRIMARY KEY,instance_id);INSERT INTO devices VALUES(1,'A'),(2,'B');CREATE TABLE sms_sent(created_ts);CREATE TABLE call_records(started_ts);").unwrap();
         init(&db).unwrap();
-        record(&db, 1, 100, true, "", Some(80)).unwrap();
-        record(&db, 1, 400, true, "", Some(80)).unwrap();
-        record(&db, 1, 700, false, "离线", None).unwrap();
-        record(&db, 1, 1000, true, "信号弱", Some(12)).unwrap();
-        record(&db, 1, 1300, true, "", Some(60)).unwrap();
-        record(&db, 1, 1600, true, "", Some(90)).unwrap();
-        record(&db, 2, 1600, true, "", Some(70)).unwrap();
-        let h = history(&db, Some(1)).unwrap();
+        record(&db, 1, "A", 100, true, "", Some(80)).unwrap();
+        record(&db, 1, "A", 400, true, "", Some(80)).unwrap();
+        record(&db, 1, "A", 700, false, "离线", None).unwrap();
+        record(&db, 1, "A", 1000, true, "信号弱", Some(12)).unwrap();
+        record(&db, 1, "A", 1300, true, "", Some(60)).unwrap();
+        record(&db, 1, "A", 1600, true, "", Some(90)).unwrap();
+        record(&db, 2, "B", 1600, true, "", Some(70)).unwrap();
+        let h = history(&db, Some(1), false).unwrap();
         assert_eq!(h.len(), 5);
         assert_eq!(h[0]["change"], "信号变化");
         assert_eq!(h[1]["change"], "异常解除");
         assert_eq!(h[2]["change"], "恢复在线");
         assert_eq!(h[3]["change"], "设备离线");
-        assert_eq!(history(&db, None).unwrap().len(), 6);
+        assert_eq!(history(&db, None, false).unwrap().len(), 6);
+    }
+    #[test]
+    fn replacement_starts_a_new_timeline_and_legacy_rows_stay_archived() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE devices(id INTEGER PRIMARY KEY,instance_id TEXT);
+            INSERT INTO devices VALUES(1,'A');
+            CREATE TABLE sms_sent(created_ts);
+            CREATE TABLE call_records(started_ts);
+            CREATE TABLE fleet_history(device_id,ts,online,issues,signal,change,PRIMARY KEY(device_id,ts));
+            CREATE INDEX fleet_history_ts ON fleet_history(ts);
+            INSERT INTO fleet_history VALUES(1,90,0,'',NULL,'legacy');").unwrap();
+        init(&db).unwrap();
+        init(&db).unwrap();
+        assert!(history(&db, None, false).unwrap().is_empty());
+        record(&db, 1, "A", 100, false, "", None).unwrap();
+        db.execute("UPDATE devices SET instance_id='B'", [])
+            .unwrap();
+        assert!(history(&db, Some(1), false).unwrap().is_empty());
+        record(&db, 1, "B", 100, true, "", Some(60)).unwrap();
+        let active = history(&db, None, false).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0]["change"], "首次采样");
+        let archived = history(&db, None, true).unwrap();
+        assert_eq!(archived.len(), 2);
+        assert_eq!(archived[0]["instance_id"], "A");
+        assert_eq!(archived[1]["instance_id"], "");
     }
     #[test]
     fn aggregates_calendar_and_signals_without_filling_gaps() {

@@ -92,7 +92,8 @@ export const useOperationsStore = defineStore('operations', () => {
     const controller = new AbortController()
     request = controller
     busy.value = true
-    const params = detailed ? (deviceId.value ? { device_id: deviceId.value } : {}) : { status_only: true }
+    const detailParams = deviceId.value === -1 ? { archived: true } : (deviceId.value ? { device_id: deviceId.value } : {})
+    const params = detailed ? detailParams : { status_only: true }
     try {
       const { data } = await api.get('/api/operations', { params, signal: controller.signal })
       if (request !== controller) return

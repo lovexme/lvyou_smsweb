@@ -89,8 +89,8 @@ fn seed_sent(
     inbox_routes::ensure_tables(state).unwrap();
     exec(
         state,
-        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts)
-         VALUES(?1,?2,?3,?4,'测试内容',?5,'',?6,?6)",
+        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts,instance_id,dev_id_text)
+         SELECT ?1,?2,?3,?4,'测试内容',?5,'',?6,?6,instance_id,devId FROM devices WHERE id=?2",
         &[
             &request_key,
             &device_id,
@@ -110,11 +110,21 @@ fn sent_status(state: &AppState, request_key: &str) -> String {
     )
 }
 
-fn push_input(event_id: i64, msg_type: i64, device_id: Option<i64>, raw: Value) -> SmsPushInput {
+fn push_input(
+    state: &AppState,
+    event_id: i64,
+    msg_type: i64,
+    device_id: Option<i64>,
+    raw: Value,
+) -> SmsPushInput {
     SmsPushInput {
         event_id,
         msg_type,
         device_id,
+        instance_id: device_id
+            .and_then(|id| state.db.get_device(id).unwrap())
+            .map(|dev| dev.instance_id)
+            .unwrap_or_default(),
         dev_id_text: raw
             .get("devId")
             .and_then(|v| v.as_str())
@@ -185,7 +195,7 @@ fn apply_502_then_503_delivered_and_terminal_no_regress() {
         device_id: Some(dev),
         dev_id_text: "dev-v52-1".into(),
         dev_id: "dev-v52-1".into(),
-        instance_id: String::new(),
+        instance_id: state.db.get_device(dev).unwrap().unwrap().instance_id,
         summary: String::new(),
         slot: Some(1),
         peer: "+8613800138000".into(),
@@ -216,6 +226,7 @@ fn apply_502_then_503_delivered_and_terminal_no_regress() {
     apply_sms_push_input(
         &state,
         &push_input(
+            &state,
             102,
             503,
             Some(dev),
@@ -230,6 +241,7 @@ fn apply_502_then_503_delivered_and_terminal_no_regress() {
     apply_sms_push_input(
         &state,
         &push_input(
+            &state,
             103,
             502,
             Some(dev),
@@ -243,6 +255,7 @@ fn apply_502_then_503_delivered_and_terminal_no_regress() {
     apply_sms_push_input(
         &state,
         &push_input(
+            &state,
             104,
             503,
             Some(dev),
@@ -280,6 +293,7 @@ fn apply_request_key_priority_and_failed_terminal() {
     apply_sms_push_input(
         &state,
         &push_input(
+            &state,
             201,
             502,
             Some(dev),
@@ -294,6 +308,7 @@ fn apply_request_key_priority_and_failed_terminal() {
     apply_sms_push_input(
         &state,
         &push_input(
+            &state,
             202,
             503,
             Some(dev),
@@ -308,6 +323,7 @@ fn apply_request_key_priority_and_failed_terminal() {
     apply_sms_push_input(
         &state,
         &push_input(
+            &state,
             203,
             503,
             Some(dev),
@@ -320,6 +336,7 @@ fn apply_request_key_priority_and_failed_terminal() {
     apply_sms_push_input(
         &state,
         &push_input(
+            &state,
             204,
             502,
             Some(dev),
@@ -339,6 +356,7 @@ fn apply_request_key_priority_and_failed_terminal() {
     apply_sms_push_input(
         &state,
         &push_input(
+            &state,
             205,
             501,
             Some(dev),
@@ -357,6 +375,7 @@ async fn unmatched_visible_and_retry_matches_later() {
 
     // 无发送记录时 502 未关联登记，不丢
     let ev = push_input(
+        &state,
         301,
         502,
         Some(dev),
@@ -438,6 +457,7 @@ async fn inbox_search_pagination_read_and_retention() {
         &[&dev, &now],
     );
 
+    exec(&state, "UPDATE sms_inbox SET instance_id=(SELECT instance_id FROM devices WHERE id=?1) WHERE device_id=?1", &[&dev]);
     let app = inbox_app(state.clone());
     // 分页 + 未读数
     let (status, _, v) = send(
@@ -614,6 +634,23 @@ async fn comm_send_records_sent_and_replay_no_duplicate() {
         ),
         "验证码123456"
     );
+    let original = state.db.get_device(dev).unwrap().unwrap();
+    assert_eq!(
+        query_string(
+            &state,
+            "SELECT dev_id_text FROM sms_sent WHERE request_key='v52-req-1'",
+            &[]
+        ),
+        original.dev_id
+    );
+    assert_eq!(
+        query_string(
+            &state,
+            "SELECT instance_id FROM sms_sent WHERE request_key='v52-req-1'",
+            &[]
+        ),
+        original.instance_id
+    );
     // 审计不记内容
     let audit = state.db.list_audit(20).unwrap();
     assert!(
@@ -717,6 +754,7 @@ async fn sent_history_uses_lookup_lease_and_accepts_late_receipts() {
     apply_sms_push_input(
         &state,
         &push_input(
+            &state,
             509,
             502,
             Some(dev),
@@ -735,4 +773,163 @@ async fn sent_history_uses_lookup_lease_and_accepts_late_receipts() {
     )
     .await;
     assert_eq!(data["total"], 1, "{data}");
+}
+
+#[tokio::test]
+async fn replacement_keeps_previous_sms_separate_and_legacy_unbound() {
+    let state = make_state();
+    let id = insert_device(&state, "old-phone", "192.168.1.22", 80);
+    let original = state.db.get_device(id).unwrap().unwrap();
+    let now = now_ts();
+    seed_sent(&state, "old-first", id, 1, "10086", "accepted", now);
+    exec(&state, "INSERT INTO sms_inbox(device_id,dev_id_text,instance_id,peer,content,received_ts) SELECT id,devId,instance_id,'10086','before',?1 FROM devices", &[&now]);
+    exec(&state, "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,created_ts) VALUES ('old-unbound',?1,1,'10086','legacy','accepted',?2)", &[&id,&now]);
+    exec(
+        &state,
+        "UPDATE devices SET instance_id='new',devId='new-phone'",
+        &[],
+    );
+    assert_eq!(
+        state
+            .db
+            .find_device_for_push("old-phone", "192.168.1.22")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        state.db.find_device_for_push("", "192.168.1.22").unwrap(),
+        Some((id, "new".into()))
+    );
+    let app = inbox_app(state.clone());
+    let (_, _, v) = send(&app, Method::GET, "/api/sms/sent", None, None, None).await;
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["items"][0]["devId"], "");
+    assert_eq!(v["items"][0]["instance_id"], "");
+    assert_eq!(v["items"][1]["devId"], "old-phone");
+    assert_eq!(v["items"][1]["instance_id"], original.instance_id);
+    assert_eq!(v["items"][1]["current_instance"], false);
+    for path in ["/api/sms/sent", "/api/inbox"] {
+        let (_, _, v) = send(
+            &app,
+            Method::GET,
+            &format!("{path}?device_id={id}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(v["total"], 0, "{v}");
+    }
+    let (_, _, v) = send(
+        &app,
+        Method::POST,
+        "/api/inbox/read-all",
+        Some(json!({"device_id":id}).to_string()),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(v["updated"], 0);
+    let (_, _, v) = send(&app, Method::GET, "/api/inbox", None, None, None).await;
+    assert_eq!(v["unread_count"], 1);
+    assert_eq!(v["items"][0]["current_instance"], false);
+    for (event_id, tid) in [(100, "old-first"), (101, "old-unbound"), (102, "")] {
+        apply_sms_push_input(
+            &state,
+            &push_input(
+                &state,
+                event_id,
+                502,
+                Some(id),
+                json!({"slot":1,"tid":tid,"phNum":"10086","msgTs":now}),
+            ),
+        )
+        .unwrap();
+    }
+    assert_eq!(sent_status(&state, "old-first"), "accepted");
+    assert_eq!(sent_status(&state, "old-unbound"), "accepted");
+    seed_sent(&state, "new-first", id, 1, "10086", "accepted", now);
+    apply_sms_push_input(
+        &state,
+        &push_input(
+            &state,
+            103,
+            502,
+            Some(id),
+            json!({"slot":1,"phNum":"10086","msgTs":now}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(sent_status(&state, "new-first"), "sent");
+}
+
+#[tokio::test]
+async fn legacy_sms_upgrade_keeps_unbound_history_across_reopen() {
+    let state = make_state();
+    let dev = insert_device(&state, "new-registration", "192.168.1.55", 80);
+    let config = state.config.clone();
+    state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE sms_sent DROP COLUMN instance_id;
+         ALTER TABLE sms_sent DROP COLUMN dev_id_text;
+         ALTER TABLE sms_inbox DROP COLUMN instance_id;",
+        )
+        .unwrap();
+    exec(&state, "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status) VALUES ('legacy',?1,1,'10086','kept','accepted')", &[&dev]);
+    exec(&state, "INSERT INTO sms_inbox(device_id,dev_id_text,content) VALUES (?1,'old-registration','kept')", &[&dev]);
+    drop(state);
+    for _ in 0..2 {
+        let app = inbox_app(AppState::new(config.clone()).unwrap());
+        for (url, caption) in [("/api/inbox", "old-registration"), ("/api/sms/sent", "")] {
+            let (code, _, v) = send(&app, Method::GET, url, None, None, None).await;
+            assert_eq!(code, StatusCode::OK, "{v}");
+            let row = &v["items"][0];
+            assert_eq!(row["content"], "kept");
+            assert_eq!(row["devId"], caption);
+            assert_eq!(row["instance_id"], "");
+            assert_eq!(row["current_instance"], false);
+        }
+    }
+}
+
+#[tokio::test]
+async fn nullable_legacy_rows_do_not_hide_the_entire_page() {
+    let state = make_state();
+    exec(
+        &state,
+        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,updated_ts)
+        VALUES (NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),('good',1,2,'10086','kept','sent','',2)",
+        &[],
+    );
+    exec(
+        &state,
+        "INSERT INTO sms_inbox(peer,content,event_ts) VALUES(NULL,'old',NULL)",
+        &[],
+    );
+    let app = inbox_app(state);
+    let (code, _, page) = send(&app, Method::GET, "/api/sms/sent", None, None, None).await;
+    assert_eq!(code, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["items"][0]["content"], "kept");
+    let (code, _, unknown) = send(
+        &app,
+        Method::GET,
+        "/api/sms/sent?status=unknown",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(unknown["total"], 1);
+    let row = &unknown["items"][0];
+    assert!(row["slot"].is_null() && row["device_id"].is_null());
+    assert_eq!(row["status"], "unknown");
+    let (code, _, inbox) = send(&app, Method::GET, "/api/inbox", None, None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(inbox["items"][0]["content"], "old");
 }

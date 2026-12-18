@@ -118,8 +118,8 @@ impl Fixture {
         inbox_routes::ensure_tables(&self.state).unwrap();
         let conn = self.state.db.0.lock().unwrap();
         conn.execute(
-            "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts)
-             VALUES(?1,?2,?3,?4,'测试内容',?5,'',?6,?6)",
+            "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts,instance_id,dev_id_text)
+             SELECT ?1,?2,?3,?4,'测试内容',?5,'',?6,?6,instance_id,devId FROM devices WHERE id=?2",
             rusqlite::params![key, self.device_id, slot, phone, status, created_ts],
         )
         .unwrap();
@@ -676,4 +676,33 @@ async fn fuzzy_lookup_finds_ambiguity_beyond_first_hundred() {
         fx.query_i64("SELECT count(*) FROM sms_push_links WHERE sent_id IS NULL"),
         1
     );
+}
+
+#[tokio::test]
+async fn replacement_cannot_replay_old_receipt_into_reused_mr() {
+    let fx = fixture();
+    let now = now_ts();
+    let receipt = json!({"type":503,"devId":"mockdev521c","slot":1,"phNum":"10086","msgTs":now,"smsSendMr":17,"smsSt":0});
+    assert_eq!(fx.push_json(receipt).await.0, StatusCode::OK);
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE devices SET instance_id='new-instance',devId='replacement'",
+            [],
+        )
+        .unwrap();
+    fx.seed_sent("new-ack", 1, "10086", "accepted", now);
+    let ack = json!({"type":502,"devId":"replacement","slot":1,"phNum":"10086","msgTs":now,"smsSendMr":[17],"tid":"new-ack"});
+    assert_eq!(fx.push_json(ack).await.0, StatusCode::OK);
+    assert_eq!(fx.sent_status("new-ack"), "sent");
+    assert_eq!(
+        fx.query_i64("SELECT COUNT(*) FROM sms_push_links WHERE sent_id IS NULL"),
+        1
+    );
+    let new_receipt = json!({"type":503,"devId":"replacement","slot":1,"phNum":"10086","msgTs":now+1,"smsSendMr":17,"smsSt":0});
+    assert_eq!(fx.push_json(new_receipt).await.0, StatusCode::OK);
+    assert_eq!(fx.sent_status("new-ack"), "delivered");
 }

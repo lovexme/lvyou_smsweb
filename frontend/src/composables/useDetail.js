@@ -187,6 +187,10 @@ export function useDetail() {
     try {
       const data = _data(await fetchWifiStore(id), 'WiFi 列表拉取失败')
       if (seq !== detailSeq || !deviceDetail.value) return false
+      if (!data.instance_id || data.instance_id !== deviceDetail.value.device.instance_id) {
+        deviceDetail.value.wifi_error = '设备身份已变化，请重新打开设备详情。'
+        return false
+      }
       deviceDetail.value.wifilist = Array.isArray(data.wifilist) ? data.wifilist : []
       delete deviceDetail.value.wifi_error
       return true
@@ -210,6 +214,12 @@ export function useDetail() {
         deviceDetail.value.current_wifi ||
         (deviceDetail.value.device && deviceDetail.value.device.current_wifi)
     }
+    const seq = detailSeq
+    const expected = device.instance_id
+    if (!expected?.trim()) {
+      setNotice('缺少设备身份，请重新打开设备详情。', 'warn')
+      return
+    }
     const current = isCurrentWifi(item, device)
     const ok = await dialog.confirm({
       title: current ? '删除当前连接的 WiFi？' : '删除已存 WiFi？',
@@ -220,11 +230,14 @@ export function useDetail() {
       cancelText: '取消',
       danger: true
     })
-    if (!ok) return
-    const seq = detailSeq
+    if (!ok || seq !== detailSeq || busy.wifi) return
+    if (currentId() !== id || deviceDetail.value?.device?.instance_id !== expected) {
+      setNotice('设备已变化，请重新打开设备详情。', 'warn')
+      return
+    }
     busy.wifi = true
     try {
-      _data(await deleteWifi(id, ssid), '删除 WiFi 失败')
+      _data(await deleteWifi(id, ssid, expected), '删除 WiFi 失败')
     } catch (e) {
       if (seq === detailSeq) setNotice(errText(e, '删除 WiFi 失败'), 'err')
       if (seq === detailSeq) busy.wifi = false

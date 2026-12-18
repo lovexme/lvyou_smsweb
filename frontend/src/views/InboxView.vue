@@ -120,7 +120,9 @@
             </span>
           </template>
           <span class="msg-meta">
-            设备 {{ item.devId || item.device_id || '-' }} · 卡槽 {{ item.slot || '-' }}
+            <template v-if="item.instance_id">{{ item.current_instance ? '设备' : '历史设备' }} {{ item.devId || ('#' + item.device_id) }}</template>
+            <template v-else>{{ item.devId ? '上报标识 ' + item.devId + ' · ' : '' }}设备未绑定</template>
+            · 卡槽 {{ item.slot || '-' }}
             <template v-if="tab === 'sent' && item.detail"> · {{ item.detail }}</template>
             <template v-if="tab === 'sent' && item.updated_ts && item.updated_ts !== item.created_ts">
               · 更新 {{ formatTs(item.updated_ts) }}

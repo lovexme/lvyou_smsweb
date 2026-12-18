@@ -1122,16 +1122,16 @@ fn sms_sent_request_key(client_request_id: &Option<String>, fingerprint: &str) -
 fn sms_sent_insert_dispatched(
     state: &AppState,
     request_key: &str,
-    device_id: i64,
+    dev: &DeviceRecord,
     slot: i64,
     phone: &str,
     content: &str,
 ) -> bool {
     matches!(db_exec(
         state,
-        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts)
-         VALUES(?1,?2,?3,?4,?5,'dispatched','已下发设备，等待受理确认',?6,?6)",
-        &[&request_key,&device_id,&slot,&phone,&content,&now_ts()],
+        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts,instance_id,dev_id_text)
+         VALUES(?1,?2,?3,?4,?5,'dispatched','已下发设备，等待受理确认',?6,?6,?7,?8)",
+        &[&request_key,&dev.id,&slot,&phone,&content,&now_ts(),&dev.instance_id,&dev.dev_id],
     ), Ok(1))
 }
 
@@ -1422,7 +1422,7 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
     // v1.2 B 路：真正下发前落发送记录（dispatched）。限流/设备不存在
     // 等未下发拒绝不建行；幂等重放已在上方回放、不重复建行。
     let sent_request_key = sms_sent_request_key(&client_request_id, &claim.fingerprint);
-    if !sms_sent_insert_dispatched(&state, &sent_request_key, device_id, slot, &phone, &content) {
+    if !sms_sent_insert_dispatched(&state, &sent_request_key, &dev, slot, &phone, &content) {
         sms_release(&state, &claim);
         audit(
             &state,

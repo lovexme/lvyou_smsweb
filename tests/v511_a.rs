@@ -313,7 +313,12 @@ async fn rescan_same_device_keeps_instance_hardware_conflict_rotates() {
 
     // 硬件替换：删行后以另一 devId 占同 IP 登记，再扫到真机——
     // 旧行被另一硬件沿用，instance_id 必须轮换使旧预览失效。
-    let (status, _, raw) = fx.delete(&format!("/api/devices/{}", fx.device_id)).await;
+    let (status, _, raw) = fx
+        .delete(&format!(
+            "/api/devices/{}?expected_instance_id={}",
+            fx.device_id, after.instance_id
+        ))
+        .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     let squatter_id = fx
         .state

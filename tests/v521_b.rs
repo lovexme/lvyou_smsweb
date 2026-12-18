@@ -652,8 +652,9 @@ async fn wifi_delete_verified_only_on_known_shape_target_gone() {
     let fx = fixture().await;
     let id = fx.device_id();
     let uri = format!("/api/devices/{id}/wifi/delete");
+    let instance = fx.state.db.get_device(id).unwrap().unwrap().instance_id;
     let delete = |ssid: &str| {
-        let body = json!({"ssid": ssid, "confirm": true});
+        let body = json!({"ssid": ssid, "confirm": true, "expected_instance_id": instance});
         let app = fx.app.clone();
         let cookie = fx.cookie.clone();
         let csrf = fx.csrf.clone();

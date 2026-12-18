@@ -453,6 +453,7 @@ fn ensure_push_schema(conn: &Connection) -> Result<(), String> {
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              event_id INTEGER UNIQUE,
              device_id INTEGER,
+             instance_id TEXT DEFAULT '',
              dev_id_text TEXT DEFAULT '',
              slot INTEGER,
              peer TEXT DEFAULT '',
@@ -471,6 +472,8 @@ fn ensure_push_schema(conn: &Connection) -> Result<(), String> {
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              request_key TEXT UNIQUE,
              device_id INTEGER,
+             instance_id TEXT DEFAULT '',
+             dev_id_text TEXT DEFAULT '',
              slot INTEGER,
              phone TEXT DEFAULT '',
              content TEXT DEFAULT '',
@@ -488,6 +491,7 @@ fn ensure_push_schema(conn: &Connection) -> Result<(), String> {
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              call_key TEXT UNIQUE,
              device_id INTEGER,
+             instance_id TEXT DEFAULT '',
              dev_id_text TEXT DEFAULT '',
              direction TEXT DEFAULT '',
              slot INTEGER,
@@ -535,6 +539,7 @@ fn ensure_push_schema(conn: &Connection) -> Result<(), String> {
         &[
             ("event_id", "INTEGER"),
             ("device_id", "INTEGER"),
+            ("instance_id", "TEXT DEFAULT ''"),
             ("dev_id_text", "TEXT DEFAULT ''"),
             ("slot", "INTEGER"),
             ("peer", "TEXT DEFAULT ''"),
@@ -550,6 +555,8 @@ fn ensure_push_schema(conn: &Connection) -> Result<(), String> {
         &[
             ("request_key", "TEXT"),
             ("device_id", "INTEGER"),
+            ("instance_id", "TEXT DEFAULT ''"),
+            ("dev_id_text", "TEXT DEFAULT ''"),
             ("slot", "INTEGER"),
             ("phone", "TEXT DEFAULT ''"),
             ("content", "TEXT DEFAULT ''"),
@@ -566,6 +573,7 @@ fn ensure_push_schema(conn: &Connection) -> Result<(), String> {
         &[
             ("call_key", "TEXT"),
             ("device_id", "INTEGER"),
+            ("instance_id", "TEXT DEFAULT ''"),
             ("dev_id_text", "TEXT DEFAULT ''"),
             ("direction", "TEXT DEFAULT ''"),
             ("slot", "INTEGER"),
@@ -1186,6 +1194,7 @@ impl Db {
     /// 返回 None（调用方仍落库 device_id=NULL，不丢事件）。
     /// devId 命中但与来源 IP 不一致时仍认 devId（设备 DHCP 换
     /// IP 常见；鉴权已过 secret+私网双门，见 push.rs）。
+    /// 已上报未知硬件 ID 时，仅在登记未保存真实 ID 时才能按 IP 回退。
     pub fn find_device_for_push(
         &self,
         dev_id_text: &str,
@@ -1210,8 +1219,9 @@ impl Db {
         if !ip.is_empty() {
             return conn
                 .query_row(
-                    "SELECT id, COALESCE(instance_id,'') FROM devices WHERE ip=?1",
-                    params![ip],
+                    "SELECT id, COALESCE(instance_id,'') FROM devices WHERE ip=?1
+                     AND (?2='' OR TRIM(COALESCE(devId,''))='' OR devId=ip)",
+                    params![ip, dev],
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()
@@ -1240,8 +1250,9 @@ impl Db {
     ) -> Result<(i64, bool), String> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let scoped = Self::push_key(&tx, ev).map_err(|e| e.to_string())?;
         if ev.msg_type != Some(501) {
-            let (id, duplicate) = Self::insert_push_event(&tx, ev)?;
+            let (id, duplicate) = Self::insert_push_event(&tx, ev, scoped.as_deref())?;
             if !duplicate {
                 project(&tx, id)?;
             }
@@ -1250,8 +1261,8 @@ impl Db {
         }
         let expired_id: Option<i64> = tx
             .query_row(
-                "SELECT event_id FROM expired_sms_keys WHERE dedupe_key=?1 AND expires_ts>?2",
-                params![ev.dedupe_key, ev.received_ts],
+                "SELECT event_id FROM expired_sms_keys WHERE dedupe_key IN (?1,?3) AND expires_ts>?2 LIMIT 1",
+                params![scoped, ev.received_ts,ev.dedupe_key],
                 |r| r.get(0),
             )
             .optional()
@@ -1259,7 +1270,7 @@ impl Db {
         if let Some(id) = expired_id {
             return Ok((id, true));
         }
-        let (id, duplicate) = Self::insert_push_event(&tx, ev)?;
+        let (id, duplicate) = Self::insert_push_event(&tx, ev, scoped.as_deref())?;
         let cutoff = if retention_days > 0 {
             ev.received_ts
                 .saturating_sub(retention_days.saturating_mul(86_400))
@@ -1278,9 +1289,9 @@ impl Db {
         if needs_inbox {
             let n = tx
                 .execute(
-                    "INSERT INTO sms_inbox(event_id,device_id,dev_id_text,slot,peer,content,
+                    "INSERT INTO sms_inbox(event_id,device_id,dev_id_text,instance_id,slot,peer,content,
                          received_ts,event_ts,is_read)
-                     SELECT id,device_id,dev_id_text,slot,peer,?2,received_ts,event_ts,0
+                     SELECT id,device_id,dev_id_text,instance_id,slot,peer,?2,received_ts,event_ts,0
                      FROM push_events WHERE id=?1",
                     params![id, content],
                 )
@@ -1293,12 +1304,43 @@ impl Db {
         Ok((id, duplicate))
     }
 
-    fn insert_push_event(conn: &Connection, ev: &PushEventInsert) -> Result<(i64, bool), String> {
-        let dedupe: Option<&str> = if ev.dedupe_key.trim().is_empty() {
-            None
+    // Older hashes did not distinguish devices when devId was missing.
+    // Preserve exact retries without renaming keys or rewriting historical rows.
+    fn push_key(conn: &Connection, ev: &PushEventInsert) -> rusqlite::Result<Option<String>> {
+        use sha2::{Digest, Sha256};
+        let old = ev.dedupe_key.trim();
+        if old.is_empty() {
+            return Ok(None);
+        }
+        let same_legacy: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM push_events WHERE dedupe_key=?1 AND
+              ( (COALESCE(instance_id,'')<>'' AND instance_id=?2)
+                OR (COALESCE(instance_id,'')='' AND
+                    ((?3<>'' AND dev_id_text=?3) OR (?3='' AND source_ip=?4)))))",
+            params![old, ev.instance_id, ev.dev_id_text, ev.source_ip],
+            |r| r.get(0),
+        )?;
+        if same_legacy {
+            return Ok(Some(old.to_owned()));
+        }
+        let scope = if !ev.instance_id.is_empty() {
+            format!("instance:{}", ev.instance_id)
+        } else if !ev.dev_id_text.is_empty() {
+            format!("device:{}", ev.dev_id_text)
         } else {
-            Some(ev.dedupe_key.trim())
+            format!("source:{}", ev.source_ip)
         };
+        Ok(Some(format!(
+            "{old}|{:x}",
+            Sha256::digest(scope.as_bytes())
+        )))
+    }
+
+    fn insert_push_event(
+        conn: &Connection,
+        ev: &PushEventInsert,
+        dedupe: Option<&str>,
+    ) -> Result<(i64, bool), String> {
         let n = conn
             .execute(
                 "INSERT OR IGNORE INTO push_events(\

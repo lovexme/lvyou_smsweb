@@ -59,6 +59,7 @@ struct EvView {
     sub_type: Option<i64>,
     code: Option<i64>,
     device_id: Option<i64>,
+    instance_id: String,
     dev_id: String,
     slot: Option<i64>,
     peer: String,
@@ -75,6 +76,7 @@ impl EvView {
             sub_type: ev.sub_type,
             code: ev.code,
             device_id: ev.device_id,
+            instance_id: ev.instance_id.clone(),
             dev_id: ev.dev_id.trim().to_string(),
             slot: ev.slot,
             peer: ev.peer.trim().to_string(),
@@ -171,6 +173,7 @@ fn ensure_tables_conn(conn: &rusqlite::Connection) -> Result<(), String> {
          CREATE TABLE IF NOT EXISTS call_records (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              call_key TEXT NOT NULL UNIQUE,
+             instance_id TEXT NOT NULL DEFAULT '',
              device_id INTEGER,
              dev_id_text TEXT NOT NULL DEFAULT '',
              direction TEXT NOT NULL DEFAULT '',
@@ -298,7 +301,7 @@ fn find_call(
             "SELECT id,COALESCE(peer,''),COALESCE(state,''),\
              COALESCE(started_ts,0),COALESCE(answered_ts,0),COALESCE(ended_ts,0),started_estimated \
              FROM call_records \
-             WHERE direction=?1 \
+             WHERE direction=?1 AND COALESCE(instance_id,'')=?11 \
                AND ((?2 IS NOT NULL AND device_id=?2) \
                     OR ((?2 IS NULL OR device_id IS NULL) AND ?3<>'' AND dev_id_text=?3)) \
                AND (?4 IS NULL OR slot IS NULL OR slot=?4) \
@@ -325,6 +328,7 @@ fn find_call(
                 START_TOLERANCE_SECS,
                 ev.raw_i64(&["telStartTs", "tel_start_ts"]) > 0,
                 matches!(ev.msg_type, 601 | 620),
+                ev.instance_id,
             ],
             |r| {
                 Ok(CallRow {
@@ -435,7 +439,7 @@ fn apply_call_event(
             // call_key=device+slot+peer+时间窗锚点；无 peer 时
             // device+slot+direction+锚点（peer 后补不改 key）。
             let dev_key = match device_id {
-                Some(id) => format!("dev#{id}"),
+                Some(id) => format!("dev#{id}|instance:{}", ev.instance_id),
                 None => format!("devId:{dev_id_text}"),
             };
             // 估计起点可能在后续事件中校正，避免它占用下一通明确起点的键。
@@ -447,8 +451,8 @@ fn apply_call_event(
             conn.execute(
                 "INSERT INTO call_records(call_key,device_id,dev_id_text,direction,\
                  slot,peer,state,started_ts,answered_ts,ended_ts,duration_secs,\
-                 last_event_id,updated_ts,started_estimated) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) \
+                 last_event_id,updated_ts,started_estimated,instance_id) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) \
                  ON CONFLICT(call_key) DO UPDATE SET \
                  state=CASE WHEN excluded.state='ended' THEN 'ended' ELSE call_records.state END, \
                  peer=CASE WHEN call_records.peer='' THEN excluded.peer ELSE call_records.peer END, \
@@ -477,6 +481,7 @@ fn apply_call_event(
                     ev.id,
                     ts,
                     tel_start == 0,
+                    ev.instance_id,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -557,14 +562,14 @@ fn apply_ack_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(), Strin
         "SELECT id,COALESCE(state,''),COALESCE(answered_ts,0) FROM call_records \
          WHERE state NOT IN ('ended','failed'){direction_filter} \
            AND ((?1 IS NOT NULL AND device_id=?1) OR ((?1 IS NULL OR device_id IS NULL) AND ?2<>'' AND dev_id_text=?2)) \
-           AND (?5 IS NULL OR slot=?5) AND started_ts<=?3 \
+           AND COALESCE(instance_id,'')=?6 AND (?5 IS NULL OR slot=?5) AND started_ts<=?3 \
            AND ABS(COALESCE(updated_ts,0)-?3)<=?4 \
          LIMIT 2"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let mut rows = stmt
         .query_map(
-            rusqlite::params![device_id, dev_id_text, ts, ACK_WINDOW_SECS, ev.slot()],
+            rusqlite::params![device_id, dev_id_text, ts, ACK_WINDOW_SECS, ev.slot(), ev.instance_id],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -709,6 +714,7 @@ async fn list_events(
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if let Some(device_id) = q_i64(&q, "device_id") {
         where_sql.push_str(&format!(" AND {}=?", e("device_id", "INTEGER")));
+        where_sql.push_str(" AND instance_id<>'' AND instance_id=(SELECT d.instance_id FROM devices d WHERE d.id=push_events.device_id)");
         args.push(Box::new(device_id));
     }
     if let Some(t) = q_i64(&q, "type").or_else(|| q_i64(&q, "msg_type")) {
@@ -874,6 +880,7 @@ async fn list_calls(
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if let Some(device_id) = q_i64(&q, "device_id") {
         where_sql.push_str(" AND device_id=?");
+        where_sql.push_str(" AND instance_id<>'' AND instance_id=(SELECT d.instance_id FROM devices d WHERE d.id=call_records.device_id)");
         args.push(Box::new(device_id));
     }
     for key in ["direction", "state"] {
@@ -914,7 +921,7 @@ async fn list_calls(
     let offset = (page - 1) * page_size;
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT id,call_key,device_id,COALESCE(dev_id_text,''),\
+            "SELECT id,COALESCE(call_key,''),device_id,COALESCE(dev_id_text,''),\
              COALESCE(direction,''),slot,COALESCE(peer,''),COALESCE(state,''),\
              COALESCE(started_ts,0),COALESCE(answered_ts,0),COALESCE(ended_ts,0),\
              COALESCE(duration_secs,0),COALESCE(last_event_id,0),COALESCE(updated_ts,0) \

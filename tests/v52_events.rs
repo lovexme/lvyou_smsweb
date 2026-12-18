@@ -78,8 +78,8 @@ fn push(state: &AppState, mut ev: PushEvent) {
     let conn = state.db.0.lock().unwrap();
     conn.execute(
         "INSERT INTO push_events(msg_type,sub_type,code,device_id,dev_id_text,slot,peer,\
-         summary,parse_status,raw_json,event_ts,received_ts) \
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'ok',?9,?10,?11)",
+         summary,parse_status,raw_json,event_ts,received_ts,instance_id) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'ok',?9,?10,?11,?12)",
         rusqlite::params![
             ev.msg_type,
             ev.sub_type,
@@ -92,6 +92,7 @@ fn push(state: &AppState, mut ev: PushEvent) {
             ev.raw.to_string(),
             ev.event_ts,
             ev.received_ts,
+            ev.instance_id,
         ],
     )
     .unwrap();
@@ -492,7 +493,7 @@ async fn events_and_calls_api_filters_pagination_raw_gate() {
     let state = make_state();
     let id = insert_device(&state, "dev-api-1", "192.168.1.25");
     let other = insert_device(&state, "dev-api-2", "192.168.1.26");
-    push(
+    registered_push(
         &state,
         ev(
             601,
@@ -504,7 +505,7 @@ async fn events_and_calls_api_filters_pagination_raw_gate() {
         "devId":"dev-api-1","slot":1,"telStartTs":T0,"imsi":"46007337111234"}),
         ),
     );
-    push(
+    registered_push(
         &state,
         ev(
             603,
@@ -517,7 +518,7 @@ async fn events_and_calls_api_filters_pagination_raw_gate() {
         "telEndTs":T0+30}),
         ),
     );
-    push(
+    registered_push(
         &state,
         ev(
             204,
@@ -529,7 +530,7 @@ async fn events_and_calls_api_filters_pagination_raw_gate() {
         "devId":"dev-api-2","slot":1}),
         ),
     );
-    push(
+    registered_push(
         &state,
         ev(
             641,
@@ -593,6 +594,14 @@ async fn events_and_calls_api_filters_pagination_raw_gate() {
     assert_eq!(body["total"], 1);
     assert_eq!(body["items"][0]["duration_secs"], 0);
     assert_eq!(body["items"][0]["peer"], "13800001111");
+    rotate_registration(&state,id);
+    for route in ["events","calls"] {
+        let (status, page) = get_json(app.clone(),&format!("/api/{route}?device_id={id}")).await;
+        assert_eq!(status,StatusCode::OK);
+        assert_eq!(page["total"],0);
+        let (_, all) = get_json(app.clone(),&format!("/api/{route}")).await;
+        assert!(all["total"].as_i64().unwrap()>0);
+    }
     let (_, body) = get_json(app, "/api/calls?direction=outgoing").await;
     assert_eq!(body["total"], 0);
 }
@@ -936,18 +945,102 @@ fn upgrade_existing_calls_preserves_old_start_and_backfills_estimate_flag() {
         .0
         .lock()
         .unwrap()
-        .execute_batch("ALTER TABLE call_records DROP COLUMN started_estimated")
+        .execute_batch(
+            "ALTER TABLE call_records DROP COLUMN started_estimated;
+             ALTER TABLE call_records DROP COLUMN instance_id;",
+        )
         .unwrap();
     drop(state);
     let db = lvyou_smsweb_rust::db::Db::open(&db_path).unwrap();
-    let old: (i64, bool) =
+    let old: (i64, bool, String) =
         db.0.lock()
             .unwrap()
             .query_row(
-                "SELECT started_ts,started_estimated FROM call_records",
+                "SELECT started_ts,started_estimated,COALESCE(instance_id,'') FROM call_records",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-    assert_eq!(old, (T0, false));
+    // Without reliable historical identity, never assume today's registration.
+    assert_eq!(old, (T0, false, String::new()));
+}
+
+// Same numerical id, devId, endpoint, slot and peer. Only the registration
+// distinguishes the replacement from its predecessor.
+fn registered_push(state: &AppState, mut event: PushEvent) {
+    let dev = state
+        .db
+        .get_device(event.device_id.unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.dev_id, dev.dev_id);
+    assert!(!dev.instance_id.is_empty());
+    event.instance_id = dev.instance_id;
+    push(state, event);
+}
+
+fn rotate_registration(state: &AppState, id: i64) {
+    let changed = state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE devices SET instance_id='second-registration' WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+#[test]
+fn replacement_ack_cannot_end_prior_registration_call() {
+    let state = make_state();
+    let label = "dev-rotate-ack";
+    let id = insert_device(&state, label, "192.168.1.45");
+    let start = |ts| ev(620, id, label, 1, ts, json!({"telStartTs": ts}));
+    let hangup = |ts| {
+        let mut event = ev(402, id, label, 1, ts, json!({"subType": 24, "code": 0}));
+        event.sub_type = Some(24);
+        event.code = Some(0);
+        event
+    };
+    registered_push(&state, start(T0));
+    rotate_registration(&state, id);
+    registered_push(&state, hangup(T0 + 1));
+    assert_eq!(calls(&state)[0].1, "dialing");
+    registered_push(&state, start(T0 + 2));
+    registered_push(&state, hangup(T0 + 3));
+    let rows = calls(&state);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].1.as_str(), rows[1].1.as_str()),
+        ("dialing", "ended")
+    );
+}
+
+#[test]
+fn replacement_call_with_identical_start_and_slot_is_separate() {
+    let state = make_state();
+    let label = "dev-rotate-call";
+    let id = insert_device(&state, label, "192.168.1.46");
+    let event = |kind, ts| {
+        ev(
+            kind,
+            id,
+            label,
+            2,
+            ts,
+            json!({"telStartTs": T0, "phNum": "10086"}),
+        )
+    };
+    registered_push(&state, event(601, T0));
+    rotate_registration(&state, id);
+    registered_push(&state, event(601, T0));
+    registered_push(&state, event(602, T0 + 2));
+    registered_push(&state, event(603, T0 + 12));
+    let rows = calls(&state);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[0].1.as_str(), rows[0].3), ("ringing", 0));
+    assert_eq!((rows[1].1.as_str(), rows[1].3), ("ended", 10));
 }

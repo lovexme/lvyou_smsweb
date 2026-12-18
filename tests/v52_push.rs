@@ -583,20 +583,45 @@ fn legacy_db_upgrades_to_schema_v4() {
 #[tokio::test]
 async fn failed_call_projection_rolls_back_event_and_retry_projects_once() {
     let fx = fixture(Some(PUSH_SECRET)).await;
-    fx.state.db.0.lock().unwrap().execute_batch(
-        "CREATE TRIGGER transient_call_projection BEFORE INSERT ON call_records
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER transient_call_projection BEFORE INSERT ON call_records
          BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END;",
-    ).unwrap();
+        )
+        .unwrap();
     let body = r#"{"type":601,"devId":"mockdev00001","phNum":"5550101","slot":1}"#;
-    let send_call = || fx.push("/api/push/device", body, "192.168.1.10:12345", Some(PUSH_SECRET));
+    let send_call = || {
+        fx.push(
+            "/api/push/device",
+            body,
+            "192.168.1.10:12345",
+            Some(PUSH_SECRET),
+        )
+    };
     assert_eq!(send_call().await.0, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(fx.counts().0, 0);
-    fx.state.db.0.lock().unwrap().execute_batch("DROP TRIGGER transient_call_projection;").unwrap();
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER transient_call_projection;")
+        .unwrap();
     assert_eq!(send_call().await.0, StatusCode::OK);
     assert_eq!(send_call().await.0, StatusCode::OK);
     assert_eq!(fx.counts().0, 1);
-    let count: i64 = fx.state.db.0.lock().unwrap()
-        .query_row("SELECT COUNT(*) FROM call_records", [], |row| row.get(0)).unwrap();
+    let count: i64 = fx
+        .state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM call_records", [], |row| row.get(0))
+        .unwrap();
     assert_eq!(count, 1);
 }
 
@@ -604,20 +629,45 @@ async fn failed_call_projection_rolls_back_event_and_retry_projects_once() {
 async fn failed_sms_receipt_projection_rolls_back_event_and_retry_projects_once() {
     let fx = fixture(Some(PUSH_SECRET)).await;
     lvyou_smsweb_rust::inbox_routes::ensure_tables(&fx.state).unwrap();
-    fx.state.db.0.lock().unwrap().execute_batch(
-        "CREATE TRIGGER transient_receipt_projection BEFORE INSERT ON sms_push_links
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER transient_receipt_projection BEFORE INSERT ON sms_push_links
          BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END;",
-    ).unwrap();
+        )
+        .unwrap();
     let body = r#"{"type":503,"devId":"mockdev00001","phNum":"5550101","slot":1,"smsSt":0,"smsSendMr":11}"#;
-    let send_receipt = || fx.push("/api/push/device", body, "192.168.1.10:12345", Some(PUSH_SECRET));
+    let send_receipt = || {
+        fx.push(
+            "/api/push/device",
+            body,
+            "192.168.1.10:12345",
+            Some(PUSH_SECRET),
+        )
+    };
     assert_eq!(send_receipt().await.0, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(fx.counts().0, 0);
-    fx.state.db.0.lock().unwrap().execute_batch("DROP TRIGGER transient_receipt_projection;").unwrap();
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER transient_receipt_projection;")
+        .unwrap();
     assert_eq!(send_receipt().await.0, StatusCode::OK);
     assert_eq!(send_receipt().await.0, StatusCode::OK);
     assert_eq!(fx.counts().0, 1);
-    let count: i64 = fx.state.db.0.lock().unwrap()
-        .query_row("SELECT COUNT(*) FROM sms_push_links", [], |row| row.get(0)).unwrap();
+    let count: i64 = fx
+        .state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM sms_push_links", [], |row| row.get(0))
+        .unwrap();
     assert_eq!(count, 1);
 }
 
@@ -625,16 +675,89 @@ async fn failed_sms_receipt_projection_rolls_back_event_and_retry_projects_once(
 async fn sms_projection_propagates_ledger_read_errors_not_missing_rows() {
     let fx = fixture(Some(PUSH_SECRET)).await;
     lvyou_smsweb_rust::inbox_routes::ensure_tables(&fx.state).unwrap();
-    fx.state.db.0.lock().unwrap().execute(
-        "INSERT INTO sms_sent(request_key,device_id,slot,status)
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO sms_sent(request_key,device_id,slot,status)
          VALUES('synthetic-ledger',?1,1,CAST('bad storage type' AS BLOB))",
-        [fx.device_id],
-    ).unwrap();
+            [fx.device_id],
+        )
+        .unwrap();
     let body = r#"{"type":503,"devId":"mockdev00001","slot":1,"tid":"synthetic-ledger","smsSt":0}"#;
-    let resend = || fx.push("/api/push/device", body, "192.168.1.10:12345", Some(PUSH_SECRET));
+    let resend = || {
+        fx.push(
+            "/api/push/device",
+            body,
+            "192.168.1.10:12345",
+            Some(PUSH_SECRET),
+        )
+    };
     assert_eq!(resend().await.0, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(fx.counts().0, 0);
-    fx.state.db.0.lock().unwrap().execute("DELETE FROM sms_sent WHERE request_key='synthetic-ledger'", []).unwrap();
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM sms_sent WHERE request_key='synthetic-ledger'",
+            [],
+        )
+        .unwrap();
     assert_eq!(resend().await.0, StatusCode::OK);
     assert_eq!(fx.counts().0, 1);
+}
+
+#[tokio::test]
+async fn same_sms_from_two_sources_does_not_collapse_and_legacy_retries_stay_idempotent() {
+    let fx = fixture(Some(PUSH_SECRET)).await;
+    let body = r#"{"type":501,"slot":1,"phNum":"10086","smsBd":"notice","smsTs":1700000020}"#;
+    for (ip, duplicate) in [
+        ("192.168.1.21:12345", false),
+        ("192.168.1.21:12346", true),
+        ("192.168.1.22:12345", false),
+        ("192.168.1.22:12346", true),
+    ] {
+        let (http, v, raw) = fx
+            .push("/api/push/device", body, ip, Some(PUSH_SECRET))
+            .await;
+        assert_eq!(http, StatusCode::OK, "{raw}");
+        assert_eq!(v["duplicate"], duplicate, "{raw}");
+        if ip == "192.168.1.21:12345" {
+            fx.state.db.0.lock().unwrap().execute(
+                "UPDATE push_events SET dedupe_key=substr(dedupe_key,1,instr(dedupe_key,'|')-1)",[]).unwrap();
+        }
+    }
+    assert_eq!(fx.counts().1, 2);
+}
+
+#[tokio::test]
+async fn replacement_push_is_not_a_retry_of_the_old_instance() {
+    let fx = fixture(Some(PUSH_SECRET)).await;
+    let body = r#"{"type":501,"devId":"mockdev00001","slot":1,"phNum":"10086","smsBd":"notice","smsTs":1700000030}"#;
+    for i in 0..3 {
+        if i == 1 {
+            fx.state
+                .db
+                .0
+                .lock()
+                .unwrap()
+                .execute("UPDATE devices SET instance_id='replacement'", [])
+                .unwrap();
+        }
+        let (http, v, raw) = fx
+            .push(
+                "/api/push/device",
+                body,
+                "192.168.1.10:12345",
+                Some(PUSH_SECRET),
+            )
+            .await;
+        assert_eq!(http, StatusCode::OK, "{raw}");
+        assert_eq!(v["duplicate"], i == 2, "{raw}");
+    }
+    assert_eq!(fx.counts().1, 2);
 }

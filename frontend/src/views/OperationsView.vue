@@ -37,8 +37,8 @@ function viewDevice(item) {
   router.push({ path: '/dashboard', query: { deviceId: String(item.id) } })
 }
 const deviceNames=computed(()=>new Map((report.value?.devices || []).map(d=>[d.id,d.name])))
-const history=computed(()=>(report.value?.history||[]).filter(d=>!deviceId.value || deviceId.value===d.id))
-const points=computed(()=>deviceId.value ? history.value.slice(0,24).reverse() : [])
+const history=computed(()=>(report.value?.history||[]).filter(d=>deviceId.value===-1 ? d.archived : !deviceId.value || deviceId.value===d.id))
+const points=computed(()=>deviceId.value > 0 ? history.value.slice(0,24).reverse() : [])
 function openTimeline(id){
   deviceId.value=id
   router.push({path:'/operations',query:{tab:'timeline'}})
@@ -92,11 +92,13 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
         <section v-else-if="tab==='timeline'" class="ops-card">
           <div class="ops-head"><h2>状态变化</h2>
             <select class="filter-select" aria-label="筛选时间线设备" v-model="deviceId" style="max-width:100%">
-              <option :value="0">全部设备</option>
+              <option :value="0">当前全部设备</option>
+              <option :value="-1">历史设备及未绑定记录</option>
               <option v-for="d in report.devices" :key="d.id" :value="d.id">{{d.name}} · #{{d.id}}</option>
             </select>
           </div>
           <p>每 5 分钟采样，保留 31 天，显示最近 100 条变化。时间为采样时刻，间隔内的短暂变化可能未记录。选择设备可查看信号趋势。</p>
+          <p v-if="deviceId===-1">旧版本未记录设备实例的采样和已移除或被替换的设备记录仅在这里显示。</p>
           <template v-if="points.length">
             <p>最近 {{points.length}} 次变化时的正常卡槽平均信号，按时间从早到晚排列，灰色表示没有样本。</p>
             <div class="trend">
@@ -107,8 +109,8 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
             <div class="ops-head"><p>{{fmt(points[0].ts)}}</p><p>{{fmt(points.at(-1).ts)}}</p></div>
           </template>
           <p v-if="!history.length">{{busy?'正在加载…':'暂无记录，请等待采样。'}}</p>
-          <div v-for="d in history" class="ops-row" :key="d.id+'-'+d.ts">
-            <div><strong>{{deviceNames.get(d.id)}} · #{{ d.id }}</strong><p>{{fmt(d.ts)}}</p></div>
+          <div v-for="d in history" class="ops-row" :key="d.id+'-'+d.ts+'-'+d.instance_id">
+            <div><strong>{{d.archived ? (d.instance_id ? '历史设备' : '未绑定记录') : deviceNames.get(d.id)}} · #{{ d.id }}</strong><p>{{fmt(d.ts)}}</p></div>
             <div>{{d.change}} · {{d.online?'在线':'离线'}} · 信号 {{d.signal==null?'—':d.signal+'%'}}<p v-if="d.issues">{{d.issues}}</p></div>
           </div>
         </section>

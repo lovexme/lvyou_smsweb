@@ -1,3 +1,17 @@
+# 5.5.7 删除与历史查询
+
+本节优先于下方旧版对照表。登录和 CSRF 要求不变。删除前从设备列表或详情读取 `instance_id`，打开确认框时保存。收到设备变化提示后必须重新选择并确认，禁止自动改用新标识重试。
+
+| 接口 | 必填参数 | 结果 |
+|---|---|---|
+| `DELETE /api/devices/{id}` | 查询参数 `expected_instance_id`，仅传一次 | 标识缺失或重复返回 400，设备不存在返回 404，已替换返回 409 |
+| `POST /api/devices/batch/delete` | `{"device_ids":[12],"expected_instances":{"12":"确认时的实例标识"},"confirm":true}` | 标识映射缺失或不完整时整批拒绝。完整请求逐台校验，检查 `results` 中各台的 `ok` 和错误信息 |
+| `POST /api/devices/{id}/wifi/delete` | `{"ssid":"热点名称","expected_instance_id":"确认时的实例标识","confirm":true}` | 缺少标识返回 400，设备已替换返回 409。删除后仍需看 `verified` 和 `status` |
+
+- `GET /api/operations` 默认返回当前实例的时间线，`archived=true` 查询归档记录。归档包含旧版未绑定记录及已替换、已移除设备的记录。
+- 收件、发送、事件及通话列表按 `device_id` 筛选时仅返回当前实例。无筛选时保留历史记录。短信的 `instance_id` 和 `current_instance` 用于区分当前、历史及未绑定记录。
+- HTTP 日志开关、数量与明细读取成功会更新对应实例最近在线时间。读取失败或等待期间设备被替换不会刷新新设备。
+
 # 5.5.6 接口补充
 
 - 发送短信、拨号、挂机、单台 SIM 修改支持 `expected_instance_id`。批量 SIM 修改和 OTA 升级支持 `expected_instances`，键为设备 ID，值为登记实例标识。OTA 检查逐台返回 `instance_id`。网页发送这些参数，旧客户端可省略，建议更新客户端以保护用户确认到提交之间的设备变化。

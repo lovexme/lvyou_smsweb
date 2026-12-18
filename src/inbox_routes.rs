@@ -124,6 +124,7 @@ fn ensure_tables_conn(conn: &rusqlite::Connection) -> Result<(), String> {
              event_id INTEGER,
              device_id INTEGER,
              dev_id_text TEXT NOT NULL DEFAULT '',
+             instance_id TEXT DEFAULT '',
              slot INTEGER,
              peer TEXT NOT NULL DEFAULT '',
              content TEXT NOT NULL DEFAULT '',
@@ -138,6 +139,8 @@ fn ensure_tables_conn(conn: &rusqlite::Connection) -> Result<(), String> {
          CREATE TABLE IF NOT EXISTS sms_sent (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              request_key TEXT NOT NULL UNIQUE,
+             dev_id_text TEXT DEFAULT '',
+             instance_id TEXT DEFAULT '',
              device_id INTEGER NOT NULL,
              slot INTEGER NOT NULL DEFAULT 1,
              phone TEXT NOT NULL DEFAULT '',
@@ -213,9 +216,11 @@ pub fn record_sent(
         .0
         .lock()
         .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
-    conn.execute(
-        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)
+    let written = conn.execute(
+        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts,instance_id,dev_id_text)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,
+            COALESCE((SELECT instance_id FROM devices WHERE id=?2),''),
+            COALESCE((SELECT devId FROM devices WHERE id=?2),''))
          ON CONFLICT(request_key) DO UPDATE SET
              status=CASE
                  WHEN sms_sent.status IN ('delivered','failed') THEN sms_sent.status
@@ -223,10 +228,15 @@ pub fn record_sent(
                      THEN sms_sent.status
                  ELSE excluded.status END,
              detail=excluded.detail,
-             updated_ts=excluded.updated_ts",
+             updated_ts=excluded.updated_ts
+         WHERE sms_sent.device_id=excluded.device_id AND sms_sent.instance_id=excluded.instance_id
+           AND sms_sent.instance_id!=''",
         rusqlite::params![request_key, device_id, slot, phone, content, status, detail, now],
     )
     .map_err(|e| e.to_string())?;
+    if written != 1 {
+        return Err("发送记录设备身份不一致".into());
+    }
     Ok(())
 }
 
@@ -240,6 +250,7 @@ pub struct SmsPushInput {
     pub msg_type: i64,
     pub device_id: Option<i64>,
     pub dev_id_text: String,
+    pub instance_id: String,
     pub slot: Option<i64>,
     pub peer: String,
     pub event_ts: i64,
@@ -267,6 +278,7 @@ fn sms_push_input(ev: &crate::push::PushEvent) -> SmsPushInput {
             raw_i64(&raw, &["type", "msg_type", "msgType", "typeId"]).unwrap_or(0)
         },
         device_id: ev.device_id,
+        instance_id: ev.instance_id.clone(),
         dev_id_text: if ev.dev_id_text.is_empty() {
             raw_str(&raw, &["devId", "dev_id", "dev_id_text"]).unwrap_or_default()
         } else {
@@ -586,7 +598,7 @@ fn lookup_sent_by_mr(
         .prepare(
             "SELECT s.id,s.status,s.phone,s.slot,s.detail,m.mr
          FROM sms_sent s LEFT JOIN sms_sent_mr m ON s.id=m.sent_id AND m.mr=?2
-         WHERE s.device_id=?1 AND s.created_ts BETWEEN ?3 AND ?4
+         WHERE s.device_id=?1 AND s.instance_id=?5 AND ?5!='' AND s.created_ts BETWEEN ?3 AND ?4
          AND (m.mr IS NOT NULL OR (s.detail LIKE '%smsSendMr=%'
               AND NOT EXISTS (SELECT 1 FROM sms_sent_mr x WHERE x.sent_id=s.id)))",
         )
@@ -597,7 +609,8 @@ fn lookup_sent_by_mr(
                 device_id,
                 mr,
                 anchor - MATCH_WINDOW_SECS,
-                anchor + CLOCK_SKEW_SECS
+                anchor + CLOCK_SKEW_SECS,
+                input.instance_id
             ],
             |r| {
                 Ok((
@@ -705,24 +718,24 @@ fn match_by_request_key(
         for candidate in [k.clone(), format!("cid:{k}")] {
             let row = conn
                 .query_row(
-                    "SELECT id,device_id,status FROM sms_sent WHERE request_key=?1",
+                    "SELECT id,device_id,status,COALESCE(instance_id,'') FROM sms_sent WHERE request_key=?1",
                     rusqlite::params![candidate],
                     |r| {
-                        Ok(SentRow {
+                        Ok((SentRow {
                             id: r.get(0)?,
                             device_id: r.get(1)?,
                             status: r.get(2)?,
-                        })
+                        }, r.get::<_, String>(3)?))
                     },
                 )
                 .optional().map_err(|e| e.to_string())?;
-            if let Some(row) = row {
-                if let Some(d) = device_id {
-                    if d != row.device_id {
-                        // 键命中但设备不符：疑似复用/伪造，不关联。
-                        key_device_mismatch = true;
-                        continue;
-                    }
+            if let Some((row, sent_instance)) = row {
+                // A reused numeric ID or an unbound legacy row cannot identify hardware.
+                if device_id != Some(row.device_id) || sent_instance.is_empty()
+                    || sent_instance != input.instance_id
+                {
+                    key_device_mismatch = true;
+                    continue;
                 }
                 return Ok((Some(row), key_device_mismatch));
             }
@@ -745,7 +758,7 @@ fn fuzzy_candidates(
     let mut stmt = conn
         .prepare(
             "SELECT id,device_id,slot,phone,status FROM sms_sent \
-             WHERE device_id=?1 AND created_ts>=?2 AND created_ts<=?3 \
+             WHERE device_id=?1 AND instance_id=?4 AND ?4!='' AND created_ts>=?2 AND created_ts<=?3 \
              ORDER BY created_ts DESC, id DESC",
         )
         .map_err(|e| e.to_string())?;
@@ -754,7 +767,8 @@ fn fuzzy_candidates(
             rusqlite::params![
                 device_id,
                 anchor - MATCH_WINDOW_SECS,
-                anchor + CLOCK_SKEW_SECS
+                anchor + CLOCK_SKEW_SECS,
+                input.instance_id
             ],
             |r| {
                 Ok((
@@ -866,7 +880,7 @@ fn replay_receipts(
     }
     let mut q = conn
         .prepare_cached(
-            "SELECT l.event_id,l.slot,l.peer,l.event_ts,p.raw_json
+            "SELECT l.event_id,l.slot,l.peer,l.event_ts,p.raw_json,COALESCE(p.instance_id,'')
       FROM sms_push_links l JOIN push_events p ON p.id=l.event_id
       WHERE l.sent_id IS NULL AND l.device_id=?1 AND l.msg_type=503 AND p.msg_type=503
       AND l.updated_ts>=?2 ORDER BY l.event_id",
@@ -882,6 +896,7 @@ fn replay_receipts(
                 event_ts: r.get(3)?,
                 raw: serde_json::from_str(&raw).unwrap_or(Value::Null),
                 device_id: Some(device),
+                instance_id: r.get(5)?,
                 dev_id_text: String::new(),
                 msg_type: 503,
             })
@@ -1207,7 +1222,7 @@ async fn list_inbox(
     let mut conds: Vec<String> = Vec::new();
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if let Some(d) = device_id {
-        conds.push(format!("device_id=?{}", params.len() + 1));
+        conds.push("device_id=?1 AND instance_id=(SELECT NULLIF(instance_id,'') FROM devices WHERE id=?1)".into());
         params.push(Box::new(d));
     }
     if unread_only {
@@ -1239,7 +1254,8 @@ async fn list_inbox(
     // unread_count 按 device_id 口径（徽标语义），不受 q/unread 过滤影响。
     let unread_count: i64 = match device_id {
         Some(d) => conn.query_row(
-            "SELECT COUNT(*) FROM sms_inbox WHERE is_read=0 AND device_id=?1",
+            "SELECT COUNT(*) FROM sms_inbox WHERE is_read=0 AND device_id=?1
+             AND instance_id=(SELECT NULLIF(instance_id,'') FROM devices WHERE id=?1)",
             rusqlite::params![d],
             |r| r.get(0),
         ),
@@ -1252,7 +1268,9 @@ async fn list_inbox(
     let offset = (page - 1).saturating_mul(page_size);
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT id,device_id,dev_id_text,slot,peer,content,received_ts,event_ts,is_read \
+            "SELECT id,device_id,COALESCE(dev_id_text,''),slot,COALESCE(peer,''),COALESCE(content,''),
+                    COALESCE(received_ts,0),COALESCE(event_ts,0),COALESCE(is_read,0),COALESCE(instance_id,''),
+                    EXISTS (SELECT 1 FROM devices d WHERE d.id=sms_inbox.device_id AND d.instance_id=sms_inbox.instance_id) \
              FROM sms_inbox {where_sql} \
              ORDER BY received_ts DESC, id DESC LIMIT ?{} OFFSET ?{}",
             params.len() + 1,
@@ -1274,6 +1292,8 @@ async fn list_inbox(
                 "received_ts": r.get::<_, i64>(6)?,
                 "event_ts": r.get::<_, i64>(7)?,
                 "is_read": r.get::<_, i64>(8)? != 0,
+                "instance_id": r.get::<_, String>(9)?,
+                "current_instance": r.get::<_, bool>(10)?,
             }))
         })
         .map_err(|_| internal())?;
@@ -1303,7 +1323,8 @@ fn unread_count_now(state: &AppState, device_id: Option<i64>) -> i64 {
     };
     match device_id {
         Some(d) => conn.query_row(
-            "SELECT COUNT(*) FROM sms_inbox WHERE is_read=0 AND device_id=?1",
+            "SELECT COUNT(*) FROM sms_inbox WHERE is_read=0 AND device_id=?1
+             AND instance_id=(SELECT NULLIF(instance_id,'') FROM devices WHERE id=?1)",
             rusqlite::params![d],
             |r| r.get(0),
         ),
@@ -1355,7 +1376,8 @@ async fn mark_all_read(State(state): State<Arc<AppState>>, body: Bytes) -> ApiRe
         let conn = state.db.0.lock().map_err(|_| internal())?;
         match device_id {
             Some(d) => conn.execute(
-                "UPDATE sms_inbox SET is_read=1 WHERE is_read=0 AND device_id=?1",
+                "UPDATE sms_inbox SET is_read=1 WHERE is_read=0 AND device_id=?1
+             AND instance_id=(SELECT NULLIF(instance_id,'') FROM devices WHERE id=?1)",
                 rusqlite::params![d],
             ),
             None => conn.execute("UPDATE sms_inbox SET is_read=1 WHERE is_read=0", []),
@@ -1372,10 +1394,10 @@ async fn mark_all_read(State(state): State<Arc<AppState>>, body: Bytes) -> ApiRe
 // 仅读取时按 replay_only 的租约解释下发占位。列表、筛选、搜索、分页共用
 // 同一个截止时间，不改变台账，迟到的设备应答和推送仍能正常推进状态。
 const SENT_VIEW: &str =
-    "(SELECT id,request_key,device_id,slot,phone,content,status AS stored_status,
-    CASE WHEN status!='dispatched' THEN status
+    "(SELECT id,request_key,device_id,dev_id_text,instance_id,slot,phone,content,status AS stored_status,
+    CASE WHEN status IS NULL OR status='' THEN 'unknown' WHEN status!='dispatched' THEN status
          WHEN created_ts>=?1 THEN 'pending' ELSE 'unknown' END AS status,
-    CASE WHEN status!='dispatched' THEN detail
+    CASE WHEN status!='dispatched' OR status IS NULL THEN COALESCE(detail,'')
          WHEN created_ts>=?1 THEN '等待设备受理确认'
          ELSE '未在时限内获得确认，请先核对发送结果，避免重复发送' END AS detail,
     created_ts,updated_ts,last_event_id FROM sms_sent) s";
@@ -1402,7 +1424,7 @@ async fn list_sent(
     let cutoff = now_ts().saturating_sub(crate::comm_routes::sms_pending_lease_secs(&state));
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(cutoff)];
     if let Some(d) = device_id {
-        conds.push(format!("s.device_id=?{}", params.len() + 1));
+        conds.push("s.device_id=?2 AND s.instance_id=(SELECT NULLIF(instance_id,'') FROM devices WHERE id=?2)".into());
         params.push(Box::new(d));
     }
     // 用原始状态列缩小索引范围。旧版“已下发”筛选作为 pending 的别名。
@@ -1412,7 +1434,7 @@ async fn list_sent(
             conds.push("s.stored_status='dispatched' AND s.status='pending'".into())
         }
         STATUS_UNKNOWN => {
-            conds.push("s.stored_status IN ('dispatched','unknown') AND s.status='unknown'".into())
+            conds.push("(s.stored_status IS NULL OR s.stored_status IN ('','dispatched','unknown')) AND s.status='unknown'".into())
         }
         _ => {
             conds.push(format!("s.stored_status=?{}", params.len() + 1));
@@ -1445,9 +1467,10 @@ async fn list_sent(
     let offset = (page - 1).saturating_mul(page_size);
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT s.id,s.request_key,s.device_id,COALESCE(d.devId,''),s.slot,s.phone,\
-             s.content,s.status,s.detail,COALESCE(s.created_ts,0),s.updated_ts,s.last_event_id \
-             FROM {SENT_VIEW} LEFT JOIN devices d ON d.id=s.device_id {where_sql} \
+            "SELECT s.id,COALESCE(s.request_key,''),s.device_id,COALESCE(s.dev_id_text,''),s.slot,COALESCE(s.phone,''),\
+             COALESCE(s.content,''),s.status,s.detail,COALESCE(s.created_ts,0),COALESCE(s.updated_ts,0),s.last_event_id,COALESCE(s.instance_id,''),
+                 EXISTS (SELECT 1 FROM devices d WHERE d.id=s.device_id AND d.instance_id=s.instance_id) \
+             FROM {SENT_VIEW} {where_sql} \
              ORDER BY s.created_ts DESC, s.id DESC LIMIT ?{} OFFSET ?{}",
             params.len() + 1,
             params.len() + 2
@@ -1461,9 +1484,9 @@ async fn list_sent(
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "request_key": r.get::<_, String>(1)?,
-                "device_id": r.get::<_, i64>(2)?,
+                "device_id": r.get::<_, Option<i64>>(2)?,
                 "devId": r.get::<_, String>(3)?,
-                "slot": r.get::<_, i64>(4)?,
+                "slot": r.get::<_, Option<i64>>(4)?,
                 "phone": r.get::<_, String>(5)?,
                 "content": r.get::<_, String>(6)?,
                 "status": r.get::<_, String>(7)?,
@@ -1471,6 +1494,8 @@ async fn list_sent(
                 "created_ts": r.get::<_, i64>(9)?,
                 "updated_ts": r.get::<_, i64>(10)?,
                 "last_event_id": r.get::<_, Option<i64>>(11)?,
+                "instance_id": r.get::<_, String>(12)?,
+                "current_instance": r.get::<_, bool>(13)?,
             }))
         })
         .map_err(|_| internal())?;
@@ -1486,7 +1511,9 @@ async fn list_sent(
     let (unmatched_count, unmatched_events) = {
         let count: i64 = match device_id {
             Some(d) => conn.query_row(
-                "SELECT COUNT(*) FROM sms_push_links WHERE sent_id IS NULL AND device_id=?1",
+                "SELECT COUNT(*) FROM sms_push_links WHERE sent_id IS NULL AND device_id=?1
+                  AND event_id IN (SELECT id FROM push_events WHERE device_id=?1
+                    AND instance_id=(SELECT NULLIF(instance_id,'') FROM devices WHERE id=?1))",
                 rusqlite::params![d],
                 |r| r.get(0),
             ),
@@ -1501,7 +1528,9 @@ async fn list_sent(
             .prepare(
                 "SELECT event_id,msg_type,device_id,slot,peer,event_ts,detail \
                  FROM sms_push_links WHERE sent_id IS NULL \
-                 AND (?1 IS NULL OR device_id=?1) \
+                 AND (?1 IS NULL OR (device_id=?1 AND event_id IN (
+                    SELECT id FROM push_events WHERE device_id=?1
+                      AND instance_id=(SELECT NULLIF(instance_id,'') FROM devices WHERE id=?1)))) \
                  ORDER BY event_ts DESC, event_id DESC LIMIT 20",
             )
             .map_err(|_| internal())?;

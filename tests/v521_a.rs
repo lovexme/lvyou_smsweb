@@ -458,7 +458,12 @@ async fn p0_1_replaced_same_id_409_zero_write() {
     assert_eq!(v["previews"][0]["changed"], json!(true), "{v}");
 
     // 删 A，同 id 登记 B（同默认配置、不同硬件身份）
-    let (s, _, raw) = fx.delete(&format!("/api/devices/{id}")).await;
+    let instance = fx.state.db.get_device(id).unwrap().unwrap().instance_id;
+    let (s, _, raw) = fx
+        .delete(&format!(
+            "/api/devices/{id}?expected_instance_id={instance}"
+        ))
+        .await;
     assert_eq!(s, StatusCode::OK, "{raw}");
     let fake_b = spawn_fake(SAMPLE).await;
     fx.insert_explicit(id, &fake_b, "127.0.0.1", "devB", "bb:bb:bb:bb:bb:02");
@@ -654,8 +659,12 @@ async fn p1_1_confirm_gates_and_p1_8_delete_ok_semantics() {
     assert_eq!(v["results"][0]["status"], json!("ok"), "{raw}");
 
     // 批量删除无 confirm -> 400 且设备还在
+    let instance = fx.state.db.get_device(id).unwrap().unwrap().instance_id;
     let (s, _, raw) = fx
-        .post("/api/devices/batch/delete", json!({"device_ids": [id]}))
+        .post(
+            "/api/devices/batch/delete",
+            json!({"device_ids": [id],"expected_instances":{(id.to_string()):instance}}),
+        )
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{raw}");
     assert!(fx.state.db.get_device(id).unwrap().is_some());
@@ -664,7 +673,7 @@ async fn p1_1_confirm_gates_and_p1_8_delete_ok_semantics() {
     let (s, v, raw) = fx
         .post(
             "/api/devices/batch/delete",
-            json!({"device_ids": [9001, 9002], "confirm": true}),
+            json!({"device_ids": [9001, 9002],"expected_instances":{"9001":"old1","9002":"old2"}, "confirm": true}),
         )
         .await;
     assert_eq!(s, StatusCode::OK, "{raw}");
@@ -675,7 +684,7 @@ async fn p1_1_confirm_gates_and_p1_8_delete_ok_semantics() {
     let (s, v, raw) = fx
         .post(
             "/api/devices/batch/delete",
-            json!({"device_ids": [id], "confirm": true}),
+            json!({"device_ids": [id],"expected_instances":{(id.to_string()):instance}, "confirm": true}),
         )
         .await;
     assert_eq!(s, StatusCode::OK, "{raw}");
