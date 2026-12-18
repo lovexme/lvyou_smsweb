@@ -120,7 +120,7 @@ const hasMore = computed(() => pages.value > page.value)
 
 function optionOf(n) {
   return {
-    value: [n.deviceId, n.slot, n.number].join('|'),
+    value: [n.deviceId, n.slot, n.number, n.instance_id].join('|'),
     label:
       n.number + ' (' + (n.operator || '未知') + ' · ' + (n.ip || n.deviceName || '') +
       ' SIM' + n.slot + ')'

@@ -32,6 +32,7 @@ const sim2Input = ref('')
 const simResults = ref([])
 const simBusy = ref(false)
 const _simIds = ref([])
+let simInstances = null
 
 const showForwardModal = ref(false)
 const forwardUrlInput = ref('')
@@ -54,7 +55,7 @@ export function resetDeviceActionsSession() {
   sim2Input.value = ''
   simResults.value = []
   simBusy.value = false
-  _simIds.value = []
+  _simIds.value = []; simInstances = null
   showForwardModal.value = false
   forwardUrlInput.value = ''
   notifyUrlInput.value = ''
@@ -365,6 +366,11 @@ export function useDeviceActions() {
   function openSimModal() {
     const ids = _guardBatch('批量 SIM 配置')
     if (!ids) return
+    if (ids.some(id => !devicesStore.selectedInstances[id])) {
+      setNotice('缺少设备身份，请取消选择并重新勾选设备。', 'warn')
+      return
+    }
+    simInstances = Object.fromEntries(ids.map(id => [id, devicesStore.selectedInstances[id]]))
     _simIds.value = ids
     simResults.value = []
     showSimModal.value = true
@@ -374,12 +380,13 @@ export function useDeviceActions() {
     if (simBusy.value) return
     showSimModal.value = false
     simResults.value = []
-    _simIds.value = []
+    _simIds.value = []; simInstances = null
   }
 
   async function applySimBatch() {
     if (simBusy.value) return
     const ids = [..._simIds.value]
+    const expected = simInstances
     if (!ids.length) {
       setNotice('请先勾选设备', 'err')
       return
@@ -399,12 +406,12 @@ export function useDeviceActions() {
         confirmText: '清空',
         danger: true
       })
-      if (!ok) return
+      if (!ok || expected !== simInstances || simBusy.value) return
     }
     simBusy.value = true
     const seq = _sessionSeq
     try {
-      const resp = await batchSimDevices(ids, sim1, sim2)
+      const resp = await batchSimDevices({ device_ids: ids, sim1, sim2, expected_instances: expected })
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
       const results = Array.isArray(data.results) ? data.results : []

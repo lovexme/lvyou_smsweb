@@ -22,7 +22,7 @@
 //!   已读，未读短信永不自动删。
 //!
 //! ## 状态机（sms_sent.status）
-//! dispatched（已下发设备）→ accepted（设备受理 success=true）→
+//! dispatched（下发前已登记；查询时租约内为 pending，过期为 unknown）→ accepted（设备受理 success=true）→
 //! sent（502 已提交运营商）→ delivered（503 smsSt=0）/ failed。
 //! unknown = 下发结果无法确认（超时/应答异常），后续 502/503 可推进。
 //! 终态 delivered/failed 不被旧事件回退：delivered 不回 sent/failed；
@@ -82,7 +82,8 @@ pub const STATUS_SENT: &str = "sent";
 pub const STATUS_DELIVERED: &str = "delivered";
 pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_UNKNOWN: &str = "unknown";
-const ALL_STATUSES: [&str; 6] = [
+const ALL_STATUSES: [&str; 7] = [
+    "pending",
     STATUS_DISPATCHED,
     STATUS_ACCEPTED,
     STATUS_SENT,
@@ -1252,7 +1253,7 @@ async fn list_inbox(
     }
     .map_err(|_| internal())?;
 
-    let offset = (page - 1) * page_size;
+    let offset = (page - 1).saturating_mul(page_size);
     let mut stmt = conn
         .prepare(&format!(
             "SELECT id,device_id,dev_id_text,slot,peer,content,received_ts,event_ts,is_read \
@@ -1372,6 +1373,17 @@ async fn mark_all_read(State(state): State<Arc<AppState>>, body: Bytes) -> ApiRe
     })))
 }
 
+// 仅读取时按 replay_only 的租约解释下发占位。列表、筛选、搜索、分页共用
+// 同一个截止时间，不改变台账，迟到的设备应答和推送仍能正常推进状态。
+const SENT_VIEW: &str =
+    "(SELECT id,request_key,device_id,slot,phone,content,status AS stored_status,
+    CASE WHEN status!='dispatched' THEN status
+         WHEN created_ts>=?1 THEN 'pending' ELSE 'unknown' END AS status,
+    CASE WHEN status!='dispatched' THEN detail
+         WHEN created_ts>=?1 THEN '等待设备受理确认'
+         ELSE '未在时限内获得确认，请先核对发送结果，避免重复发送' END AS detail,
+    created_ts,updated_ts,last_event_id FROM sms_sent) s";
+
 /// GET /api/sms/sent?page&page_size&q&device_id&status
 /// -> {items,total,page,page_size,pages,unmatched_count,unmatched_events}
 async fn list_sent(
@@ -1391,14 +1403,25 @@ async fn list_sent(
     let keyword = q.get("q").map(|v| v.trim().to_string()).unwrap_or_default();
 
     let mut conds: Vec<String> = Vec::new();
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    let cutoff = now_ts().saturating_sub(crate::comm_routes::sms_pending_lease_secs(&state));
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(cutoff)];
     if let Some(d) = device_id {
         conds.push(format!("s.device_id=?{}", params.len() + 1));
         params.push(Box::new(d));
     }
-    if !status.is_empty() {
-        conds.push(format!("s.status=?{}", params.len() + 1));
-        params.push(Box::new(status));
+    // 用原始状态列缩小索引范围。旧版“已下发”筛选作为 pending 的别名。
+    match status.as_str() {
+        "" => {}
+        STATUS_DISPATCHED | "pending" => {
+            conds.push("s.stored_status='dispatched' AND s.status='pending'".into())
+        }
+        STATUS_UNKNOWN => {
+            conds.push("s.stored_status IN ('dispatched','unknown') AND s.status='unknown'".into())
+        }
+        _ => {
+            conds.push(format!("s.stored_status=?{}", params.len() + 1));
+            params.push(Box::new(status));
+        }
     }
     if !keyword.is_empty() {
         let i = params.len() + 1;
@@ -1418,17 +1441,17 @@ async fn list_sent(
     let conn = state.db.0.lock().map_err(|_| internal())?;
     let total: i64 = conn
         .query_row(
-            &format!("SELECT COUNT(*) FROM sms_sent s {where_sql}"),
+            &format!("SELECT COUNT(*) FROM {SENT_VIEW} {where_sql}"),
             param_refs.as_slice(),
             |r| r.get(0),
         )
         .map_err(|_| internal())?;
-    let offset = (page - 1) * page_size;
+    let offset = (page - 1).saturating_mul(page_size);
     let mut stmt = conn
         .prepare(&format!(
             "SELECT s.id,s.request_key,s.device_id,COALESCE(d.devId,''),s.slot,s.phone,\
-             s.content,s.status,s.detail,s.created_ts,s.updated_ts,s.last_event_id \
-             FROM sms_sent s LEFT JOIN devices d ON d.id=s.device_id {where_sql} \
+             s.content,s.status,s.detail,COALESCE(s.created_ts,0),s.updated_ts,s.last_event_id \
+             FROM {SENT_VIEW} LEFT JOIN devices d ON d.id=s.device_id {where_sql} \
              ORDER BY s.created_ts DESC, s.id DESC LIMIT ?{} OFFSET ?{}",
             params.len() + 1,
             params.len() + 2

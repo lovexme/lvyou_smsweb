@@ -42,7 +42,7 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
         "SELECT id, COALESCE(NULLIF(alias,''),NULLIF(devId,''),ip,''),
          CAST(COALESCE(lastSeen,0) AS INTEGER), COALESCE(sim1_status,''),COALESCE(sim2_status,''),
          CAST(COALESCE(sim1signal,0) AS INTEGER), CAST(COALESCE(sim2signal,0) AS INTEGER),
-         COALESCE(identity_unconfirmed,0) FROM devices ORDER BY id",
+         COALESCE(identity_unconfirmed,0),COALESCE(instance_id,'') FROM devices ORDER BY id",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -96,7 +96,8 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
             record(db, id, now, online, &issues.join(" / "), signal)?;
         } else {
             out.devices
-                .push(json!({"id":id,"name":r.get::<_,String>(1)?,"online":online}));
+                .push(json!({"id":id,"name":r.get::<_,String>(1)?,"online":online,
+                    "instance_id":r.get::<_,String>(8)?}));
         }
         if details && !issues.is_empty() {
             out.warnings
@@ -232,8 +233,29 @@ fn summary(db: &Connection, now: i64, window: i64) -> Result<Value> {
     )
 }
 
+// Global reminders need only one read of device state, never a seven-day
+// aggregation, a history query, a database write or a network probe.
+fn status_only(db: &Connection, now: i64, window: i64) -> Result<Value> {
+    let mut stmt = db.prepare(
+        "SELECT id, COALESCE(NULLIF(alias,''),NULLIF(devId,''),ip,''),
+         CAST(COALESCE(lastSeen,0) AS INTEGER),COALESCE(instance_id,'') FROM devices ORDER BY id",
+    )?;
+    let devices = stmt
+        .query_map([], |r| {
+            let online = derived_status_with_window(r.get(2)?, now, window) == "online";
+            Ok(
+                json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"online":online,
+                "instance_id":r.get::<_,String>(3)?}),
+            )
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({"ok":true,"ts":now,"devices":devices}))
+}
+
 #[derive(serde::Deserialize)]
 pub struct HistoryQuery {
+    #[serde(default)]
+    status_only: bool,
     device_id: Option<i64>,
 }
 pub async fn overview(
@@ -243,6 +265,11 @@ pub async fn overview(
     let err = || ApiError::internal("运维数据读取失败");
     tokio::task::spawn_blocking(move || {
         let db = st.db.0.lock().map_err(|_| err())?;
+        if query.status_only {
+            return status_only(&db, now_ts(), st.config.heartbeat_window_secs)
+                .map(Json)
+                .map_err(|_| err());
+        }
         let mut data =
             summary(&db, now_ts(), st.config.heartbeat_window_secs).map_err(|_| err())?;
         data["history"] = Value::Array(history(&db, query.device_id).map_err(|_| err())?);
@@ -278,15 +305,19 @@ mod tests {
     #[test]
     fn aggregates_calendar_and_signals_without_filling_gaps() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE devices(id,alias,devId,ip,lastSeen,sim1_status,sim2_status,sim1signal,sim2signal,identity_unconfirmed);
+        db.execute_batch("CREATE TABLE devices(id,alias,devId,ip,lastSeen,sim1_status,sim2_status,sim1signal,sim2signal,identity_unconfirmed,instance_id);
         CREATE TABLE sms_sent(created_ts,status); CREATE TABLE sms_inbox(received_ts,is_read); CREATE TABLE ops_expired_incoming(day INTEGER PRIMARY KEY,total);
         CREATE TABLE call_records(started_ts);
-        INSERT INTO devices VALUES(1,'A','','',864000,'OK','NOSIM',70,0,0),(2,'B','','',863699,'OK','',10,0,0);
+        INSERT INTO devices VALUES(1,'A','','',864000,'OK','NOSIM',70,0,0,'A1'),(2,'B','','',863699,'OK','',10,0,0,'B1');
         INSERT INTO sms_sent VALUES(835200,'failed'),(835199,'delivered');
         INSERT INTO sms_inbox VALUES(864000,0);INSERT INTO call_records VALUES(863998);").unwrap();
         init(&db).unwrap();
         sample(&db, 864000, 300).unwrap();
         let x = summary(&db, 864000, 300).unwrap();
+        let compact = status_only(&db, 864000, 300).unwrap();
+        assert_eq!(compact["devices"], x["devices"]);
+        assert_eq!(compact["devices"][0]["instance_id"], "A1");
+        assert!(compact.get("history").is_none() && compact.get("days").is_none());
         assert_eq!(x["online"], 1);
         assert_eq!(x["warnings"].as_array().unwrap().len(), 2);
         let days = &x["days"];
@@ -298,7 +329,7 @@ mod tests {
         assert_eq!(days[5]["delivered"], 1);
         assert!(days[5]["online"].is_null());
 
-        db.execute_batch("INSERT INTO devices VALUES(3,'C','','',864000,'OK','OK',0,NULL,0)")
+        db.execute_batch("INSERT INTO devices VALUES(3,'C','','',864000,'OK','OK',0,NULL,0,'C1')")
             .unwrap();
         let stats = fleet(&db, 864000, 300, true).unwrap();
         assert_eq!(
@@ -310,12 +341,15 @@ mod tests {
             ),
             (2, 1, 70, 2)
         );
-        db.execute_batch("INSERT INTO devices VALUES(4,'D','','',864000,'OK','OK',100,-70,0)")
+        db.execute_batch("INSERT INTO devices VALUES(4,'D','','',864000,'OK','OK',100,-70,0,'D1')")
             .unwrap();
         let stats = fleet(&db, 864000, 300, true).unwrap();
         assert_eq!((stats.online, stats.count, stats.signal), (3, 2, 170));
         sample(&db, 864000, 300).unwrap();
-        assert_eq!(summary(&db, 864000, 300).unwrap()["days"][6]["signal"], 85.0);
+        assert_eq!(
+            summary(&db, 864000, 300).unwrap()["days"][6]["signal"],
+            85.0
+        );
 
         db.execute_batch("INSERT INTO sms_inbox VALUES(691200,1),(691200,0),(86400,1)")
             .unwrap();

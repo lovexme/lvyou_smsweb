@@ -995,8 +995,185 @@ async fn sms_lookup_marks_expired_dispatch_unknown_without_any_send() {
             .0
             .lock()
             .unwrap()
-            .query_row("SELECT status FROM sms_sent WHERE request_key=?1", [key], |row| row.get(0))
+            .query_row(
+                "SELECT status FROM sms_sent WHERE request_key=?1",
+                [key],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(persisted, stored, "a lookup must not mutate the ledger");
     }
+}
+
+#[tokio::test]
+async fn expired_sms_lookup_agrees_with_history() {
+    let fx = fixture_n(0).await;
+    fx.state.db.0.lock().unwrap().execute("INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,created_ts,updated_ts) VALUES ('expired',7,1,'10086','fixture','dispatched',?1,?1)",[now_ts()-3600]).unwrap();
+    let (_,v,_)=fx.post("/api/sms/send-direct",json!({"deviceId":7,"slot":1,"phone":"10086","content":"fixture","client_request_id":"expired","replay_only":true})).await;
+    let (_, _, raw) = send(
+        &fx.app,
+        req(Method::GET, "/api/sms/sent", None, Some(&fx.cookie), None),
+    )
+    .await;
+    let list: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["status"], "unknown");
+    assert_eq!(v["status"], list["items"][0]["status"]);
+}
+#[tokio::test]
+async fn replacement_ignores_old_probe() {
+    let fx = fixture_n(1).await;
+    fx.mock().set_delay_ms(200);
+    let t = tokio::spawn(lvyou_smsweb_rust::probe::probe_round(fx.state.clone()));
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while !fx
+            .mock()
+            .requests_snapshot()
+            .iter()
+            .any(|r| !r.path.is_empty())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!t.is_finished());
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE devices SET instance_id='replacement',ip='127.0.0.2',lastSeen=0",
+            [],
+        )
+        .unwrap();
+    assert_eq!(t.await.unwrap(), (0, 1));
+    assert_eq!(
+        fx.state
+            .db
+            .get_device(fx.device_id())
+            .unwrap()
+            .unwrap()
+            .last_seen,
+        0
+    );
+}
+#[tokio::test]
+async fn replacement_during_precheck_stops_ota() {
+    let fx = fixture_n(1).await;
+    fx.mock().delay_next_endpoint("chkNewVer", 600);
+    let t=fx.spawn_post("/api/devices/batch/ota/upgrade",json!({"device_ids":[fx.device_id()],"confirm":true,"expected_versions":{(fx.device_id().to_string()):"1.1.0"}}));
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while !fx
+            .mock()
+            .requests_snapshot()
+            .iter()
+            .any(|r| r.path == "/ota")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!t.is_finished());
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE devices SET instance_id='replacement',ip='127.0.0.2',lastSeen=0",
+            [],
+        )
+        .unwrap();
+    let (_, v, raw) = t.await.unwrap();
+    assert_eq!(v["results"][0]["upgrade_triggered"], false, "{raw}");
+    assert!(!fx
+        .mock()
+        .requests_snapshot()
+        .iter()
+        .any(|r| r.query.contains("updOtaOnline")));
+}
+#[tokio::test]
+async fn replacement_during_sim_readback_preserves_new_number() {
+    let fx = fixture_n(1).await;
+    fx.mock().delay_next_endpoint("getHtmlData_index", 500);
+    let t = fx.spawn_post(
+        &format!("/api/devices/{}/sim", fx.device_id()),
+        json!({"sim1":"13700137001","sim2":"13600136001","confirm":true}),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while !fx
+            .mock()
+            .requests_snapshot()
+            .iter()
+            .any(|r| r.query.contains("getHtmlData_index"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!t.is_finished());
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE devices SET instance_id='replacement',sim1number='new-card',ip='127.0.0.2'",
+            [],
+        )
+        .unwrap();
+    let (_, v, raw) = t.await.unwrap();
+    assert_ne!(v["ok"], true, "{raw}");
+    assert_eq!(
+        fx.state
+            .db
+            .get_device(fx.device_id())
+            .unwrap()
+            .unwrap()
+            .sim1number,
+        "new-card"
+    );
+}
+#[tokio::test]
+async fn successful_ota_check_updates_last_seen() {
+    let fx = fixture_n(1).await;
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute("UPDATE devices SET lastSeen=0", [])
+        .unwrap();
+    let (_, v, _) = fx
+        .post(
+            "/api/devices/batch/ota/check",
+            json!({"device_ids":[fx.device_id()]}),
+        )
+        .await;
+    assert_eq!(v["results"][0]["ok"], true);
+    assert!(
+        fx.state
+            .db
+            .get_device(fx.device_id())
+            .unwrap()
+            .unwrap()
+            .last_seen
+            > 0
+    );
+}
+
+#[tokio::test]
+async fn stale_hangup_does_not_contact_replacement() {
+    let fx = fixture_n(1).await;
+    let (code, _, _) = fx
+        .post(
+            "/api/tel/hangup",
+            json!({"deviceId":fx.device_id(),"slot":1,"expected_instance_id":"stale"}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(fx.mock().requests_snapshot().is_empty());
 }

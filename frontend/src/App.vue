@@ -1,5 +1,8 @@
 <script setup>
-import { onMounted, watch } from 'vue'
+import { onMounted, onUnmounted, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { useOperationsStore } from './stores/operations'
+import { registerSessionReset } from './utils/sessionReset'
 import { storeToRefs } from 'pinia'
 import NoticeBar from './components/NoticeBar.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
@@ -20,8 +23,26 @@ watch(status, next => {
   if (next === 'guest') closeDetailModal()
 })
 
+const route = useRoute()
+const ops = useOperationsStore()
+const unregister = registerSessionReset(ops.reset)
+watch([
+  () => status.value === 'authed' && route.meta.requiresAuth ? authStore.username : null,
+  () => route.name === 'Operations'
+], ([user, full]) => ops.activate(user, full), { immediate: true })
+
+let timer
+function resume() { if (!document.hidden) ops.poll() }
 onMounted(() => {
   loadTheme()
+  timer = setInterval(ops.poll, 20000)
+  document.addEventListener('visibilitychange', resume)
+})
+onUnmounted(() => {
+  clearInterval(timer)
+  document.removeEventListener('visibilitychange', resume)
+  unregister()
+  ops.reset()
 })
 </script>
 

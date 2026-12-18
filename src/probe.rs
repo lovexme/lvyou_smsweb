@@ -1,27 +1,13 @@
-//! 后台定时探活（v5.4.1）。
+//! 后台探活与在线状态。
 //!
-//! 背景：Rust 版在线状态由 `lastSeen` 派生（`devices::derived_status_with_window`，
-//! 窗口 = `BMHEARTBEATWINDOWSECS`，默认 2700 秒 = 45 分钟），而 `lastSeen` 只在
-//! 用户主动操作（ping/stat/readcard/扫描）成功时更新。设备是被动 HTTP 服务，
-//! 不会自己上报；未启用推送接收（`BMPUSHSECRET`）时，超过窗口后所有设备都会
-//! 显示离线。
+//! 在线状态由最近一次确认通信的时间和在线窗口派生（默认 45 分钟）。
+//! 未启用推送心跳时，后台按设置主动 ping（默认 40 分钟，0 为关闭）。
+//! 常规轮次不重叠，每轮最多同时探测 16 台，成功后按设备实例和地址更新
+//! lastSeen。失败只记入轮次统计，不延长在线时间，也不写逐台审计。
 //!
-//! 原 Python 版没有离线判定（`status` 只在扫描成功时写 "online"，永不复位），
-//! 所以从不出现误判，但也无法反映真实离线。
-//!
-//! 本模块补上后台探活：每 `BMPROBEINTERVALSECS`（默认 2400 = 40 分钟，0=关闭）
-//! 轮询一遍全部设备，对每台调 `ping`，成功即 `touch_with_source(.., "probe")`。
-//! 失败不写库（保持原 `lastSeen` 不动），让派生判定自然过渡到 offline。
-//!
-//! **关键约束**：探活间隔必须 < 在线窗口，否则设备会在两次探活之间掉线。
-//! 默认 2400 < 2700：一次暂时的连接错误或超时会在本轮重试一次；
-//! 若整轮仍失败，设备在距离上次成功超过 45 分钟后显示离线。
-//!
-//! 设计约束：
-//! - 只刷新在线状态和 lastSeen 来源，不更新设备配置或 SIM 信息；
-//! - 单轮内设备并发探测（上限 16），避免设备多时串行拖长间隔；
-//! - 探活失败不产生审计日志（与用户主动操作区分，避免刷屏）；
-//! - 关闭时不发送探活请求，等待设置页唤醒。
+//! 连接错误或超时先等待 2 秒重试一次。仍失败且最近在线的设备，在本轮
+//! 结束后等待窗口余量的一半（5–60 秒）再复查一次。下轮开始或用户修改
+//! 设置时取消复查。认证和业务错误不重试。
 
 use crate::{
     ctrl::CtrlError,
@@ -30,7 +16,7 @@ use crate::{
     AppState,
 };
 use axum::{extract::State, Json};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{task::JoinSet, time::Instant};
@@ -82,7 +68,16 @@ where
     }
 }
 
+// Keep only an identity snapshot in the delayed queue. Never keep a password
+// or send to an obsolete address after a scan or a device replacement.
+struct Recheck {
+    id: i64,
+    instance: String,
+    last_seen: i64,
+}
+
 enum ProbeResult {
+    RetryLater(Recheck),
     Refreshed,
     NoResponse,
     RefreshFailed,
@@ -90,23 +85,56 @@ enum ProbeResult {
 
 async fn probe_device(state: Arc<AppState>, dev: crate::devices::DeviceRecord) -> ProbeResult {
     let target = dev.to_target();
-    if ping_with_retry(|| state.ctrl.call(&target, "ping", &[]), PROBE_RETRY_DELAY)
-        .await
-        .is_err()
-    {
-        return ProbeResult::NoResponse;
+    match ping_with_retry(|| state.ctrl.call(&target, "ping", &[]), PROBE_RETRY_DELAY).await {
+        Ok(_) => {}
+        Err(CtrlError::Timeout | CtrlError::Connect(_))
+            if dev.derived_status_window(now_ts(), state.config.heartbeat_window_secs)
+                == "online" =>
+        {
+            return ProbeResult::RetryLater(Recheck {
+                id: dev.id,
+                instance: dev.instance_id,
+                last_seen: dev.last_seen,
+            });
+        }
+        Err(_) => return ProbeResult::NoResponse,
     }
-
-    match state.db.touch_with_source(dev.id, now_ts(), "probe") {
-        Ok(()) => ProbeResult::Refreshed,
+    match state.db.touch_instance(&dev, now_ts(), "probe") {
+        Ok(true) => ProbeResult::Refreshed,
+        Ok(false) => ProbeResult::NoResponse,
         Err(_) => ProbeResult::RefreshFailed,
     }
 }
 
-/// 探活一轮：并发 ping 全部设备，成功则 touch lastSeen。
-/// 返回 (成功刷新数, 未刷新数)。
+const LAST_ROUND: &str = "probe_last_round";
+
+#[derive(Serialize, Deserialize)]
+struct Summary {
+    finished_ts: i64,
+    duration_ms: u64,
+    refreshed: usize,
+    failed: usize,
+    recovered: usize,
+}
+
+impl Summary {
+    fn store(&self, state: &AppState) {
+        if let Err(e) = state.db.set_setting(LAST_ROUND, &json!(self).to_string()) {
+            eprintln!("探活：保存统计失败 {e}");
+        }
+    }
+}
+
+/// Single pass for manual callers. The scheduler alone owns delayed rechecks.
 pub async fn probe_round(state: Arc<AppState>) -> (usize, usize) {
+    let (summary, _) = run_round(state).await;
+    (summary.refreshed, summary.failed)
+}
+
+async fn run_round(state: Arc<AppState>) -> (Summary, Vec<Recheck>) {
+    let started = Instant::now();
     let mut devices = all_devices(&state).into_iter();
+    let mut pending = Vec::new();
     let mut tasks = JoinSet::new();
     for dev in devices.by_ref().take(PROBE_CONCURRENCY) {
         tasks.spawn(probe_device(state.clone(), dev));
@@ -116,6 +144,7 @@ pub async fn probe_round(state: Arc<AppState>) -> (usize, usize) {
     while let Some(result) = tasks.join_next().await {
         match result {
             Ok(ProbeResult::Refreshed) => ok += 1,
+            Ok(ProbeResult::RetryLater(item)) => pending.push(item),
             Ok(ProbeResult::NoResponse) => no_response += 1,
             Ok(ProbeResult::RefreshFailed) => refresh_fail += 1,
             Err(_) => task_fail += 1,
@@ -129,7 +158,78 @@ pub async fn probe_round(state: Arc<AppState>) -> (usize, usize) {
     if refresh_fail > 0 || task_fail > 0 {
         eprintln!("探活：{refresh_fail} 台状态写入失败，{task_fail} 个探活任务失败");
     }
-    (ok, no_response + refresh_fail + task_fail)
+    let summary = Summary {
+        finished_ts: now_ts(),
+        duration_ms: started.elapsed().as_millis() as u64,
+        refreshed: ok,
+        failed: pending.len() + no_response + refresh_fail + task_fail,
+        recovered: 0,
+    };
+    summary.store(&state);
+    (summary, pending)
+}
+
+async fn recheck(state: Arc<AppState>, item: Recheck) -> bool {
+    let Ok(Some(dev)) = state.db.get_device(item.id) else {
+        return false;
+    };
+    if dev.instance_id != item.instance || dev.last_seen != item.last_seen {
+        return false;
+    }
+    state.ctrl.call(&dev.to_target(), "ping", &[]).await.is_ok()
+        && matches!(state.db.touch_instance(&dev, now_ts(), "probe"), Ok(true))
+}
+
+// Rechecks only use idle time before the next normal pass. The scheduler
+// cancels queued and in-flight pings on policy changes or at the next deadline.
+async fn recheck_batch(state: Arc<AppState>, pending: Vec<Recheck>, summary: &mut Summary) {
+    let mut items = pending.into_iter();
+    let mut tasks = JoinSet::new();
+    for item in items.by_ref().take(PROBE_CONCURRENCY) {
+        tasks.spawn(recheck(state.clone(), item));
+    }
+    while let Some(result) = tasks.join_next().await {
+        if matches!(result, Ok(true)) {
+            summary.failed -= 1;
+            summary.refreshed += 1;
+            summary.recovered += 1;
+        }
+        if let Some(item) = items.next() {
+            tasks.spawn(recheck(state.clone(), item));
+        }
+    }
+}
+
+fn recheck_delay(interval: i64, window: i64) -> Duration {
+    Duration::from_secs(((window - interval) / 2).clamp(5, 60) as u64)
+}
+
+async fn follow_up(
+    state: &Arc<AppState>,
+    pending: Vec<Recheck>,
+    summary: &mut Summary,
+    delay: Duration,
+    deadline: Instant,
+) {
+    if pending.is_empty() || Instant::now() + delay >= deadline {
+        return;
+    }
+    tokio::select! {
+        biased;
+        _ = state.probe_policy_changed.notified() => {}
+        _ = tokio::time::sleep_until(deadline) => {}
+        _ = async {
+            tokio::time::sleep(delay).await;
+            recheck_batch(state.clone(), pending, summary).await;
+        } => {}
+    }
+    if summary.recovered > 0 {
+        summary.store(state);
+        println!(
+            "探活复查: 已恢复 {}，仍未刷新 {}",
+            summary.recovered, summary.failed
+        );
+    }
 }
 
 const SETTING_INTERVAL: &str = "probe_interval_override_secs";
@@ -171,6 +271,8 @@ fn policy_json(state: &AppState, saved: Option<i64>, devices: i64) -> Json<Value
         "minimum_interval_seconds": MIN_INTERVAL_SECS,
         "offline_window_seconds": window,
         "device_count": devices,
+        "last_round": state.db.get_setting(LAST_ROUND).ok().flatten()
+            .and_then(|text|serde_json::from_str::<Summary>(&text).ok()),
         "max_parallel": PROBE_CONCURRENCY
     }))
 }
@@ -269,11 +371,23 @@ pub fn start(state: Arc<AppState>) {
                 _ = tokio::time::sleep_until(deadline) => {}
             }
             let started = Instant::now();
-            let (ok, fail) = probe_round(state.clone()).await;
+            let (mut summary, pending) = run_round(state.clone()).await;
             last = Some((started, Instant::now()));
-            if fail > 0 {
-                println!("探活完成: 已刷新 {ok}，未刷新 {fail}");
+            if summary.failed > 0 {
+                println!(
+                    "探活完成: 已刷新 {}，未刷新 {}",
+                    summary.refreshed, summary.failed
+                );
             }
+            let deadline = next_round(last, Duration::from_secs(active as u64), Instant::now());
+            follow_up(
+                &state,
+                pending,
+                &mut summary,
+                recheck_delay(active, window),
+                deadline,
+            )
+            .await;
         }
     });
 }
@@ -353,5 +467,95 @@ mod tests {
         .await;
         assert!(matches!(response, Err(CtrlError::AuthFailed(_))));
         assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn delayed_recheck_recovers_only_unchanged_recently_online_devices() {
+        use crate::{config::Config, devices::NewDevice, mock_device::spawn_mock};
+        use std::collections::HashMap;
+
+        assert_eq!(recheck_delay(2400, 2700), Duration::from_secs(60));
+        assert!(recheck_delay(2640, 2700) < Duration::from_secs(60));
+        let dir = std::env::temp_dir().join(crate::db::new_instance_id());
+        let state = AppState::new(
+            Config::from_map(&HashMap::from([
+                (
+                    "BMDB".into(),
+                    dir.join("test.db").to_string_lossy().into_owned(),
+                ),
+                ("BMUIPASS".into(), "Strong!pass-556".into()),
+                ("BMDEVALLOWLOOPBACK".into(), "1".into()),
+                ("BMCTRLTIMEOUTMS".into(), "500".into()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let (addr, mock) = spawn_mock(Default::default()).await;
+        let id = state
+            .db
+            .insert_device(&NewDevice {
+                ip: addr.ip().to_string(),
+                port: addr.port() as i64,
+                user: "admin".into(),
+                passwd: "mock-pass".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let last_seen = now_ts() - 2400;
+        state.db.touch_last_seen(id, last_seen).unwrap();
+        let queued = || Recheck {
+            id,
+            instance: state.db.get_device(id).unwrap().unwrap().instance_id,
+            last_seen,
+        };
+
+        mock.set_delay_ms(1000);
+        let (mut summary, pending) = run_round(state.clone()).await;
+        assert_eq!(
+            (summary.refreshed, summary.failed, pending.len()),
+            (0, 1, 1)
+        );
+        assert_eq!(
+            state.db.get_device(id).unwrap().unwrap().last_seen,
+            last_seen
+        );
+        mock.set_delay_ms(0);
+        let before = mock.requests_snapshot().len();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // A policy update or a superseding normal round drops the extra work.
+        state.probe_policy_changed.notify_one();
+        follow_up(
+            &state,
+            vec![queued()],
+            &mut summary,
+            Duration::ZERO,
+            deadline,
+        )
+        .await;
+        follow_up(
+            &state,
+            vec![queued()],
+            &mut summary,
+            Duration::ZERO,
+            Instant::now(),
+        )
+        .await;
+        let mut old = queued();
+        old.instance = "replaced".into();
+        assert!(!recheck(state.clone(), old).await);
+        assert_eq!(mock.requests_snapshot().len(), before);
+        follow_up(&state, pending, &mut summary, Duration::ZERO, deadline).await;
+        assert_eq!(
+            (summary.refreshed, summary.failed, summary.recovered),
+            (1, 0, 1)
+        );
+        assert_eq!(policy_json(&state, None, 1).0["last_round"]["recovered"], 1);
+        let after = mock.requests_snapshot().len();
+        assert!(after > before);
+        // A fresh heartbeat/scan or previous success obsoletes the old retry.
+        assert!(!recheck(state.clone(), queued()).await);
+        assert_eq!(mock.requests_snapshot().len(), after);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

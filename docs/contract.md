@@ -1,3 +1,11 @@
+# 5.5.6 接口补充
+
+- 发送短信、拨号、挂机、单台 SIM 修改支持 `expected_instance_id`。批量 SIM 修改和 OTA 升级支持 `expected_instances`，键为设备 ID，值为登记实例标识。OTA 检查逐台返回 `instance_id`。网页发送这些参数，旧客户端可省略，建议更新客户端以保护用户确认到提交之间的设备变化。
+- `GET /api/sms/sent` 的在途记录在租约内显示 `pending`，过期显示 `unknown`，筛选和分页采用同一规则。结果未知时先核实设备或等候回执，不自动重发。
+- `GET /api/probe-policy` 的 `last_round` 为空或含结束时间 `finished_ts`（Unix 秒）、常规轮耗时 `duration_ms`、已刷新 `refreshed`、未刷新 `failed` 及复查恢复数 `recovered`。已刷新数包含复查恢复。
+- `GET /api/operations?status_only=true` 仅查询已登记设备状态，供跨页提醒使用，不访问硬件。登录后 `GET /api/deployment` 增加运行架构 `arch` 和本进程运行秒数 `uptime_seconds`。
+- `POST /api/database/verify` 接收列表返回的 `{"name":"manual-1700000000.sqlite"}`，只读检查单个备份。返回 `name` 和 `health`，列表状态包括 `verified`、`unchecked`、`invalid`、`unavailable`。校验和创建备份互斥，忙时返回 409。
+
 # 5.5.5 接口补充
 
 - `POST /api/sms/send-direct` 用单个收件号码，正文最多 500 字。每条新短信生成独立 `client_request_id`，查询使用原参数及 `replay_only: true`。请求缓存过期后仍检查发送台账，已有记录时同号异内容拒绝。同号没有台账、只有过期占位时，普通提交仍可能下发。
@@ -629,7 +637,7 @@ health 去 db_error；校验错误统一 400。
 - `GET /api/inbox`、`POST /api/inbox/{id}/read`、
   `POST /api/inbox/read-all`、`GET /api/sms/sent`（登录）：收件箱
   搜索分页已读、发送状态机
-  dispatched/accepted/sent/delivered/failed/unknown、未关联事件可见。
+  pending/accepted/sent/delivered/failed/unknown，旧筛选 dispatched 兼容映射至 pending，未关联事件可见。
   无批量导出。保留期 `BMPUSHRETENTIONDAYS` 默认 90 天，只删超期已读，
   未读永不自动删，0=不清理。
 - `GET /api/events`、`GET /api/calls`（登录）：事件筛选分页、通话
@@ -657,5 +665,5 @@ health 去 db_error；校验错误统一 400。
 
 
 ### 在线探活设置
-- 登录后 `GET /api/probe-policy` 返回部署间隔、网页保存的设置、生效间隔、在线窗口、最小间隔、设备数及并发上限，时间字段均为秒。
+- 登录后 `GET /api/probe-policy` 返回部署间隔、网页保存的设置、生效间隔、在线窗口、最小间隔、设备数及并发上限，间隔及窗口使用秒。
 - 登录后 `POST /api/probe-policy` 接收 `{"mode":"deployment"}`（跟随部署）或 `{"mode":"custom","interval_seconds":1200}`（网页覆盖；0 为关闭）。自定义间隔须为至少 5 分钟的整数分钟且小于在线窗口，否则返回 400。设置持久化到数据库，已开始的探活轮次不会被中断。

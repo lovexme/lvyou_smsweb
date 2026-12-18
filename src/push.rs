@@ -361,7 +361,9 @@ fn handle_push(
     // 998/100 心跳：只 touch，不写事件噪音
     if matches!(msg_type, Some(998) | Some(100)) {
         if let Some(id) = device_id {
-            let _ = state.db.touch_with_source(id, received_ts, "heartbeat");
+            let _ = state
+                .db
+                .touch_push(id, &instance_id, received_ts, "heartbeat");
         }
         return ok_response(false, None);
     }
@@ -413,7 +415,7 @@ fn handle_push(
         };
     // 任意已鉴权推送都证明设备活着：刷新 lastSeen（不改来源标记）
     if let Some(id) = device_id {
-        let _ = state.db.touch_with_source(id, received_ts, "");
+        let _ = state.db.touch_push(id, &instance_id, received_ts, "");
     }
     if duplicate {
         return ok_response(true, Some(event_id));

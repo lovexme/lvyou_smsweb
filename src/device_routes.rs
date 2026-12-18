@@ -364,6 +364,17 @@ async fn list_devices(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult
     })))
 }
 
+fn saved_for_device(result: Result<bool, String>) -> ApiResult<()> {
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "设备已变化，请刷新后重试",
+        )),
+        Err(_) => Err(ApiError::internal("设备状态保存失败")),
+    }
+}
+
 /// 详情实时 stat 补取的超时上限：与 askwfstore 并发执行，
 /// 任一失败/超时只降级为 DB 值 + error 字段，不拖垮详情。
 pub const DETAIL_STAT_TIMEOUT_MS: u64 = 3000;
@@ -383,6 +394,7 @@ async fn device_detail(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let id = parse_id(&id)?;
+    let _guard = crate::db::device_write_lock(id).lock_owned().await;
     let dev = state
         .db
         .get_device(id)
@@ -399,16 +411,22 @@ async fn device_detail(
         Ok(outcome) => (extract_wifi_list(&outcome.value), None),
         Err(e) => (json!([]), Some(ctrl_error_detail(&e))),
     };
+    let mut dev = dev;
+    if wifi_error.is_none() && !matches!(stat_res, Ok(Ok(_))) {
+        dev.last_seen = now_ts();
+        saved_for_device(state.db.touch_instance(&dev, dev.last_seen, "probe"))?;
+        dev.last_seen_source = "probe".into();
+    }
     let (dev, stat_source, stat_error) = match stat_res {
         Ok(Ok(outcome)) => {
             let now = now_ts();
-            let _ = state.db.touch_last_seen(id, now);
+            saved_for_device(state.db.touch_instance(&dev, now, "probe"))?;
             let upd = parse_stat_update(&outcome.value);
             if upd != Default::default() {
-                let _ = state.db.update_device_stat(id, &upd);
+                saved_for_device(state.db.update_instance_stat(&dev, &upd))?;
             }
             // 回写后重读，详情展示与落库一致（stat 回写后能读到）
-            let fresh = state.db.get_device(id).ok().flatten().unwrap_or(dev);
+            let fresh = get_device_or_404(&state, id)?;
             (fresh, "live", None)
         }
         Ok(Err(e)) => (dev, "db", Some(ctrl_error_detail(&e))),
@@ -474,6 +492,19 @@ async fn tel_hangup(
     };
     let slot = parse_slot_value(body.get("slot"))?;
     let dev = get_device_or_404(&state, device_id)?;
+    let _guard = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::db::device_write_lock(device_id).lock_owned(),
+    )
+    .await
+    .map_err(|_| ApiError::new(StatusCode::CONFLICT, "设备正忙，操作未下发，请重新确认"))?;
+    if !crate::comm_routes::same_target(&state, &dev) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "设备已变化，操作未下发，请重新确认",
+        ));
+    }
+    crate::comm_routes::verify_instance(&dev, &body)?;
     let slot_s = slot.to_string();
     // v5.1.1（03）：受理≠完成，透传设备 type 并按 status 语义返回。
     match state
@@ -482,6 +513,7 @@ async fn tel_hangup(
         .await
     {
         Ok(outcome) => {
+            let _ = state.db.touch_instance(&dev, now_ts(), "probe");
             let status = outcome.call_status();
             audit(
                 &state,
@@ -573,6 +605,7 @@ async fn wifi_store(
         .call(&dev.to_target(), "askwfstore", &[])
         .await
         .map_err(ctrl_error_to_api)?;
+    saved_for_device(state.db.touch_instance(&dev, now_ts(), "probe"))?;
     Ok(json_ok(json!({
         "ok": true,
         "deviceId": id,
@@ -611,6 +644,18 @@ async fn wifi_delete(
         None => return Err(ApiError::bad_request("ssid required")),
     };
     let dev = get_device_or_404(&state, id)?;
+    let _guard = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::db::device_write_lock(id).lock_owned(),
+    )
+    .await
+    .map_err(|_| ApiError::new(StatusCode::CONFLICT, "设备正忙，操作未下发，请重新确认"))?;
+    if !crate::comm_routes::same_target(&state, &dev) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "设备已变化，操作未下发，请重新确认",
+        ));
+    }
     // v5.2.1（P1-6）：删前基线——删前 askwfstore 形态正常且含目标，
     // 删后空列表才可判 verified；基线读失败/形态不明不阻断删除，
     // 但删后空列表只能标 unconfirmed（无法区分真空与形态异常）。
@@ -626,6 +671,7 @@ async fn wifi_delete(
         .await
     {
         Ok(outcome) => {
+            let _ = state.db.touch_instance(&dev, now_ts(), "probe");
             // 删除后回读核对：形态正常且目标消失才 verified；
             // 仍存在/回读失败/形态不明/空列表无基线一律 unconfirmed。
             let readback = state.ctrl.call(&dev.to_target(), "askwfstore", &[]).await;
@@ -770,17 +816,31 @@ async fn restart_device(
     cmd: &str,
     params: &[&str],
 ) -> RestartResult {
+    let _guard = crate::db::device_write_lock(dev.id).lock_owned().await;
+    if !crate::comm_routes::same_target(state, dev) {
+        return RestartResult {
+            status: crate::ctrl::CallStatus::Failed,
+            device_type: None,
+            code: None,
+            note: String::new(),
+            error: Some("设备已变化，请刷新并重新确认".into()),
+            http_status: StatusCode::CONFLICT,
+        };
+    }
     // confirm 门已在 handler 校验；此处用 call_typed 透传 type，
     // 不再受理（401）即 ok 冒充完成。
     match state.ctrl.call_typed(&dev.to_target(), cmd, params).await {
-        Ok(outcome) => RestartResult {
-            status: outcome.call_status(),
-            device_type: outcome.device_type,
-            code: Some(outcome.code),
-            note: outcome.note,
-            error: None,
-            http_status: StatusCode::OK,
-        },
+        Ok(outcome) => {
+            let _ = state.db.touch_instance(dev, now_ts(), "probe");
+            RestartResult {
+                status: outcome.call_status(),
+                device_type: outcome.device_type,
+                code: Some(outcome.code),
+                note: outcome.note,
+                error: None,
+                http_status: StatusCode::OK,
+            }
+        }
         Err(f) => {
             let detail = ctrl_error_detail(&f.error);
             let status = f.call_status();
@@ -1149,6 +1209,7 @@ async fn device_stat(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let id = parse_id(&id)?;
+    let _guard = crate::db::device_write_lock(id).lock_owned().await;
     let dev = get_device_or_404(&state, id)?;
     let outcome = state
         .ctrl
@@ -1156,10 +1217,10 @@ async fn device_stat(
         .await
         .map_err(ctrl_error_to_api)?;
     let now = now_ts();
-    let _ = state.db.touch_last_seen(id, now);
+    saved_for_device(state.db.touch_instance(&dev, now, "probe"))?;
     let upd = parse_stat_update(&outcome.value);
     if upd != Default::default() {
-        let _ = state.db.update_device_stat(id, &upd);
+        saved_for_device(state.db.update_instance_stat(&dev, &upd))?;
     }
     Ok(json_ok(json!({
         "ok": true,
@@ -1199,6 +1260,7 @@ async fn device_card(
         Some("2") => 2,
         Some(_) => return Err(ApiError::bad_request("slot must be 1 or 2")),
     };
+    let _guard = crate::db::device_write_lock(id).lock_owned().await;
     let dev = get_device_or_404(&state, id)?;
     let slot_s = slot.to_string();
     let outcome = state
@@ -1207,12 +1269,12 @@ async fn device_card(
         .await
         .map_err(ctrl_error_to_api)?;
     let now = now_ts();
-    let _ = state.db.touch_last_seen(id, now);
+    saved_for_device(state.db.touch_instance(&dev, now, "probe"))?;
     // readcard 顺带回写该槽状态/PLMN/号码（防御性解析，缺失不清空；
     // NOSIM 类状态由此落库，号码 API 随即标记不可用，复核 05）
     let upd = parse_readcard_update(&outcome.value, slot);
     if upd != Default::default() {
-        let _ = state.db.update_device_stat(id, &upd);
+        saved_for_device(state.db.update_instance_stat(&dev, &upd))?;
     }
     Ok(json_ok(json!({
         "ok": true,
@@ -1239,7 +1301,7 @@ async fn device_ping(
     match state.ctrl.call(&dev.to_target(), "ping", &[]).await {
         Ok(outcome) => {
             let now = now_ts();
-            let _ = state.db.touch_last_seen(id, now);
+            saved_for_device(state.db.touch_instance(&dev, now, "probe"))?;
             audit(&state, "ping", Some(id), &ip, "ok");
             Ok(json_ok(json!({
                 "ok": true,

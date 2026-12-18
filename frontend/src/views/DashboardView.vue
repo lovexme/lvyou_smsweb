@@ -96,7 +96,12 @@
           {{ selectAllText }}
         </span>
       </label>
-      <button v-if="selectedCount > 0" class="batch-cancel" @click="devicesStore.clearSelection()">取消选择</button>
+      <div v-if="selectedCount || probeTotal" class="selection-actions">
+        <button class="batch-cancel" :disabled="!!probeTotal" @click="probeSelected">
+          {{ probeTotal ? '探活中 ' + probeDone + '/' + probeTotal : '探活所选' }}
+        </button>
+        <button v-if="selectedCount" class="batch-cancel" @click="devicesStore.clearSelection()">取消选择</button>
+      </div>
     </div>
 
     <div class="tab-bar">
@@ -292,7 +297,8 @@ import {
   useNoticeStore,
   useScanStore
 } from '../stores'
-import { BATCH_MAX } from '../api/endpoints'
+import { probeSelection } from '../utils/batchProbe'
+import { BATCH_MAX, pingDevice } from '../api/endpoints'
 import { forwardResultKind, forwardResultLabel } from '../utils/v511'
 import AppHeader from '../components/AppHeader.vue'
 import StatsGrid from '../components/StatsGrid.vue'
@@ -439,7 +445,33 @@ function openEnhancedForward() {
 
 // P1-14：会话失效/登出关增强转发弹窗（卸载即清其表单密钥）并
 // 复位页签/卡槽选择；其余模块级状态由各 composable 自行清理。
+const probeTotal = ref(0)
+const probeDone = ref(0)
+let probeGeneration = 0
+async function probeSelected() {
+  if (probeTotal.value || !selectedIds.value.length) return
+  const generation = ++probeGeneration
+  const active = () => generation === probeGeneration && dashboardMounted && authStore.authed
+  const notice = useNoticeStore()
+  probeTotal.value = selectedIds.value.length
+  probeDone.value = 0
+  try {
+    const { finished, failed } = await probeSelection(selectedIds.value, pingDevice, active,
+      count => { probeDone.value = count })
+    if (!active()) return
+    await devicesStore.refresh()
+    if (!active() || devicesStore.devicesStale) return
+    const summary = '探活成功 ' + (finished - failed.length) + '/' + finished
+    const detail = failed.length ? '，未确认设备 #' + failed.slice(0, 5).join('、#') + (failed.length > 5 ? ' 等' : '') : ''
+    notice.set(summary + detail, failed.length ? 'warn' : 'ok')
+  } finally {
+    if (generation === probeGeneration) probeTotal.value = 0
+  }
+}
+
 const _unregisterSessionReset = registerSessionReset(() => {
+  probeGeneration++
+  probeTotal.value = 0
   showEnhancedForward.value = false
   activeTab.value = 'devices'
   batchSlot.value = 1

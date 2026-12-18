@@ -9,6 +9,7 @@ async function fixture({ devices, numbers, groups = async () => [] }) {
   globalThis[key] = { devices, numbers, groups }
   globalThis.__deviceStatusFixture = key
   const stub = `
+const BATCH_MAX = 64
 const stubs = globalThis[globalThis.__deviceStatusFixture]
 const defineStore = (_name, setup) => setup
 const ref = value => ({ value })
@@ -111,4 +112,53 @@ test('页面隐藏前不发请求，隐藏后的旧结果不再写回', async ()
   release(page(1, false))
   assert.equal(await request, false)
   assert.equal(store.devicesUpdatedAt.value, null)
+})
+
+test('跨页勾选保留原设备身份，取消后重新勾选才接受新身份', async () => {
+  const store = await fixture({})
+  store.devices.value = [{ id: 1, instance_id: 'A' }]
+  store.toggleSelect(1)
+  store.devices.value = [{ id: 2, instance_id: 'B' }]
+  store.toggleSelect(2)
+  store.devices.value = [{ id: 1, instance_id: 'C' }]
+  store.toggleSelect(2)
+  assert.deepEqual(store.selectedInstances.value, { 1: 'A' })
+  store.toggleSelect(1)
+  store.toggleSelect(1)
+  assert.deepEqual(store.selectedInstances.value, { 1: 'C' })
+  store.reset()
+  assert.deepEqual(store.selectedInstances.value, {})
+})
+
+test('号码轮询只查号码，失败保留时间及旧行，切页或登出后丢弃旧响应', async () => {
+  let reads = 0, release
+  const store = await fixture({
+    devices: () => assert.fail('unexpected device read'),
+    numbers: async params => {
+      assert.equal(params.group, 'group')
+      assert.equal(params.q, 'abc')
+      reads++
+      if (reads === 2) throw Error('offline')
+      if (reads === 4) return new Promise(resolve => { release = resolve })
+      return page(reads, true)
+    }
+  })
+  store.groupFilter.value = 'group'
+  store.searchText.value = '  abc  '
+  assert.equal(await store.refreshNumberStatus(() => false), false)
+  assert.equal(await store.refreshNumberStatus(), true)
+  const ts = store.numbersUpdatedAt.value
+  assert.equal(await store.refreshNumberStatus(), false)
+  assert.equal(store.numbersStale.value, true)
+  assert.equal(store.numbersUpdatedAt.value, ts)
+  assert.equal(store.numbers.value[0].id, 1)
+  assert.equal(await store.refreshNumberStatus(), true)
+  assert.equal(store.numbersStale.value, false)
+  const pending = store.refreshNumberStatus()
+  assert.equal(await store.refreshNumberStatus(), false)
+  store.reset()
+  release(page(9, true))
+  assert.equal(await pending, false)
+  assert.deepEqual(store.numbers.value, [])
+  assert.equal(store.numbersUpdatedAt.value, null)
 })

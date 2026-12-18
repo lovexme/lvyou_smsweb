@@ -8,19 +8,19 @@ const T_NORMAL = { timeout: 30000 }
 export { errText }
 
 // 发送状态文案/色调（与后端状态机一致）：
-// dispatched 已下发 → accepted 已受理 → sent 发送成功（502 已提交
+// pending 等待确认 → accepted 已受理 → sent 已提交（502 已提交
 // 运营商）→ delivered 已送达（503）/ failed 失败；unknown 未知。
 export const SENT_STATUS_META = {
-  dispatched: { label: '已下发', tone: 'muted' },
+  pending: { label: '等待确认', tone: 'muted' },
   accepted: { label: '已受理', tone: 'info' },
-  sent: { label: '发送成功', tone: 'info' },
+  sent: { label: '已提交运营商', tone: 'info' },
   delivered: { label: '已送达', tone: 'ok' },
   failed: { label: '失败', tone: 'err' },
   unknown: { label: '未知', tone: 'warn' }
 }
 
 export function sentStatusMeta(status) {
-  return SENT_STATUS_META[status] || { label: status || '未知', tone: 'warn' }
+  return SENT_STATUS_META[status === 'dispatched' ? 'pending' : status] || { label: status || '未知', tone: 'warn' }
 }
 
 function cleanParams(params) {

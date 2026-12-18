@@ -22,11 +22,26 @@ pub struct Policy {
     hours: u64,
     keep: usize,
 }
-fn policy(s: &AppState) -> ResultBox<Policy> {
-    match s.db.get_setting(KEY)? {
-        Some(p) => Ok(serde_json::from_str(&p)?),
-        None => Ok(Policy { hours: 0, keep: 7 }),
+impl Policy {
+    fn valid(self) -> bool {
+        matches!(self.hours, 0 | 6 | 12 | 24 | 168) && (1..=90).contains(&self.keep)
     }
+}
+
+const DISABLED: Policy = Policy { hours: 0, keep: 7 };
+// Only a malformed saved value degrades to disabled; a storage error still
+// propagates. The user can repair the policy without editing SQLite by hand.
+fn stored_policy(s: &AppState) -> ResultBox<Option<Policy>> {
+    Ok(match s.db.get_setting(KEY)? {
+        Some(p) => serde_json::from_str::<Policy>(&p)
+            .ok()
+            .filter(|p| p.valid()),
+        None => Some(DISABLED),
+    })
+}
+
+fn policy(s: &AppState) -> ResultBox<Policy> {
+    stored_policy(s)?.ok_or_else(|| "无效备份策略，已暂停自动备份".into())
 }
 fn directory(db: &Path) -> PathBuf {
     let mut path = db.as_os_str().to_owned();
@@ -60,38 +75,111 @@ fn list(dir: &Path) -> ResultBox<Vec<(i64, bool, u64, String)>> {
     items.sort_unstable_by(|a, b| b.cmp(a));
     Ok(items)
 }
-// A zero-byte file is accepted by SQLite as an empty database and passes
-// quick_check. Require application tables as well. Cache only an unchanged
-// file during the current process to avoid rereading a large backup each minute.
-#[derive(Default)]
-struct Verified(Option<(PathBuf, u64, std::time::SystemTime)>);
+// The list only consults metadata. A new process or a changed snapshot must
+// not advertise an old verification result. Keep the cache bounded even if
+// manual backups are never removed.
+#[derive(Clone, PartialEq)]
+struct Stamp {
+    size: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
 
-impl Verified {
-    fn check(&mut self, path: &Path) -> ResultBox<()> {
-        let metadata = fs::metadata(path)?;
-        let stamp = metadata
-            .modified()
-            .ok()
-            .map(|t| (path.to_owned(), metadata.len(), t));
-        if stamp.is_some() && self.0 == stamp {
-            return Ok(());
-        }
-        let check = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let tables: i64 = check.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('settings','devices')",
-            [], |r|r.get(0))?;
-        if tables != 2
-            || check.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? != "ok"
-        {
-            return Err("备份校验失败".into());
-        }
-        self.0 = stamp;
-        Ok(())
+fn stamp(path: &Path) -> ResultBox<Stamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_file() {
+        return Err("备份文件不可用".into());
     }
+    Ok(Stamp {
+        size: m.len(),
+        modified: m.modified()?,
+        #[cfg(unix)]
+        identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Health {
+    Unchecked,
+    Verified,
+    Invalid,
+    Unavailable,
+}
+
+static CHECKS: Mutex<Vec<(PathBuf, Stamp, Health)>> = Mutex::new(Vec::new());
+
+fn remember(path: &Path, stamp: Stamp, result: Health) {
+    let mut cache = CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(p, _, _)| p != path);
+    if cache.len() >= 256 {
+        cache.remove(0);
+    }
+    cache.push((path.to_owned(), stamp, result));
+}
+
+fn status(path: &Path) -> Health {
+    let Ok(current) = stamp(path) else {
+        return Health::Unavailable;
+    };
+    // SQLite accepts an empty file as a new database, never a valid backup.
+    if current.size == 0 {
+        return Health::Invalid;
+    }
+    CHECKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(p, s, _)| p == path && s == &current)
+        .map_or(Health::Unchecked, |(_, _, result)| *result)
+}
+
+fn validate(path: &Path) -> rusqlite::Result<bool> {
+    let check = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let tables: i64 = check.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('settings','devices')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(
+        tables == 2
+            && check.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok",
+    )
+}
+
+fn inspect(path: &Path) -> Health {
+    use rusqlite::ErrorCode;
+    let Ok(before) = stamp(path) else {
+        return Health::Unavailable;
+    };
+    let result = match validate(path) {
+        Ok(true) => Health::Verified,
+        Ok(false) => Health::Invalid,
+        Err(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            ) =>
+        {
+            Health::Invalid
+        }
+        Err(_) => Health::Unavailable,
+    };
+    if stamp(path).ok().as_ref() != Some(&before) {
+        return Health::Unavailable;
+    }
+    remember(path, before, result);
+    result
 }
 
 // true only when a new, validated snapshot was actually created.
-fn create(db: &Path, auto: bool, p: Policy, ts: i64, cache: &mut Verified) -> ResultBox<bool> {
+fn create(db: &Path, auto: bool, p: Policy, ts: i64) -> ResultBox<bool> {
     if auto && p.hours == 0 {
         return Ok(false);
     }
@@ -105,10 +193,11 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64, cache: &mut Verified) -> Re
             .find(|(time, a, _, _)| *a && *time <= ts)
         {
             if ts - time < (p.hours * 3600) as i64 {
-                match cache.check(&dir.join(&name)) {
-                    Ok(()) => return Ok(false),
-                    Err(e) => eprintln!("自动备份 {name} 不可用，准备重新备份: {e}"),
+                let path = dir.join(&name);
+                if status(&path) == Health::Verified || inspect(&path) == Health::Verified {
+                    return Ok(false);
                 }
+                eprintln!("自动备份 {name} 不可用，准备重新备份");
             }
         }
     }
@@ -148,7 +237,9 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64, cache: &mut Verified) -> Re
         drop(source);
         file.sync_all()?;
         drop(file);
-        Verified::default().check(&part)?;
+        if !validate(&part)? {
+            return Err("备份校验失败".into());
+        }
         fs::rename(&part, &dest)?;
         // Sync the new name, not just the SQLite contents, before deleting
         // any earlier recovery point. A crash can otherwise lose the rename.
@@ -160,6 +251,7 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64, cache: &mut Verified) -> Re
         let _ = fs::remove_file(part);
     }
     result?;
+    remember(&dest, stamp(&dest)?, Health::Verified);
     if auto {
         // Do not let corrupted files displace a valid backup from the retention set.
         let mut kept = 1;
@@ -170,7 +262,7 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64, cache: &mut Verified) -> Re
             let path = dir.join(name);
             if kept >= p.keep {
                 fs::remove_file(path)?;
-            } else if Verified::default().check(&path).is_ok() {
+            } else if inspect(&path) == Health::Verified {
                 kept += 1;
             }
         }
@@ -181,19 +273,64 @@ fn failure(e: impl std::fmt::Display) -> ApiError {
     eprintln!("数据库备份任务出错 {e}");
     ApiError::internal("备份操作未完成，请检查磁盘空间、目录权限和服务日志")
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyRequest {
+    name: String,
+}
+
+pub async fn verify(
+    State(s): State<Arc<AppState>>,
+    Json(request): Json<VerifyRequest>,
+) -> ApiResult<Json<Value>> {
+    tokio::task::spawn_blocking(move || {
+        let _guard = LOCK
+            .try_lock()
+            .map_err(|_| ApiError::new(axum::http::StatusCode::CONFLICT, "备份或校验正在进行"))?;
+        let dir = directory(&s.config.db_path);
+        // Resolve from the same allow-list as the UI. Never open a supplied path.
+        let (_, _, _, name) = list(&dir)
+            .map_err(failure)?
+            .into_iter()
+            .find(|(_, _, _, name)| name == &request.name)
+            .ok_or_else(|| ApiError::not_found("未找到备份，请刷新列表"))?;
+        let health = inspect(&dir.join(&name));
+        Ok(Json(json!({"name": name,"health":health})))
+    })
+    .await
+    .map_err(failure)?
+}
+
 async fn report(s: Arc<AppState>, manual: bool) -> ApiResult<Json<Value>> {
-    tokio::task::spawn_blocking(move||{
-        let path=&s.config.db_path;
-        let dir=directory(path);
-        let p=policy(&s).map_err(failure)?;
-        if manual{
-            let _guard=LOCK.try_lock().map_err(|_|ApiError::new(axum::http::StatusCode::CONFLICT,"备份正在进行"))?;
-            create(path,false,p,now_ts(),&mut Verified::default()).map_err(failure)?;
+    tokio::task::spawn_blocking(move || {
+        let path = &s.config.db_path;
+        let dir = directory(path);
+        let saved = stored_policy(&s).map_err(failure)?;
+        let p = saved.unwrap_or(DISABLED);
+        if manual {
+            let _guard = LOCK.try_lock().map_err(|_| {
+                ApiError::new(axum::http::StatusCode::CONFLICT, "备份或校验正在进行")
+            })?;
+            create(path, false, p, now_ts()).map_err(failure)?;
         }
-        let rows=list(&dir).map_err(failure)?;
-        let items:Vec<_>=rows.iter().take(100).map(|(ts,auto,size,name)|json!({"ts":ts,"auto":auto,"size":size,"name":name})).collect();
-        Ok(Json(json!({"policy":p,"items":items,"total":rows.len(),"directory":dir,"last_error":s.db.get_setting("snapshot_error_v55").unwrap_or_default()})))
-    }).await.map_err(failure)?
+        let rows = list(&dir).map_err(failure)?;
+        let items: Vec<_> = rows
+            .iter()
+            .take(100)
+            .map(|(ts, auto, size, name)| {
+                json!({
+                    "ts":ts, "auto":auto, "size":size, "name":name,
+                    "health":status(&dir.join(name))
+                })
+            })
+            .collect();
+        Ok(Json(json!({
+            "policy":p, "policy_invalid":saved.is_none(), "items":items, "total":rows.len(), "directory":dir,
+            "last_error":s.db.get_setting("snapshot_error_v55").unwrap_or_default()
+        })))
+    })
+    .await
+    .map_err(failure)?
 }
 pub async fn index(State(s): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     report(s, false).await
@@ -202,7 +339,7 @@ pub async fn manual(State(s): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     report(s, true).await
 }
 pub async fn save(State(s): State<Arc<AppState>>, Json(p): Json<Policy>) -> ApiResult<Json<Value>> {
-    if !matches!(p.hours, 0 | 6 | 12 | 24 | 168) || !(1..=90).contains(&p.keep) {
+    if !p.valid() {
         return Err(ApiError::bad_request("备份周期或份数不正确"));
     }
     s.db.set_setting(KEY, &serde_json::to_string(&p).map_err(failure)?)
@@ -211,15 +348,11 @@ pub async fn save(State(s): State<Arc<AppState>>, Json(p): Json<Policy>) -> ApiR
 }
 pub fn start(s: Arc<AppState>) {
     tokio::spawn(async move {
-        let cache = Arc::new(Mutex::new(Verified::default()));
         loop {
-            let cache = cache.clone();
             let state = s.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let Ok(_guard) = LOCK.try_lock() else { return };
-                let mut verified = cache.lock().unwrap_or_else(|e| e.into_inner());
-                match policy(&state)
-                    .and_then(|p| create(&state.config.db_path, true, p, now_ts(), &mut verified))
+                match policy(&state).and_then(|p| create(&state.config.db_path, true, p, now_ts()))
                 {
                     Ok(false) => {}
                     Err(e) => {
@@ -249,6 +382,84 @@ pub fn start(s: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn explicit_verification_is_limited_to_listed_files() -> ResultBox<()> {
+        use crate::config::Config;
+        let dir =
+            std::env::temp_dir().join(format!("lv556-verify-{}-{}", std::process::id(), now_ts()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("db.sqlite");
+        let args = std::collections::HashMap::from([
+            ("BMDB".into(), path.to_string_lossy().into_owned()),
+            ("BMUIPASS".into(), "backup-556-fixture".into()),
+        ]);
+        let state = AppState::new(Config::from_map(&args).unwrap()).unwrap();
+        state.db.set_setting(KEY, r#"{"hours":6,"keep":0}"#)?;
+        assert!(policy(&state).is_err());
+        let Json(view) = index(State(state.clone())).await?;
+        assert_eq!(view["policy_invalid"], true);
+        assert_eq!(view["policy"]["hours"], 0);
+        let Json(repaired) = save(State(state.clone()), Json(DISABLED)).await?;
+        assert_eq!(repaired["policy_invalid"], false);
+        let Json(created) = manual(State(state.clone())).await?;
+        assert_eq!(created["items"][0]["health"], "verified");
+        let verify_file = |name: &str| {
+            verify(
+                State(state.clone()),
+                Json(VerifyRequest { name: name.into() }),
+            )
+        };
+        assert_eq!(
+            verify_file("../db.sqlite").await.unwrap_err().status,
+            axum::http::StatusCode::NOT_FOUND
+        );
+        let name = created["items"][0]["name"].as_str().unwrap();
+        fs::write(directory(&path).join(name), b"malformed")?;
+        assert_eq!(
+            index(State(state.clone())).await?.0["items"][0]["health"],
+            "unchecked"
+        );
+        assert_eq!(verify_file(name).await?.0["health"], "invalid");
+        assert_eq!(
+            index(State(state.clone())).await?.0["items"][0]["health"],
+            "invalid"
+        );
+        drop(state);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_health_is_read_only_and_invalidated_by_changes() -> ResultBox<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lv556-check-{}-{}", std::process::id(), now_ts()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("manual-1.sqlite");
+        assert_eq!(inspect(&path), Health::Unavailable);
+        assert!(!path.exists());
+        Connection::open(&path)?
+            .execute_batch("CREATE TABLE settings(x); CREATE TABLE devices(id);")?;
+        let copy = fs::read(&path)?;
+        assert_eq!(status(&path), Health::Unchecked);
+        assert_eq!(inspect(&path), Health::Verified);
+        assert_eq!(status(&path), Health::Verified);
+        assert_eq!(fs::read(&path)?, copy);
+        fs::write(&path, b"malformed")?;
+        assert_eq!(status(&path), Health::Unchecked);
+        assert_eq!(inspect(&path), Health::Invalid);
+        assert_eq!(status(&path), Health::Invalid);
+        fs::write(&path, [])?;
+        assert_eq!(status(&path), Health::Invalid);
+        #[cfg(unix)]
+        {
+            let link = dir.join("auto-1.sqlite");
+            std::os::unix::fs::symlink(&path, &link)?;
+            assert_eq!(inspect(&link), Health::Unavailable);
+            assert_eq!(list(&dir)?.len(), 1);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
     #[test]
     fn online_wal_and_pruning() -> ResultBox<()> {
         let root = std::env::temp_dir().join(format!("lv55-{}-{}", std::process::id(), now_ts()));
@@ -259,31 +470,31 @@ mod tests {
             "PRAGMA journal_mode=WAL; CREATE TABLE settings(x); CREATE TABLE devices(id); INSERT INTO settings VALUES(42);",
         )?;
         let p = Policy { hours: 6, keep: 1 };
-        let mut cache = Verified::default();
-        create(&db, false, p, 100, &mut cache)?;
-        assert!(create(&db, true, p, 101, &mut cache)?);
-        assert!(!create(&db, true, p, 102, &mut cache)?);
+        create(&db, false, p, 100)?;
+        assert!(create(&db, true, p, 101)?);
+        assert!(!create(&db, true, p, 102)?);
         let dir = directory(&db);
-        assert!(dir.join("auto-101.sqlite").exists());
+        assert_eq!(status(&dir.join("manual-100.sqlite")), Health::Verified);
+        assert_eq!(status(&dir.join("auto-101.sqlite")), Health::Verified);
         // Invalid snapshots must neither suppress recovery nor replace healthy copies.
         let keep_two = Policy { hours: 6, keep: 2 };
         fs::write(dir.join("auto-104.sqlite"), [])?;
-        assert!(create(&db, true, keep_two, 105, &mut cache)?);
+        assert!(create(&db, true, keep_two, 105)?);
         assert!(dir.join("auto-101.sqlite").exists());
-        assert!(!create(&db, true, keep_two, 106, &mut cache)?);
+        assert!(!create(&db, true, keep_two, 106)?);
         fs::write(dir.join("auto-105.sqlite"), b"malformed")?;
-        assert!(create(&db, true, keep_two, 107, &mut cache)?);
+        assert!(create(&db, true, keep_two, 107)?);
         assert!(dir.join("auto-101.sqlite").exists());
         // A new candidate that fails validation must leave prior recoverable
         // copies in place and leave no incomplete artifact behind.
         conn.execute_batch("DROP TABLE devices;")?;
-        assert!(create(&db, true, p, 30101, &mut cache).is_err());
+        assert!(create(&db, true, p, 30101).is_err());
         assert!(dir.join("auto-107.sqlite").is_file());
         assert!(dir.join("auto-101.sqlite").is_file());
         assert!(!dir.join("auto-30101.sqlite.part").exists());
         assert!(!dir.join("auto-30101.sqlite").exists());
         conn.execute_batch("CREATE TABLE devices(id);")?;
-        create(&db, true, p, 30101, &mut cache)?;
+        create(&db, true, p, 30101)?;
         assert_eq!(list(&dir)?.len(), 2);
         assert!(!dir.join("auto-101.sqlite").exists());
         for name in ["manual-100.sqlite", "auto-30101.sqlite"] {

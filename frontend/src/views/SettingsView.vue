@@ -98,6 +98,8 @@
           <p>版本：{{ versionText }}</p>
           <p v-if="healthStatus">服务状态：{{ healthStatus }}</p>
           <template v-if="deployment">
+            <p v-if="deployment.arch">运行架构：{{ deployment.arch }}</p>
+            <p v-if="Number.isFinite(deployment.uptime_seconds)">服务已运行：{{ Math.floor(deployment.uptime_seconds / 3600) }} 小时 {{ Math.floor(deployment.uptime_seconds / 60) % 60 }} 分钟</p>
             <p>服务监听端口：{{ deployment.port }}</p>
             <template v-if="deployment.container">
               <p>容器网络（部署声明）：{{ deployment.networkMode || '未声明' }}</p>
@@ -251,7 +253,7 @@ async function loadHealth() {
     const data = ensureOk(unwrap(await healthApi()), '健康检查失败')
     versionText.value = data.version ? `v${data.version}` : '未知'
     healthStatus.value = data.status === 'ok'
-      ? '正常'
+      ? (data.db === 'ok' ? '正常（数据库正常）' : '正常')
       : `${data.status || '异常'}${data.db ? `（数据库 ${data.db}）` : ''}`
   } catch (e) {
     versionText.value = '未知（健康检查失败）'

@@ -3,7 +3,7 @@
 # 旧部署升级应沿用原来的卷与配置，见 deploy/README.md。
 services:
   lvyou-smsweb:
-    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.5.5}"
+    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.5.6}"
     container_name: lvyou-smsweb
     # 验证通过后如需开机自启，设 LVYOU_RESTART=unless-stopped 并重建容器。
     restart: "${LVYOU_RESTART:-on-failure:3}"

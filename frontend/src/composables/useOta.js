@@ -144,6 +144,11 @@ export function useOta() {
       return
     }
     const targetIds = targets.map(r => r.id)
+    if (targets.some(r => !r.instance_id)) {
+      setNotice('缺少设备身份，请重新检查版本后升级。', 'warn')
+      return
+    }
+    const instances = Object.fromEntries(targets.map(r => [r.id, r.instance_id]))
     const versions = Object.fromEntries(targets.map(r => [r.id, r.newVer]))
     const seq = _checkSeq
     const ok = await dialogStore.confirm({
@@ -162,7 +167,7 @@ export function useOta() {
     _setPhase('upgrading')
     try {
       // 执行集与确认集一致：只发 targetIds。
-      const response = await upgradeOtaBatch(targetIds, versions)
+      const response = await upgradeOtaBatch(targetIds, versions, instances)
       if (seq !== _checkSeq) return
       const data = (response && response.data) || {}
       otaResults.value = mergeUpgradeResults(otaResults.value, targetIds,

@@ -149,10 +149,16 @@ export function useDetail() {
   async function saveSimSingle() {
     const id = currentId()
     if (!id) return
+    const instance = deviceDetail.value.device.instance_id
+    if (!instance) {
+      setNotice('缺少设备身份，请重新打开设备详情。', 'warn')
+      return
+    }
     loading.value = true
     try {
       // F7：查 ok，失败保留输入不清空、不刷新冒充成功
       _data(await saveDeviceSim(id, {
+        expected_instance_id: instance,
         sim1: deviceDetail.value.device.sim1number || '',
         sim2: deviceDetail.value.device.sim2number || ''
       }), '保存失败')

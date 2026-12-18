@@ -1096,6 +1096,31 @@ impl Db {
         self.touch_with_source(id, ts, "probe")
     }
 
+    /// Bind an asynchronous reply to the exact registration and endpoint.
+    pub fn touch_instance(
+        &self,
+        dev: &DeviceRecord,
+        ts: i64,
+        source: &str,
+    ) -> Result<bool, String> {
+        self.touch_bound(
+            dev.id,
+            ts,
+            source,
+            Some((&dev.instance_id, &dev.ip, dev.port)),
+        )
+    }
+
+    pub fn touch_push(
+        &self,
+        id: i64,
+        instance: &str,
+        ts: i64,
+        source: &str,
+    ) -> Result<bool, String> {
+        self.touch_bound(id, ts, source, Some((instance, "", 0)))
+    }
+
     /// 带来源的 lastSeen 刷新。source 取值：heartbeat（998/100
     /// 推送心跳）/ probe（ping/stat/readcard 主动探活）/ scan
     /// （扫描发现，扫描路接线时用）；未知来源原样存（柔性），
@@ -1103,19 +1128,29 @@ impl Db {
     /// 只前进不后退：ts 小于现 lastSeen 时不回拨（时钟偏差/乱序
     /// 推送防把在线设备打回离线），但来源/心跳仍按本次更新。
     pub fn touch_with_source(&self, id: i64, ts: i64, source: &str) -> Result<(), String> {
+        self.touch_bound(id, ts, source, None).map(|_| ())
+    }
+
+    fn touch_bound(
+        &self,
+        id: i64,
+        ts: i64,
+        source: &str,
+        bound: Option<(&str, &str, i64)>,
+    ) -> Result<bool, String> {
         let conn = self.lock()?;
-        conn.execute(
+        let updated = conn.execute(
             "UPDATE devices SET \
              lastSeen=MAX(COALESCE(lastSeen,0), ?2), status='online', \
-             last_seen_source=CASE WHEN ?3='' THEN COALESCE(last_seen_source,'') ELSE ?3 END, \
+             last_seen_source=CASE WHEN ?3='' OR ?2<COALESCE(lastSeen,0) THEN COALESCE(last_seen_source,'') ELSE ?3 END, \
              last_heartbeat_ts=CASE WHEN ?3='heartbeat' \
                  THEN MAX(COALESCE(last_heartbeat_ts,0), ?2) \
                  ELSE COALESCE(last_heartbeat_ts,0) END \
-             WHERE id=?1",
-            params![id, ts, source],
+             WHERE id=?1 AND (?4 IS NULL OR (instance_id=?4 AND (?5='' OR (ip=?5 AND COALESCE(port,80)=?6))))",
+            params![id, ts, source, bound.map(|b|b.0), bound.map(|b|b.1), bound.map(|b|b.2)],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(updated == 1)
     }
 
     // ---- v1.2 A路：推送事件存储 ----
@@ -1374,6 +1409,27 @@ impl Db {
         let Some(cur) = self.get_device(id)? else {
             return Ok(());
         };
+        self.update_instance_stat(&cur, upd).map(|_| ())
+    }
+
+    pub fn update_instance_stat(
+        &self,
+        dev: &DeviceRecord,
+        upd: &StatUpdate,
+    ) -> Result<bool, String> {
+        let id = dev.id;
+        let conn = self.lock()?;
+        let Some(cur) = conn
+            .query_row(
+                &format!("SELECT {DEVICE_COLS} FROM devices WHERE id=?1"),
+                [id],
+                row_to_device,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
         let pick = |new: &Option<String>, old: &str| -> String {
             match new {
                 Some(v) if !v.trim().is_empty() => v.trim().to_string(),
@@ -1403,9 +1459,8 @@ impl Db {
         };
         let model_new = upd.model.clone().or(split_model);
         let fw_new = split_fw.or_else(|| upd.firmware_version.clone());
-        let conn = self.lock()?;
-        conn.execute(
-            "UPDATE devices SET sim1number=?2, sim1operator=?3, sim1signal=?4,              sim1_status=?5, sim1_plmn=?6,              sim2number=?7, sim2operator=?8, sim2signal=?9,              sim2_status=?10, sim2_plmn=?11,              model=?12, firmware_version=?13, current_wifi=?14, wifi_signal=?15              WHERE id=?1",
+        let updated = conn.execute(
+            "UPDATE devices SET sim1number=?2, sim1operator=?3, sim1signal=?4,              sim1_status=?5, sim1_plmn=?6,              sim2number=?7, sim2operator=?8, sim2signal=?9,              sim2_status=?10, sim2_plmn=?11,              model=?12, firmware_version=?13, current_wifi=?14, wifi_signal=?15              WHERE id=?1 AND instance_id=?16 AND ip=?17 AND COALESCE(port,80)=?18",
             params![
                 id,
                 pick(&upd.sim1number, &cur.sim1number),
@@ -1425,10 +1480,11 @@ impl Db {
                     None => cur.current_wifi.clone(),
                 },
                 upd.wifi_signal.unwrap_or(cur.wifi_signal),
+                dev.instance_id,dev.ip,dev.port,
             ],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(updated == 1)
     }
 
     /// 更新缓存的设备 token（ctrl 层抓取/刷新后回写用；token 明文列，

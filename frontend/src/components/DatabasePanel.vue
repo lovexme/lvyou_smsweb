@@ -5,21 +5,34 @@ import { api } from '../api/client'
 const data = ref(null), hours = ref(0), keep = ref(7)
 const busy = ref(false), error = ref(''), message = ref('')
 const fmt = ts => new Date(Number(ts)*1000).toLocaleString('zh-CN',{hour12:false})
-async function run(action='list') {
+const healthLabels = { verified:'校验通过', invalid:'损坏或格式异常', unavailable:'无法校验', unchecked:'未校验' }
+function healthLabel(row) { return healthLabels[row.health] || healthLabels.unchecked }
+async function run(action='list', row=null) {
   if (busy.value) return
   busy.value=true
   error.value=message.value=''
   try {
     const url='/api/database'
+    if (action==='verify') {
+      const { data: checked } = await api.post(url+'/verify', { name: row.name }, { timeout:300000 })
+      if (checked.name !== row.name || !Object.hasOwn(healthLabels, checked.health)) throw Error()
+      row.health = checked.health
+      message.value = row.name + ' · ' + healthLabel(row)
+      return
+    }
     const result=action==='save'
       ? await api.post(url+'/policy',{hours:hours.value,keep:keep.value})
       : action==='create' ? await api.post(url,{}, {timeout:300000}) : await api.get(url)
+    const dirty = data.value && (hours.value !== data.value.policy.hours || keep.value !== data.value.policy.keep)
     data.value=result.data
-    hours.value=data.value.policy.hours
-    keep.value=data.value.policy.keep
+    if (!dirty || action==='save') {
+      hours.value=data.value.policy.hours
+      keep.value=data.value.policy.keep
+    }
     if(action==='create') message.value='已完成备份并通过 SQLite 快速检查。'
     if(action==='save') message.value='已保存。服务每分钟检查一次是否需要备份。'
   } catch(e) {
+    if (action==='verify') row.health='unchecked'
     error.value=e.response?.data?.detail || '未获得操作结果，请刷新列表核对。'
   } finally { busy.value=false }
 }
@@ -36,6 +49,7 @@ onMounted(()=>run())
     <p v-else role="status">{{busy?'正在处理，请稍候…':message}}</p>
     <template v-if="data">
       <p>保存位置 <code>{{data.directory}}</code></p>
+      <p v-if="data.policy_invalid" class="failure" role="alert">已保存的策略无效，自动备份已暂停。请重新选择周期和保留份数后保存。</p>
       <form class="bar" @submit.prevent="run('save')">
         <label>自动备份
           <select class="filter-select" v-model.number="hours" :disabled="busy">
@@ -49,9 +63,12 @@ onMounted(()=>run())
       <p>仅在自动备份成功后清理超过份数的旧自动备份。手动备份一直保留，请留意可用空间。</p>
       <p class="failure" v-if="data.last_error">上次自动备份异常于 {{fmt(data.last_error)}}，请检查服务日志。</p>
       <h3>已有 {{data.total}} 份备份<span v-if="data.total>100"> · 最近 100 份</span></h3>
+      <p v-if="data.items.length">列表显示本次服务运行期间的快速校验结果。重启或文件变化后可重新校验。恢复前请再次校验目标文件。</p>
       <div v-for="row in data.items" :key="row.name" class="bar entry">
         <b>{{row.auto?'自动':'手动'}}</b><span>{{fmt(row.ts)}}</span>
         <code>{{row.name}}</code><span>{{(row.size/1048576).toFixed(2)}} MB</span>
+        <span class="health" :class="row.health">{{healthLabel(row)}}</span>
+        <button class="toolbar-btn" :disabled="busy" :aria-label="'校验 ' + row.name" @click="run('verify',row)">校验</button>
       </div>
     </template>
   </section>
@@ -64,5 +81,7 @@ p{font-size:14px;line-height:1.7;margin:12px 0;color:var(--text-secondary)}
 form,.entry{padding:16px 0;border-top:1px solid var(--border-light);font-size:14px}
 label{display:flex;align-items:center;gap:8px}
 input{padding:8px;border-radius:8px;color:inherit;background:var(--bg-card);border:1px solid var(--border-light);width:76px}
-.failure{color:var(--danger,#dc4949)}.entry code{margin-right:auto}
+.health{font-size:13px;color:var(--text-secondary)}
+.verified{color:var(--success,#15803d)}
+.failure,.invalid,.unavailable{color:var(--danger,#dc4949)}.entry code{margin-right:auto}
 </style>

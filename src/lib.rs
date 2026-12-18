@@ -34,6 +34,7 @@ use std::sync::{Arc, RwLock};
 
 pub struct AppState {
     pub config: Config,
+    started: std::time::Instant,
     pub db: Db,
     /// 当前 UI 口令 argon2 哈希（事实源在 DB settings，此为进程内缓存）。
     pub password_hash: RwLock<String>,
@@ -114,6 +115,7 @@ impl AppState {
             config.dev_allow_loopback,
         ));
         Ok(Arc::new(AppState {
+            started: std::time::Instant::now(),
             config,
             db,
             password_hash: RwLock::new(password_hash),
@@ -135,6 +137,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             get(snapshots::index).post(snapshots::manual),
         )
         .route("/api/database/policy", post(snapshots::save))
+        .route("/api/database/verify", post(snapshots::verify))
         .route("/api/login", post(routes::login))
         .route("/api/me", get(routes::me))
         .route("/api/logout", post(routes::logout))

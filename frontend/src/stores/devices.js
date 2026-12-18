@@ -44,7 +44,20 @@ export const useDevicesStore = defineStore('devices', () => {
   const searchText = ref('')
   const groupFilter = ref('all')
   const selectedIds = ref([])
+  const selectedInstances = ref({})
+
+  // 跨页保留勾选时的设备身份，后台刷新不能悄悄替换选中目标。
+  function replaceSelection(ids) {
+    const previous = selectedInstances.value
+    const page = new Map(devices.value.map(d => [d.id, d.instance_id]))
+    selectedInstances.value = Object.fromEntries(ids.map(id => [
+      id, Object.hasOwn(previous, id) ? previous[id] : page.get(id)
+    ]))
+    selectedIds.value = ids
+  }
   const loading = ref(false)
+  const numbersStale = ref(false)
+  const numbersUpdatedAt = ref(null)
   const devicesStale = ref(false)
   const devicesUpdatedAt = ref(null)
 
@@ -112,13 +125,35 @@ export const useDevicesStore = defineStore('devices', () => {
     }
   }
 
+  async function _refreshNumberPage(seq, extra, visible = () => true) {
+    const active = () => seq === _refreshSeq && visible()
+    try {
+      const page = await _fetchClamped(fetchNumbersPage, numbersPage.value, numbersPageSize.value, extra, active)
+      if (!active()) return false
+      numbers.value = page.items
+      numbersTotal.value = page.total
+      numbersPage.value = page.page
+      numbersPageSize.value = page.pageSize
+      numbersPages.value = page.pages
+      numbersUpdatedAt.value = Date.now()
+      numbersStale.value = false
+      return true
+    } catch (e) {
+      if (!active()) return false
+      numbersStale.value = true
+      throw e
+    }
+  }
+
+  const refreshDeviceStatus = visible => _refreshStatus(_refreshDevicePage, visible)
+  const refreshNumberStatus = visible => _refreshStatus(_refreshNumberPage, visible)
   let _statusBusy = false
-  async function refreshDeviceStatus(visible = () => true) {
+  async function _refreshStatus(fetchPage, visible = () => true) {
     if (loading.value || _statusBusy || _searchDebounce !== null || !visible()) return false
     _statusBusy = true
     const seq = ++_refreshSeq
     try {
-      return await _refreshDevicePage(seq, { q: searchText.value.trim(), group: groupFilter.value }, visible)
+      return await fetchPage(seq, { q: searchText.value.trim(), group: groupFilter.value }, visible)
     } catch {
       return false // stale banner communicates failure without repeating toasts
     } finally {
@@ -136,14 +171,7 @@ export const useDevicesStore = defineStore('devices', () => {
       // unavailable or slow numbers endpoint must not hold that snapshot back.
       const [devResult, numResult] = await Promise.allSettled([
         _refreshDevicePage(seq, extra),
-        _fetchClamped(fetchNumbersPage, numbersPage.value, numbersPageSize.value, extra).then(page => {
-          if (seq !== _refreshSeq) return
-          numbers.value = page.items
-          numbersTotal.value = page.total
-          numbersPage.value = page.page
-          numbersPageSize.value = page.pageSize
-          numbersPages.value = page.pages
-        })
+        _refreshNumberPage(seq, extra)
       ])
       if (seq !== _refreshSeq) return false
       const httpStatus = result => result.reason?.response?.status
@@ -169,7 +197,9 @@ export const useDevicesStore = defineStore('devices', () => {
   }
 
   let _searchDebounce = null
+  let resetting = false
   watch(searchText, () => {
+    if (resetting) return
     if (_searchDebounce) clearTimeout(_searchDebounce)
     _searchDebounce = setTimeout(() => {
       _searchDebounce = null
@@ -177,12 +207,13 @@ export const useDevicesStore = defineStore('devices', () => {
       numbersPage.value = 1
       refresh()
     }, 250)
-  })
+  }, { flush: 'sync' })
   watch(groupFilter, () => {
+    if (resetting) return
     devicesPage.value = 1
     numbersPage.value = 1
     refresh()
-  })
+  }, { flush: 'sync' })
 
   function setDevicesPage(n) {
     const target = Math.max(1, Math.min(devicesPages.value || 1, Number(n) || 1))
@@ -203,14 +234,14 @@ export const useDevicesStore = defineStore('devices', () => {
     const notice = useNoticeStore()
     const idx = selectedIds.value.indexOf(id)
     if (idx > -1) {
-      selectedIds.value.splice(idx, 1)
+      replaceSelection(selectedIds.value.filter(item => item !== id))
       return true
     }
     if (selectedIds.value.length >= BATCH_MAX) {
       notice.set(`单次批量操作最多 ${BATCH_MAX} 台，已达上限，请先取消部分选择`, 'warn')
       return false
     }
-    selectedIds.value.push(id)
+    replaceSelection([...selectedIds.value, id])
     return true
   }
 
@@ -224,7 +255,7 @@ export const useDevicesStore = defineStore('devices', () => {
       devices.value.map(d => d.id),
       BATCH_MAX
     )
-    selectedIds.value = plan.selectedIds
+    replaceSelection(plan.selectedIds)
     if (plan.action === 'deselect-visible' && plan.removed > 0) {
       notice.set(`已取消本页已选 ${plan.removed} 台`, 'info')
     } else if (plan.action === 'blocked') {
@@ -245,7 +276,7 @@ export const useDevicesStore = defineStore('devices', () => {
   }
 
   function clearSelection() {
-    selectedIds.value = []
+    replaceSelection([])
   }
 
   function _assertOk(response, fallback) {
@@ -290,7 +321,7 @@ export const useDevicesStore = defineStore('devices', () => {
     loading.value = true
     try {
       _assertOk(await deleteDeviceById(device.id), '删除失败')
-      selectedIds.value = selectedIds.value.filter(id => id !== device.id)
+      replaceSelection(selectedIds.value.filter(id => id !== device.id))
       notice.set('已删除', 'ok')
       await refresh()
       return true
@@ -327,7 +358,7 @@ export const useDevicesStore = defineStore('devices', () => {
       const deletedIds = new Set(results.filter(r => r.ok).map(r => r.id))
       const failed = results.filter(r => !r.ok)
       // 只清已删台；失败台保留选择，方便核对/重试。
-      selectedIds.value = selectedIds.value.filter(id => !deletedIds.has(id))
+      replaceSelection(selectedIds.value.filter(id => !deletedIds.has(id)))
       const deleted = typeof data.deleted === 'number' ? data.deleted : deletedIds.size
       if (failed.length) {
         const detail = failed
@@ -354,14 +385,18 @@ export const useDevicesStore = defineStore('devices', () => {
     _refreshSeq++
     if (_searchDebounce !== null) clearTimeout(_searchDebounce)
     _searchDebounce = null
+    numbersStale.value = false; numbersUpdatedAt.value = null
     devicesStale.value = false; devicesUpdatedAt.value = null
     devices.value = []; numbers.value = []; groups.value = []
     devicesTotal.value = 0; numbersTotal.value = 0
     devicesOnline.value = 0; devicesOffline.value = 0
     devicesPage.value = 1; numbersPage.value = 1
     devicesPages.value = 0; numbersPages.value = 0
+    // Clearing session filters must not start a new request after logout.
+    resetting = true
     searchText.value = ''; groupFilter.value = 'all'
-    selectedIds.value = []; loading.value = false
+    resetting = false
+    replaceSelection([]); loading.value = false
   }
 
   return {
@@ -379,6 +414,7 @@ export const useDevicesStore = defineStore('devices', () => {
     searchText,
     groupFilter,
     selectedIds,
+    selectedInstances,
     loading,
     uniqueGroups,
     onlineCount,
@@ -388,6 +424,9 @@ export const useDevicesStore = defineStore('devices', () => {
     filteredNumbers,
     devicesStale,
     devicesUpdatedAt,
+    numbersStale,
+    numbersUpdatedAt,
+    refreshNumberStatus,
     refreshDeviceStatus,
     refresh,
     setDevicesPage,

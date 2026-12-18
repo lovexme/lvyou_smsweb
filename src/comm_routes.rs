@@ -816,9 +816,17 @@ enum ClaimOutcome {
 }
 
 /// pending 租约（秒）：见 SMS_PENDING_LEASE_MIN_SECS。
-fn sms_pending_lease_secs(state: &AppState) -> i64 {
+pub(crate) fn sms_pending_lease_secs(state: &AppState) -> i64 {
     let timeout_secs = state.ctrl.timeout.as_secs() as i64;
     SMS_PENDING_LEASE_MIN_SECS.max(timeout_secs.saturating_mul(4) + 30)
+}
+
+fn ledger_status(status: &str, created: Option<i64>, cutoff: i64) -> &str {
+    match status {
+        "dispatched" if created.is_some_and(|t| t >= cutoff) => "pending",
+        "dispatched" => "unknown",
+        other => other,
+    }
 }
 
 fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<ClaimOutcome, String> {
@@ -950,7 +958,7 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
     // 仍在 claim 的 DB 锁内；查询失败不能当作「没有历史记录」。
     if let Some(key) = claim.key.strip_prefix("cid:") {
         let row = conn.query_row(
-            "SELECT device_id,slot,phone,content,status FROM sms_sent WHERE request_key=?1",
+            "SELECT device_id,slot,phone,content,status,created_ts FROM sms_sent WHERE request_key=?1",
             [key],
             |r| {
                 Ok((
@@ -959,18 +967,16 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
                 ))
             },
         );
         match row {
-            Ok((id, slot, phone, content, status)) => {
+            Ok((id, slot, phone, content, status, created)) => {
                 if sha256_hex(&format!("{id}|{slot}|{phone}|{content}")) != claim.fingerprint {
                     return Ok(ClaimOutcome::Conflict);
                 }
-                let status = match status.as_str() {
-                    "dispatched" => "pending",
-                    other => other,
-                };
+                let status = ledger_status(&status, created, now.saturating_sub(lease));
                 return Ok(ClaimOutcome::Replay(
                     200,
                     json!({
@@ -1153,8 +1159,48 @@ fn sms_sent_finish(state: &AppState, request_key: &str, status: &str, detail: &s
     }
 }
 
+// Keep older clients working, but never discard a supplied confirmation binding.
+pub(crate) fn verify_instance(dev: &DeviceRecord, body: &Value) -> ApiResult<()> {
+    if let Some(expected) = body.get("expected_instance_id") {
+        if dev.instance_id.is_empty() || expected.as_str() != Some(dev.instance_id.as_str()) {
+            return Err(ApiError::bad_request("设备身份已变化，请刷新后重新选择"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_batch_instances(slots: &[Slot], body: &Value) -> ApiResult<()> {
+    let Some(expected) = body.get("expected_instances") else {
+        return Ok(());
+    };
+    if expected.as_object().map(|m| m.len()) != Some(slots.len())
+        || slots.iter().any(|slot| match slot {
+            Slot::Missing(_) => true,
+            Slot::Device(dev) => {
+                dev.instance_id.is_empty()
+                    || expected.get(dev.id.to_string()).and_then(Value::as_str)
+                        != Some(dev.instance_id.as_str())
+            }
+        })
+    {
+        return Err(ApiError::bad_request("设备身份已变化，请刷新并重新确认"));
+    }
+    Ok(())
+}
+
+// Recheck after waiting for the per-device write lock. A batch may have
+// queued this target before a rescan moved it to a different address.
+pub(crate) fn same_target(state: &AppState, dev: &DeviceRecord) -> bool {
+    matches!(state.db.get_device(dev.id), Ok(Some(current)) if
+        !dev.instance_id.is_empty() && dev.instance_id == current.instance_id &&
+        dev.dev_id == current.dev_id && dev.mac == current.mac &&
+        dev.ip == current.ip && dev.port == current.port &&
+        dev.user == current.user && dev.passwd == current.passwd)
+}
+
 /// 发送前以当前设备行校验卡槽。旧调用未传号码时仍兼容无心跳信息的设备。
 fn verify_sender(state: &AppState, dev: &DeviceRecord, slot: i64, body: &Value) -> ApiResult<()> {
+    verify_instance(dev, body)?;
     let (number, status) = if slot == 1 {
         (&dev.sim1number, &dev.sim1_status)
     } else {
@@ -1272,14 +1318,7 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
             rusqlite::params![key, device_id, slot, phone, content],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
         ) {
-            Ok((s, created)) if s == "dispatched" => {
-                if created.is_some_and(|t| t >= cutoff) {
-                    "pending".to_string()
-                } else {
-                    "unknown".to_string()
-                }
-            }
-            Ok((s, _)) => s,
+            Ok((s, created)) => ledger_status(&s, created, cutoff).to_string(),
             Err(rusqlite::Error::QueryReturnedNoRows) => "unknown".to_string(),
             Err(_) => return Err(ApiError::internal("读取发送记录失败")),
         };
@@ -1355,6 +1394,25 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
         Err(e) => {
             sms_release(&state, &claim);
             return Err(e);
+        }
+    };
+    // Do not leave a claimed SMS waiting indefinitely behind a long OTA.
+    let Ok(_guard) = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::db::device_write_lock(dev.id).lock_owned(),
+    )
+    .await
+    else {
+        sms_release(&state, &claim);
+        return Err(ApiError::bad_request("设备正忙，短信未下发，请稍后重试"));
+    };
+    let dev = match get_device_or_404(&state, device_id, "设备不存在") {
+        Ok(fresh) if fresh.instance_id == dev.instance_id && !dev.instance_id.is_empty() => fresh,
+        _ => {
+            sms_release(&state, &claim);
+            return Err(ApiError::bad_request(
+                "设备身份已变化，短信未下发，请重新选择",
+            ));
         }
     };
     if let Err(e) = verify_sender(&state, &dev, slot, &body) {
@@ -1447,6 +1505,9 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
             json!(recovered_from_unknown),
         );
         obj.insert("finalize_failed".into(), json!(false));
+    }
+    if sent_status == "accepted" {
+        let _ = state.db.touch_instance(&dev, now_ts(), "probe");
     }
     let ledger_ok = sms_sent_finish(&state, &sent_request_key, sent_status, &sent_detail);
     if !ledger_ok {
@@ -1543,7 +1604,19 @@ async fn tel_dial(
         DIAL_RATE_LIMIT,
         "拨号过于频繁，请稍后再试",
     )?;
+    let before = get_device_or_404(&state, device_id, "设备不存在")?;
+    let _guard = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::db::device_write_lock(device_id).lock_owned(),
+    )
+    .await
+    .map_err(|_| ApiError::bad_request("设备正忙，拨号未下发，请稍后重试"))?;
     let dev = get_device_or_404(&state, device_id, "设备不存在")?;
+    if before.instance_id.is_empty() || dev.instance_id != before.instance_id {
+        return Err(ApiError::bad_request(
+            "设备身份已变化，拨号未下发，请重新选择",
+        ));
+    }
     verify_sender(&state, &dev, slot, &body)?;
     let params: Vec<String> = vec![
         slot.to_string(),
@@ -1566,6 +1639,9 @@ async fn tel_dial(
     {
         Ok(outcome) => {
             let status = outcome.call_status();
+            if matches!(status, CallStatus::Accepted | CallStatus::Completed) {
+                let _ = state.db.touch_instance(&dev, now_ts(), "probe");
+            }
             let message = if !outcome.note.is_empty() {
                 outcome.note.clone()
             } else {
@@ -1844,6 +1920,7 @@ async fn wifi_apply_one(
         let (status, text) =
             digest_req(&state, &dev, "GET", &uri, None, ctrl_timeout(&state)).await?;
         check_write_response(status, &text)?;
+        let _ = state.db.touch_instance(&dev, now_ts(), "probe");
         // 写后回读：askwfstore 列表须含目标 ssid（大小写不敏感，
         // 设备可能小写化 ssid，mock 同此形态，待真机校准）
         let outcome = state
@@ -2095,6 +2172,13 @@ async fn sim_apply(
     sim1: &str,
     sim2: &str,
 ) -> Result<(), CtrlError> {
+    let _guard = crate::db::device_write_lock(dev.id).lock_owned().await;
+    if !same_target(state, dev) {
+        return Err(CtrlError::BusinessFailed {
+            code: None,
+            detail: "设备身份已变化，未下发 SIM 修改，请重新选择".into(),
+        });
+    }
     let form = format!(
         "sim1Phnum={}&sim2Phnum={}",
         pct_encode(sim1),
@@ -2135,12 +2219,18 @@ async fn sim_apply(
             mask_phone(&read2)
         )));
     }
-    db_exec(
+    let updated = db_exec(
         state,
-        "UPDATE devices SET sim1number=?2, sim2number=?3 WHERE id=?1",
-        &[&dev.id, &sim1, &sim2],
+        "UPDATE devices SET sim1number=?2, sim2number=?3 WHERE id=?1 AND instance_id=?4 AND ip=?5 AND COALESCE(port,80)=?6",
+        &[&dev.id, &sim1, &sim2, &dev.instance_id, &dev.ip, &dev.port],
     )
     .map_err(|_| CtrlError::UnknownOutcome("设备已更新但数据库回写失败，请核对".into()))?;
+    if updated != 1 {
+        return Err(CtrlError::UnknownOutcome(
+            "回读时设备身份或地址已变化，未回写号码，请核对".into(),
+        ));
+    }
+    let _ = state.db.touch_instance(dev, now_ts(), "probe");
     Ok(())
 }
 
@@ -2162,6 +2252,7 @@ async fn sim_one(
     let (sim1, sim2) = parse_sim_fields(&body)?;
     // 原版单台 SIM 404 文案 Device not found，保持对等
     let dev = get_device_or_404(&state, id, "Device not found")?;
+    verify_instance(&dev, &body)?;
     match sim_apply(&state, &dev, &sim1, &sim2).await {
         Ok(()) => {
             audit(
@@ -2220,6 +2311,7 @@ async fn sim_batch(
     }
     let (sim1, sim2) = parse_sim_fields(&body)?;
     let slots = resolve_slots(&state, &ids);
+    verify_batch_instances(&slots, &body)?;
     for slot in &slots {
         if let Slot::Missing(id) = slot {
             audit(&state, "sim_batch", Some(*id), &ip, "failed: 设备不存在");
@@ -2298,6 +2390,12 @@ async fn ota_check_device(
     dev: &DeviceRecord,
     timeout: Duration,
 ) -> Result<OtaInfo, CtrlError> {
+    if !same_target(state, dev) {
+        return Err(CtrlError::BusinessFailed {
+            code: None,
+            detail: "设备身份或地址已变化，请重新检查".into(),
+        });
+    }
     let (status, text) = digest_req(state, dev, "GET", "/ota?a=chkNewVer", None, timeout).await?;
     if status != 200 {
         return Err(CtrlError::Http {
@@ -2324,12 +2422,20 @@ async fn ota_check_device(
         _ => false,
     };
     let has_update = has_flag || (!new.is_empty() && new != current);
-    if !current.is_empty() {
-        let _ = db_exec(
+    if !same_target(state, dev)
+        || !matches!(state.db.touch_instance(dev, now_ts(), "probe"), Ok(true))
+    {
+        return Err(CtrlError::BusinessFailed {
+            code: None,
+            detail: "无法确认设备身份，请重新检查".into(),
+        });
+    }
+    if !current.is_empty() && !matches!(db_exec(
             state,
-            "UPDATE devices SET firmware_version=?2 WHERE id=?1",
-            &[&dev.id, &current],
-        );
+            "UPDATE devices SET firmware_version=?2 WHERE id=?1 AND instance_id=?3 AND ip=?4 AND COALESCE(port,80)=?5",
+            &[&dev.id, &current, &dev.instance_id, &dev.ip, &dev.port],
+        ), Ok(1)) {
+        return Err(CtrlError::UnknownOutcome("设备身份已变化或版本保存失败，请重新检查".into()));
     }
     Ok(OtaInfo {
         current,
@@ -2397,6 +2503,7 @@ async fn ota_check(
                         );
                         json!({
                             "id": dev.id, "ip": dev.ip, "ok": true,
+                            "instance_id": dev.instance_id,
                             "hasUpdate": info.has_update,
                             "currentVer": info.current, "newVer": info.new,
                             "status": if info.has_update { "update_available" } else { "latest" },
@@ -2461,6 +2568,8 @@ async fn ota_upgrade_one(
         );
         v
     };
+    // Hold the same lock used by scan/delete through preflight, trigger and readback.
+    let _guard = crate::db::device_write_lock(dev.id).lock_owned().await;
     let info = match ota_check_device(&state, &dev, ctrl_timeout(&state)).await {
         Ok(info) => info,
         Err(e) => {
@@ -2643,6 +2752,7 @@ async fn ota_upgrade(
     }
     ota_rate_gate(&state, &ip)?;
     let slots = resolve_slots(&state, &ids);
+    verify_batch_instances(&slots, &body)?;
     for slot in &slots {
         if let Slot::Missing(id) = slot {
             audit(&state, "ota_upgrade", Some(*id), &ip, "failed: 设备不存在");

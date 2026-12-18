@@ -563,6 +563,7 @@ async fn read_config(state: &AppState, dev: &DeviceRecord) -> Result<String, Dev
         .get("data")
         .and_then(|d| d.get("PROPF"))
         .ok_or_else(|| DevError::new("读取配置失败"))?;
+    let _ = state.db.touch_instance(dev, now_ts(), "probe");
     match propf {
         Value::String(s) => Ok(s.clone()),
         other => Ok(other.to_string()),

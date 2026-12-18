@@ -19,12 +19,14 @@ test('交替发送 A、B、A，分别按首次点击防重；会话清理不留�
 })
 
 test('同卡槽必须仍可用且号码一致；支持跨页和中途换卡', async () => {
-  const sender = {deviceId: 3, slot: 1, number: '10086'}
-  const row = {...sender, available:true}
+  const sender = {deviceId: 3, slot: 1, number: '10086', instanceId: 'original'}
+  const row = {...sender, instance_id:'original', available:true}
   const check = override => verifySender(sender, async ({page}) => ({
     pages: 2, items:[page === 1 ? {...row, deviceId: 2} : {...row,...override}]
   }), () => true)
   assert.equal(await check({}), true)
+  assert.equal(await check({instance_id:'replacement'}), false)
+  assert.equal(await check({instance_id:undefined}), false)
   assert.equal(await check({available:false}), false)
   assert.equal(await check({number:'10010'}), false)
   assert.equal(await check({slot:2}), false)

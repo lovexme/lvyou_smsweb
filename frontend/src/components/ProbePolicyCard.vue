@@ -3,7 +3,7 @@
     <p v-if="loading" class="setting-desc" role="status">正在读取探活设置…</p>
     <template v-else-if="policy">
       <p class="setting-desc">
-        当前：{{ describe(policy.effective_interval_seconds) }}。在线判定窗口：{{ describe(policy.offline_window_seconds, true) }}。
+        当前探活{{ describe(policy.effective_interval_seconds) }}，在线判定窗口 {{ describe(policy.offline_window_seconds, true) }}。
       </p>
       <form class="form-grid probe-form" @submit.prevent="save">
         <label for="probe-interval" class="setting-label">后台探活间隔</label>
@@ -21,19 +21,36 @@
             :max="maxMinutes" step="1" :disabled="saving" aria-describedby="probe-help" />
         </template>
         <p id="probe-help" class="setting-desc">
-          每轮最多同时探测 {{ policy.max_parallel }} 台，不会叠加下一轮。设备多时可先保留当前间隔。
+          每轮最多同时探测 {{ policy.max_parallel }} 台。近期在线的设备如遇连接超时，重试失败后会安排一次复查。
         </p>
         <p v-if="estimate !== null" class="setting-desc">
-          {{ policy.device_count }} 台设备，预计每小时约 {{ estimate }} 次基础探活（不含重试；大批设备耗时较长时实际会更少）。
+          按{{ dirty ? '所选' : '当前' }}间隔估算，{{ policy.device_count }} 台设备每小时约 {{ estimate }} 次基础探活，不含重试和复查。
         </p>
         <p v-if="warning" class="setting-desc probe-warning" role="status">{{ warning }}</p>
-        <p class="setting-desc">如果设备反复离线，先查看设备详情的「最近在线」和容器探活日志。</p>
         <div>
-          <button class="btn-confirm" type="submit" :disabled="!request || saving || !dirty">
+          <button class="btn-confirm" type="submit" :disabled="!request || saving || refreshing || !dirty">
             {{ saving ? '保存中…' : '保存' }}
           </button>
         </div>
       </form>
+      <div class="probe-summary">
+        <div class="probe-head">
+          <span class="setting-label">上轮探活</span>
+          <button class="btn-cancel btn-sm" type="button" :disabled="saving || refreshing" @click="refreshSummary">
+            {{ refreshing ? '刷新中…' : '刷新统计' }}
+          </button>
+        </div>
+        <div class="setting-desc" aria-live="polite">
+          <template v-if="lastRound">
+            <p>{{ prettyTime(lastRound.finished_ts) }} 完成，耗时 {{ elapsed }}。</p>
+            <p>
+              已刷新 {{ lastRound.refreshed }} 台<span v-if="lastRound.recovered">（含复查恢复 {{ lastRound.recovered }} 台）</span>，未刷新 {{ lastRound.failed }} 台。
+            </p>
+            <p v-if="lastRound.failed">未刷新的设备仍按最近在线时间判定状态。</p>
+          </template>
+          <p v-else>暂无已完成的探活记录。</p>
+        </div>
+      </div>
     </template>
     <p v-if="message" class="setting-desc" role="status">{{ message }}</p>
     <button v-if="!policy && !loading" class="btn-cancel" type="button" @click="load">重试</button>
@@ -42,6 +59,7 @@
 
 <script setup>
 import { computed, onMounted, ref } from 'vue'
+import { prettyTime } from '../utils/format'
 import { api, ensureOk, errText, unwrap } from '../api/client'
 import { asProbePolicy, probeChoice, probeLoad, PROBE_PRESET_MINUTES } from '../utils/probePolicy'
 
@@ -52,6 +70,12 @@ const customMinutes = ref('')
 const loading = ref(true)
 const saving = ref(false)
 const message = ref('')
+const refreshing = ref(false)
+const lastRound = computed(() => policy.value?.last_round)
+const elapsed = computed(() => {
+  const ms = lastRound.value?.duration_ms
+  return ms < 1000 ? `${ms} 毫秒` : `${(ms / 1000).toFixed(1)} 秒`
+})
 
 const minMinutes = computed(() => Math.ceil((policy.value?.minimum_interval_seconds ?? 300) / 60))
 const maxMinutes = computed(() => Math.floor(((policy.value?.offline_window_seconds ?? 0) - 1) / 60))
@@ -105,8 +129,24 @@ async function load() {
   }
 }
 
+async function refreshSummary() {
+  if (saving.value || refreshing.value) return
+  refreshing.value = true
+  message.value = ''
+  try {
+    const data = ensureOk(unwrap(await api.get(endpoint)), '读取探活统计失败')
+    // Preserve unsaved interval edits. This action never contacts devices.
+    policy.value.last_round = data.last_round
+    policy.value.device_count = data.device_count
+  } catch (e) {
+    message.value = errText(e, '刷新统计失败，已保留上次结果')
+  } finally {
+    refreshing.value = false
+  }
+}
+
 async function save() {
-  if (!request.value || saving.value || !dirty.value) return
+  if (!request.value || saving.value || refreshing.value || !dirty.value) return
   saving.value = true
   message.value = ''
   try {
@@ -128,4 +168,6 @@ onMounted(load)
 .probe-form .form-select, .probe-form .form-input { width: 100%; min-width: 0; }
 .probe-form .probe-warning { color: var(--text-secondary); font-weight: 500; }
 .probe-card > .btn-cancel { justify-self: start; }
+.probe-summary { border-top: 1px solid var(--border); padding-top: 12px; }
+.probe-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
 </style>

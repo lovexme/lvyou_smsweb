@@ -33,6 +33,11 @@
       </button>
     </div>
 
+    <p v-if="devicesStore.numbersStale" class="numbers-stale" role="status">
+      {{ devicesStore.numbersUpdatedAt
+        ? '暂时无法获取号码状态，显示上次结果（' + new Date(devicesStore.numbersUpdatedAt).toLocaleTimeString() + '）。'
+        : '暂时无法获取号码状态，请稍后刷新。' }}
+    </p>
     <NumbersTable />
 
     <!-- 单分页：NumbersTable 内已删分页器（修原版双分页，F-20） -->
@@ -47,7 +52,8 @@
 </template>
 
 <script setup>
-import { onMounted } from 'vue'
+import { startVisiblePoll } from '../utils/inbox54'
+import { onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { useAuthStore, useDevicesStore, useNoticeStore, useScanStore } from '../stores'
@@ -73,10 +79,16 @@ async function handleLogout() {
   router.push('/login')
 }
 
+let stopPoll
+const visible = () => !!stopPoll && !document.hidden && authStore.authed && router.currentRoute.value.path === '/numbers'
+onUnmounted(() => { stopPoll?.(); stopPoll = null })
+
 onMounted(async () => {
+  stopPoll = startVisiblePoll(() => devicesStore.refreshNumberStatus(visible), 45000)
   // 直达号码页必须拉数据（修原版只 restore 不 refresh、直达为空，F-20）。
   // 搜索/分页参数由 devices store 统一带 q/group/page/page_size 对齐后端。
   const ok = await authStore.restore()
+  if (!stopPoll) return
   if (ok) {
     await devicesStore.refresh()
   } else if (authStore.status === 'guest') {
@@ -88,3 +100,6 @@ onMounted(async () => {
 })
 </script>
 
+<style scoped>
+.numbers-stale { margin: 0 0 12px; font-size: .9rem; }
+</style>

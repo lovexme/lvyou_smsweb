@@ -677,3 +677,62 @@ async fn comm_send_records_sent_and_replay_no_duplicate() {
     assert!(gen_key.starts_with("gen-"), "{gen_key}");
     assert_eq!(sent_status(&state, &gen_key), "accepted");
 }
+
+#[tokio::test]
+async fn sent_history_uses_lookup_lease_and_accepts_late_receipts() {
+    let state = make_state();
+    let dev = insert_device(&state, "lease", "192.168.1.87", 80);
+    let now = now_ts();
+    for (key, status, age) in [
+        ("fresh", "dispatched", 0),
+        ("expired", "dispatched", 3600),
+        ("uncertain", "unknown", 60),
+        ("done", "delivered", 7200),
+    ] {
+        seed_sent(&state, key, dev, 1, "13800138000", status, now - age);
+    }
+    let app = inbox_app(state.clone());
+    for (filter, expected, total, first) in [
+        ("pending", "pending", 1, "fresh"),
+        ("dispatched", "pending", 1, "fresh"),
+        ("unknown", "unknown", 2, "uncertain"),
+        ("unknown&page=2", "unknown", 2, "expired"),
+        ("unknown&q=expired", "unknown", 1, "expired"),
+        ("delivered", "delivered", 1, "done"),
+    ] {
+        let uri = format!("/api/sms/sent?device_id={dev}&page_size=1&status={filter}");
+        let (http, _, data) = send(&app, Method::GET, &uri, None, None, None).await;
+        assert_eq!(http, StatusCode::OK, "{data}");
+        assert_eq!(data["total"], total, "{data}");
+        assert_eq!(data["items"][0]["status"], expected, "{data}");
+        assert_eq!(data["items"][0]["request_key"], first, "{data}");
+        if first == "expired" {
+            assert!(data["items"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("避免重复"));
+        }
+    }
+    assert_eq!(sent_status(&state, "expired"), "dispatched");
+    apply_sms_push_input(
+        &state,
+        &push_input(
+            509,
+            502,
+            Some(dev),
+            json!({"type":502,"tid":"expired","slot":1,"phNum":"13800138000","msgTs":now}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(sent_status(&state, "expired"), "sent");
+    let (_, _, data) = send(
+        &app,
+        Method::GET,
+        "/api/sms/sent?status=unknown",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(data["total"], 1, "{data}");
+}

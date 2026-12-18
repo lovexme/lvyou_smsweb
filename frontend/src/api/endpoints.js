@@ -196,7 +196,7 @@ export function dialDevice(payload) {
 export function hangupDevice(deviceId, slot) {
   const payload =
     deviceId && typeof deviceId === 'object'
-      ? { deviceId: deviceId.deviceId, slot: deviceId.slot }
+      ? { deviceId: deviceId.deviceId, slot: deviceId.slot, expected_instance_id: deviceId.expected_instance_id }
       : { deviceId, slot }
   if (payload.slot === undefined || payload.slot === null) delete payload.slot
   return api.post('/api/tel/hangup', payload, T_COMM)
@@ -312,10 +312,10 @@ export function checkOtaBatch(deviceIds) {
 // 调用方必须先经用户确认弹窗；此处带 confirm:true（后端无 confirm 整批 400）。
 // results status: upgraded|latest|pending|unknown|error，pending/unknown
 // 表示未确认，不得显示成功或失败定论。
-export function upgradeOtaBatch(deviceIds, expectedVersions) {
+export function upgradeOtaBatch(deviceIds, expectedVersions, expectedInstances) {
   return api.post(
     '/api/devices/batch/ota/upgrade',
-    { device_ids: deviceIds, confirm: true, expected_versions: expectedVersions },
+    { device_ids: deviceIds, confirm: true, expected_versions: expectedVersions, expected_instances: expectedInstances },
     T_BATCH
   )
 }

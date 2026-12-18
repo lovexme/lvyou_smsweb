@@ -106,7 +106,7 @@
             <span
               v-if="tab === 'sent'"
               :class="['status-pill', 'tone-' + sentStatusMeta(item.status).tone]"
-            >{{ item.status === 'sent' && item.parts?.length > 1 ? '已提交运营商' : sentStatusMeta(item.status).label }}</span>
+            >{{ sentStatusMeta(item.status).label }}</span>
             <span class="msg-time">{{ formatTs(tab === 'inbox' ? item.received_ts : item.created_ts) }}</span>
           </span>
           <span :class="['msg-content', { expanded: expandedId === item.id }]">{{ item.content }}</span>

@@ -684,3 +684,68 @@ async fn ota_binds_confirmed_candidate_before_trigger() {
     let (_, accepted, _) = fx.post(path, body).await;
     assert_eq!(accepted["results"][0]["status"], "upgraded");
 }
+
+#[tokio::test]
+async fn stale_confirmation_never_targets_a_new_instance() {
+    use serde_json::json;
+    let fx = fixture().await;
+    let id = fx.device_id;
+    let (_, checked, _) = fx
+        .post("/api/devices/batch/ota/check", json!({"device_ids":[id]}))
+        .await;
+    let instance = checked["results"][0]["instance_id"].as_str().unwrap();
+    assert!(!instance.is_empty());
+    let before = fx.mock_requests();
+    fx.state
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE devices SET instance_id='replacement' WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    let batch = json!({(id.to_string()): instance});
+    let single = format!("/api/devices/{id}/sim");
+    for (uri, body) in [
+        (
+            "/api/devices/batch/ota/upgrade",
+            json!({"device_ids":[id],"confirm":true,"expected_instances":batch,"expected_versions":{(id.to_string()):"1.1.0"}}),
+        ),
+        (
+            "/api/devices/batch/sim",
+            json!({"device_ids":[id],"confirm":true,"sim1":"13700137001","sim2":"13600136001","expected_instances":batch}),
+        ),
+        (
+            single.as_str(),
+            json!({"sim1":"13700137001","sim2":"13600136001","expected_instance_id":instance}),
+        ),
+        (
+            "/api/sms/send-direct",
+            json!({"deviceId":id,"slot":1,"phone":"10086","content":"test","expected_instance_id":instance}),
+        ),
+        (
+            "/api/tel/dial",
+            json!({"deviceId":id,"slot":1,"phone":"10086","expected_instance_id":instance}),
+        ),
+    ] {
+        let (status, _, raw) = fx.post(uri, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {raw}");
+        assert!(raw.contains("设备身份已变化"), "{uri} {raw}");
+    }
+    assert_eq!(fx.mock_requests(), before);
+}
+
+#[tokio::test]
+async fn expired_ledger_resubmission_is_unknown_without_dispatch() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    fx.state.db.0.lock().unwrap().execute(
+        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,created_ts,updated_ts) VALUES ('old-ledger',?1,1,'10086','fixture','dispatched',1,1)",[id]
+    ).unwrap();
+    let (http, body, raw) = fx.post("/api/sms/send-direct", serde_json::json!({"deviceId":id,"slot":1,"phone":"10086","content":"fixture","client_request_id":"old-ledger"})).await;
+    assert_eq!(http, StatusCode::OK, "{raw}");
+    assert_eq!(body["status"], "unknown", "{raw}");
+    assert!(fx.mock_requests().is_empty());
+}

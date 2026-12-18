@@ -92,12 +92,12 @@ const DURATION_MAX = 3600
 function parseSenderValue(target = fromSelected) {
   const raw = String(target.value || '')
   const parts = raw.split('|')
-  if (parts.length !== 3 || !parts[2].trim() || !parts[0] || !parts[1]) return null
+  if (parts.length !== 4 || !parts[3].trim() || !parts[2].trim() || !parts[0] || !parts[1]) return null
   const deviceId = Number(parts[0])
   const slot = Number(parts[1])
   if (!Number.isInteger(deviceId) || deviceId <= 0) return null
   if (slot !== 1 && slot !== 2) return null
-  return { deviceId, slot, number: parts[2].trim() }
+  return { deviceId, slot, number: parts[2].trim(), instanceId: parts[3] }
 }
 
 function senderLabel(sender) {
@@ -213,6 +213,7 @@ export function useMessaging() {
       if (seq !== _sessionSeq) return
       const resp = await sendSms({
         expected_number: plan.reused ? undefined : sender.number,
+        expected_instance_id: plan.reused ? undefined : sender.instanceId,
         deviceId: sender.deviceId,
         phone,
         content: text,
@@ -292,6 +293,7 @@ export function useMessaging() {
       dialStatusText.value = `拨号请求下发中（目标：${target.label}）...`
       const resp = await dialDevice({
         expected_number: sender.number,
+        expected_instance_id: sender.instanceId,
         deviceId: sender.deviceId,
         phone,
         slot: sender.slot,
@@ -341,7 +343,7 @@ export function useMessaging() {
     }
     const target = { ...sender, label: senderLabel(sender) }
     const seq = _sessionSeq
-    if (lastDialTarget && (lastDialTarget.label !== target.label || lastDialTarget.number !== target.number)) {
+    if (lastDialTarget && (lastDialTarget.instanceId !== target.instanceId || lastDialTarget.label !== target.label || lastDialTarget.number !== target.number)) {
       const card = dialSender.value
       const ok = await dialogStore.confirm({
         title: '确认挂机目标',
@@ -355,7 +357,7 @@ export function useMessaging() {
     hangupStatusText.value = `挂机请求下发中（目标：${target.label}）...`
     hangupStatusTone.value = 'info'
     try {
-      const resp = await hangupDevice(sender.deviceId, sender.slot)
+      const resp = await hangupDevice({ deviceId: sender.deviceId, slot: sender.slot, expected_instance_id: sender.instanceId })
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
       // 响应回显 device_id/slot 时以回显为准核对目标展示。

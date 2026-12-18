@@ -489,6 +489,8 @@ pub async fn deployment(State(state): State<Arc<AppState>>) -> Response {
         "port": state.config.port,
         "container": std::env::var("BMCONTAINER").as_deref() == Ok("1"),
         "networkMode": mode,
+        "arch": std::env::consts::ARCH,
+        "uptime_seconds": state.started.elapsed().as_secs(),
     }))
 }
 

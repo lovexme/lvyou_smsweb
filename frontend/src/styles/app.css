@@ -501,7 +501,10 @@ body {
 .batch-cancel:hover { background: rgba(255,255,255,0.15); }
 
 /* ── Select bar ── */
+.selection-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .select-bar {
+  flex-wrap: wrap;
+  gap: 10px;
   background: var(--bg-card);
   padding: 12px 18px;
   border-radius: var(--radius-md);

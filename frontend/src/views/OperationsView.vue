@@ -1,10 +1,10 @@
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '../stores'
-import { api } from '../api/client'
+import { storeToRefs } from 'pinia'
 import { useTheme } from '../composables/useTheme'
-import { registerSessionReset } from '../utils/sessionReset'
+import { useOperationsStore } from '../stores/operations'
 import AppHeader from '../components/AppHeader.vue'
 import BackupPanel from '../components/BackupPanel.vue'
 import DatabasePanel from '../components/DatabasePanel.vue'
@@ -15,7 +15,10 @@ const auth = useAuthStore()
 const route = useRoute(), router = useRouter()
 const tabs = { overview: '运行概览', alerts: '设备告警', tasks: '批量任务', backups: '配置备份', database:'数据库备份', timeline:'设备时间线' }
 const tab = computed(() => Object.hasOwn(tabs, route.query.tab) ? route.query.tab : 'overview')
-const busy = ref(false), report = ref(null), error = ref('')
+const ops = useOperationsStore()
+const { busy, report, error, notice, notify, notifyHelp, prompting } = storeToRefs(ops)
+const { load, toggleNotify } = ops
+const deviceId = computed({ get: () => ops.deviceId, set: ops.selectDevice })
 const metric = ref('incoming'), filter = ref('all'), page = ref(1)
 const metrics = { incoming:'收件', outgoing:'发送记录', failed:'发送失败', delivered:'确认送达', calls:'通话', online:'在线率', signal:'信号' }
 const percent = computed(()=>['signal','online'].includes(metric.value))
@@ -33,64 +36,13 @@ watch(filter,()=> { page.value=1 })
 function viewDevice(item) {
   router.push({ path: '/dashboard', query: { deviceId: String(item.id) } })
 }
-const deviceId=ref(0), notice=ref(''), notify=ref(false), notifyHelp=ref('')
 const deviceNames=computed(()=>new Map((report.value?.devices || []).map(d=>[d.id,d.name])))
 const history=computed(()=>(report.value?.history||[]).filter(d=>!deviceId.value || deviceId.value===d.id))
 const points=computed(()=>deviceId.value ? history.value.slice(0,24).reverse() : [])
-async function toggleNotify(){
-  notifyHelp.value=''
-  if(notify.value){notify.value=false;return}
-  try{
-    if(!window.isSecureContext || !window.Notification) throw Error()
-    notify.value=await Notification.requestPermission()==='granted'
-    if(!notify.value)notifyHelp.value='未获得通知权限，继续使用站内提醒。'
-  }catch{ notifyHelp.value='浏览器通知不可用，请使用支持通知的 HTTPS 页面。' }
-}
-function announce(next){
-  const prev=report.value?.devices
-  if(!prev)return
-  const states=new Map(prev.map(d=>[d.id,d.online]))
-  const changes=(next.devices||[]).filter(d=>states.has(d.id)&&states.get(d.id)!==d.online)
-  if(!changes.length)return
-  const body=changes.slice(0,3).map(d=>d.name+' #'+d.id+(d.online?' 恢复在线':' 离线')).join('、')
-       +(changes.length>3?' 等 '+changes.length+' 台设备状态变化':'')
-  notice.value=fmt(next.ts)+' · '+body
-  if(notify.value){
-    try{new Notification('设备状态变化',{body,tag:'ops-device-change'})}
-    catch{notify.value=false;notifyHelp.value='浏览器通知失败，继续使用站内提醒。'}
-  }
-}
 function openTimeline(id){
   deviceId.value=id
   router.push({path:'/operations',query:{tab:'timeline'}})
 }
-watch(deviceId,()=>{
-  seq++
-  busy.value=false
-  if(report.value)report.value.history=[]
-  load()
-})
-let seq=0, timer
-function clear(){ seq++; clearInterval(timer); report.value=null; busy.value=false }
-const unregister=registerSessionReset(clear)
-async function load(){
-  if(busy.value || auth.status!=='authed')return
-  const ticket=++seq
-  busy.value=true
-  try {
-    const {data}=await api.get('/api/operations',{params:deviceId.value?{device_id:deviceId.value}:{}})
-    if(ticket!==seq)return
-    if(!data.ok || !Array.isArray(data.days))throw Error()
-    announce(data)
-    report.value=data
-    error.value=''
-  }catch{
-    if(ticket===seq)error.value='统计加载失败。请刷新重试，已有数据保留上次结果。'
-  }finally{if(ticket===seq)busy.value=false}
-}
-function resume(){ if(!document.hidden)load() }
-onMounted(()=>{ load(); timer=setInterval(resume,20000); document.addEventListener('visibilitychange',resume) })
-onUnmounted(()=>{clear();unregister();document.removeEventListener('visibilitychange',resume)})
 async function logout(){ await auth.logout(true); router.push('/login') }
 const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '暂无记录'
 </script>
@@ -168,8 +120,8 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
           </div>
           <p>超过 {{report.window}} 秒没有活动记录即标记离线。SIM 状态取最近上报，信号低于 20% 时提示。未插卡的备用卡槽也会列出。</p>
           <div class="ops-head">
-            <p>运维页可见时自动提醒离线和恢复在线。浏览器通知仅本次停留有效。</p>
-            <button class="toolbar-btn" @click="toggleNotify">{{notify?'关闭':'开启'}}浏览器通知</button>
+            <p>登录后各页面均可提醒离线和恢复在线。开启浏览器通知后请保持网页打开，后台提醒可能受系统限制。</p>
+            <button class="toolbar-btn" :disabled="prompting" @click="toggleNotify">{{notify?'关闭':'开启'}}浏览器通知</button>
           </div>
           <p v-if="notifyHelp" role="status">{{notifyHelp}}</p>
           <p v-if="!alerts.length">没有符合条件的告警</p>

@@ -4,7 +4,8 @@ export async function verifySender(sender, fetchPage, current) {
     const data = await fetchPage({ page, pageSize: 100, keyword: sender.number })
     if (!current()) return false
     const match = data.items.find(n => n.deviceId === sender.deviceId && n.slot === sender.slot)
-    if (match) return match.available === true && String(match.number).trim() === sender.number
+    if (match) return match.available === true && String(match.number).trim() === sender.number &&
+      match.instance_id === sender.instanceId
     if (!Number.isInteger(data.pages) || page >= data.pages || !data.items.length) return false
   }
   return false
