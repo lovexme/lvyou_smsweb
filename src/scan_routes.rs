@@ -1779,7 +1779,7 @@ async fn numbers(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<Resp
             |r| r.get(0),
         )
         .map_err(|_| ApiError::internal("服务器内部错误"))?;
-    let offset = (page - 1) * page_size;
+    let offset = (page - 1).saturating_mul(page_size);
     let mut stmt = conn
         .prepare(&format!(
             "{NUMS_CTE} SELECT deviceId,deviceName,ip,grp,number,operator,slot,alias, \
