@@ -52,7 +52,7 @@ use crate::db::now_ts;
 use crate::device_routes::ClientIp;
 use crate::devices::{redact_sensitive_text, DeviceRecord};
 use crate::error::{ApiError, ApiResult};
-use crate::platform::record_audit;
+use crate::platform::{rate_check_and_add, record_audit};
 use crate::regex_shim;
 use crate::AppState;
 use axum::body::Bytes;
@@ -71,6 +71,8 @@ use std::time::Duration;
 pub const BATCH_MAX: usize = 64;
 const BATCH_CONCURRENCY: usize = 4;
 const PREVIEW_TTL_SECS: i64 = 600;
+const PREVIEW_RATE_LIMIT: i64 = 30;
+const PREVIEW_RATE_PERIOD_SECS: i64 = 60;
 const SEPARATOR: &str = "~~--==~~--==";
 const MAX_FIELD_CHARS: usize = 2048;
 
@@ -325,6 +327,47 @@ fn is_config_secret_key(key: &str) -> bool {
         || k.ends_with("_key")
 }
 
+/// url/webhook 类键名判定：不整值替换为 `***`（保留结构便于排查/编辑），
+/// 而是对值中的 userinfo 与敏感查询参数（token=/key=/password=/secret= 等）打码。
+fn is_config_url_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    k.contains("url") || k.contains("webhook")
+}
+
+/// url/webhook 值脱敏：复用 `redact_sensitive_text` 打码 query 参数与 Bearer，
+/// 同时遮蔽 URL userinfo 及 `bot_token=`/`signKey=` 等复合敏感查询参数。
+fn redact_url_value(s: &str) -> String {
+    let mut out = redact_sensitive_text(s);
+    if let Some(scheme_pos) = out.find("://") {
+        let auth_start = scheme_pos + 3;
+        let rest = &out[auth_start..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if let Some(at_rel) = rest[..auth_end].rfind('@') {
+            let at_abs = auth_start + at_rel;
+            out.replace_range(auth_start..at_abs, "***");
+        }
+    }
+    if let Some(q_pos) = out.find('?') {
+        let after_q = &out[q_pos + 1..];
+        let (query, frag) = match after_q.find('#') {
+            Some(f) => (&after_q[..f], &after_q[f..]),
+            None => (after_q, ""),
+        };
+        let masked_query: String = query
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some((k, v)) if !v.is_empty() && is_config_secret_key(k) => {
+                    format!("{k}=***")
+                }
+                _ => pair.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        out = format!("{}?{masked_query}{frag}", &out[..q_pos]);
+    }
+    out
+}
+
 fn redact_json_value(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(redact_sensitive_text(s)),
@@ -334,6 +377,11 @@ fn redact_json_value(v: &Value) -> Value {
                 .map(|(k, val)| {
                     if is_config_secret_key(k) && !val.is_object() && !val.is_array() {
                         (k.clone(), Value::String("***".to_string()))
+                    } else if is_config_url_key(k) {
+                        match val {
+                            Value::String(s) => (k.clone(), Value::String(redact_url_value(s))),
+                            _ => (k.clone(), redact_json_value(val)),
+                        }
                     } else {
                         (k.clone(), redact_json_value(val))
                     }
@@ -344,16 +392,23 @@ fn redact_json_value(v: &Value) -> Value {
     }
 }
 
-/// 配置全文打码：主段 JSON 递归打码后重排版（格式可能与原文不同，
-/// 响应带 redacted:true）；非 JSON 段与模板段做文本脱敏。
+/// 配置全文打码：主段 JSON 递归打码（单行紧凑 JSON 保持紧凑形态、多行 JSON
+/// 保持 pretty 排版，响应带 redacted:true）；非 JSON 段与模板段做文本脱敏。
 fn redact_config(text: &str) -> String {
     let (main, rest) = match text.split_once(SEPARATOR) {
         Some((m, r)) => (m, Some(r)),
         None => (text, None),
     };
-    let main_redacted = match serde_json::from_str::<Value>(main.trim()) {
+    let main_trimmed = main.trim();
+    let main_redacted = match serde_json::from_str::<Value>(main_trimmed) {
         Ok(v) if v.is_object() => {
-            serde_json::to_string_pretty(&redact_json_value(&v)).unwrap_or_else(|_| "***".into())
+            let redacted = redact_json_value(&v);
+            let serialized = if main_trimmed.contains('\n') {
+                serde_json::to_string_pretty(&redacted)
+            } else {
+                serde_json::to_string(&redacted)
+            };
+            serialized.unwrap_or_else(|_| "***".into())
         }
         _ => redact_sensitive_text(main),
     };
@@ -732,8 +787,7 @@ impl Transform {
 }
 
 /// 对一份配置做变换，返回 (replaced, hits)。hits 仅正则有值：
-/// 垫片无计数 API，用哨兵替换计数（哨兵含私有区字符，配置中
-/// 实际出现概率可忽略；计数失败时 hits=None 不编造）。
+/// 通过垫片单遍完成替换与命中计数，避免对同一配置跑两遍 replace_all。
 fn apply_transform(
     t: &Transform,
     compiled: Option<&regex_shim::CompiledUserRegex>,
@@ -742,15 +796,10 @@ fn apply_transform(
     match t {
         Transform::Regex { replacement, .. } => {
             let re = compiled.ok_or_else(|| "正则表达式或标志位无效".to_string())?;
-            let replaced = re
-                .replace_all(config, replacement)
+            let (replaced, hits) = re
+                .replace_all_with_hits(config, replacement)
                 .map_err(|e| format!("正则表达式或标志位无效：{e}"))?;
-            const SENTINEL: &str = "\u{E000}lvyou-hit\u{E001}";
-            let hits = re
-                .replace_all(config, SENTINEL)
-                .ok()
-                .map(|s| s.matches(SENTINEL).count());
-            Ok((replaced, hits))
+            Ok((replaced, Some(hits)))
         }
         Transform::Preset { preset } => {
             if preset != "clean_message_templates" {
@@ -1197,9 +1246,38 @@ fn parse_regex_transform(body: &Value) -> ApiResult<Transform> {
 
 async fn do_preview(
     state: Arc<AppState>,
+    client_ip: String,
     ids: Vec<i64>,
     transform: Transform,
 ) -> ApiResult<Response> {
+    // 预览入口轻量限流（复用 platform 原子限流，fail-closed）
+    let rate_key = if client_ip.is_empty() {
+        "unknown"
+    } else {
+        client_ip.as_str()
+    };
+    match rate_check_and_add(
+        &state,
+        "config_preview",
+        rate_key,
+        PREVIEW_RATE_LIMIT,
+        PREVIEW_RATE_PERIOD_SECS,
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(ApiError::too_many_requests(
+                "配置预览过于频繁，请稍后再试",
+            ));
+        }
+        Err(_) => return Err(ApiError::internal("限流服务异常，请稍后重试")),
+    }
+    audit(
+        &state,
+        "config_preview",
+        None,
+        &client_ip,
+        &format!("count={} kind={}", ids.len(), transform.kind()),
+    );
     // 正则先编译：编译失败逐台报错（原版语义），不读设备。
     let compiled: Option<Arc<regex_shim::CompiledUserRegex>> = match &transform {
         Transform::Regex { pattern, flags, .. } => match regex_shim::compile(pattern, flags) {
@@ -1265,21 +1343,23 @@ async fn do_preview(
                         Ok(c) => c,
                         Err(e) => return fail(e.msg),
                     };
-                    match apply_transform(&tr, compiled.as_deref(), &cfg) {
-                        Ok((replaced, hits)) => {
-                            let original_r = redact_config(&cfg);
-                            let replaced_r = redact_config(&replaced);
+                    // 预览只对已脱敏文本执行用户变换：防正则把敏感键改名成普通键后
+                    // 在 replaced/diff 里还原明文；写路径（write_one）仍对原文执行。
+                    let original_r = redact_config(&cfg);
+                    match apply_transform(&tr, compiled.as_deref(), &original_r) {
+                        Ok((replaced_r, hits)) => {
+                            let changed = original_r != replaced_r;
                             let mut it = PreviewItem::for_device(&dev);
                             it.ok = true;
-                            it.changed = cfg != replaced;
+                            it.changed = changed;
                             it.original_hash = sha256_hex(&cfg);
-                            it.replaced_hash = sha256_hex(&replaced);
+                            it.replaced_hash = sha256_hex(&replaced_r);
                             json!({
                                 "id": dev.id, "ip": dev.ip, "ok": true,
                                 "original": original_r,
                                 "replaced": replaced_r,
                                 "redacted": true,
-                                "changed": cfg != replaced,
+                                "changed": changed,
                                 "hits": hits,
                                 "diff": diff_summary(&original_r, &replaced_r),
                                 "__item": it.to_json(),
@@ -1324,15 +1404,20 @@ async fn do_preview(
     })))
 }
 
-async fn config_preview(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult<Response> {
+async fn config_preview(
+    State(state): State<Arc<AppState>>,
+    ClientIp(client_ip): ClientIp,
+    body: Bytes,
+) -> ApiResult<Response> {
     let body = parse_body(&body)?;
     let transform = parse_regex_transform(&body)?;
     let ids = parse_device_ids(&body, "单次批量配置不得超过 64 台")?;
-    do_preview(state, ids, transform).await
+    do_preview(state, client_ip, ids, transform).await
 }
 
 async fn config_preset_preview(
     State(state): State<Arc<AppState>>,
+    ClientIp(client_ip): ClientIp,
     body: Bytes,
 ) -> ApiResult<Response> {
     let body = parse_body(&body)?;
@@ -1342,7 +1427,7 @@ async fn config_preset_preview(
         Some(Value::String(s)) => s.clone(),
         Some(_) => return Err(ApiError::bad_request("请求体格式错误")),
     };
-    do_preview(state, ids, Transform::Preset { preset }).await
+    do_preview(state, client_ip, ids, Transform::Preset { preset }).await
 }
 
 // ---------- 批量配置：写入（快照绑定 + 写前落库 + 回读 + 回滚必检） ----------
@@ -1473,7 +1558,18 @@ async fn write_one(
             return v;
         }
     };
-    if sha256_hex(&replaced) != item.replaced_hash {
+    // 预览只对脱敏文本执行变换，item.replaced_hash 绑定的是脱敏预览结果；
+    // 写路径对原文执行变换（保留密钥），并复核脱敏变换哈希与预览一致。
+    let preview_check = match apply_transform(transform, compiled, &redact_config(&original)) {
+        Ok((r, _)) => r,
+        Err(msg) => {
+            let mut v = base(false);
+            v["error"] = json!(msg);
+            v["changed"] = json!(false);
+            return v;
+        }
+    };
+    if sha256_hex(&preview_check) != item.replaced_hash {
         let mut v = base(false);
         v["error"] = json!("替换结果与预览不一致，已跳过，请重新预览");
         v["changed"] = json!(false);

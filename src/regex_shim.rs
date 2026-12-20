@@ -90,6 +90,8 @@ pub const MAX_PATTERN_CHARS: usize = 10_000;
 pub const MAX_REPLACEMENT_CHARS: usize = 524_288;
 /// 待替换文本大小上限（字节）。原版无此限，垫片新增；配置全文远小于 2MiB。
 pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// 替换结果大小上限（字节）。防短/大文本配超长 replacement 内存放大 OOM。
+pub const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// 默认执行超时（对齐原版 `BMUSERREGEXTIMEOUT` 默认 1.0s）。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -110,6 +112,8 @@ pub enum RegexShimError {
     ReplacementTooLong { limit: usize, actual: usize },
     /// 文本超过 [`MAX_TEXT_BYTES`] 字节。
     TextTooLong { limit: usize, actual: usize },
+    /// 替换结果超过 [`MAX_OUTPUT_BYTES`] 字节（防内存放大/OOM）。
+    OutputTooLong { limit: usize, actual: usize },
     /// flags 含 `i`/`m`/`s` 以外字符（对齐原版）。
     InvalidFlags { detail: String },
     /// 两引擎均编译失败。
@@ -133,6 +137,9 @@ impl fmt::Display for RegexShimError {
             }
             RegexShimError::TextTooLong { limit, actual } => {
                 write!(f, "配置文本过大：{actual} 字节，上限 {limit} 字节")
+            }
+            RegexShimError::OutputTooLong { limit, actual } => {
+                write!(f, "替换结果过大：{actual} 字节，上限 {limit} 字节")
             }
             RegexShimError::InvalidFlags { detail } => write!(f, "正则标志位无效：{detail}"),
             RegexShimError::InvalidPattern { detail } => {
@@ -219,6 +226,20 @@ impl CompiledUserRegex {
     /// 全量替换，默认超时 [`DEFAULT_TIMEOUT`]。等价于自由函数 [`replace_all`]。
     pub fn replace_all(&self, text: &str, replacement: &str) -> Result<String, RegexShimError> {
         replace_all(self, text, replacement)
+    }
+
+    /// 全量替换并统计命中数（单遍完成），默认超时 [`DEFAULT_TIMEOUT`]。
+    pub fn replace_all_with_hits(
+        &self,
+        text: &str,
+        replacement: &str,
+    ) -> Result<(String, usize), RegexShimError> {
+        replace_all_with_hits(self, text, replacement)
+    }
+
+    /// 统计非重叠匹配数（回溯引擎带默认超时 [`DEFAULT_TIMEOUT`]）。
+    pub fn count_matches(&self, text: &str) -> Result<usize, RegexShimError> {
+        count_matches(self, text)
     }
 
     /// 全量替换，自定义超时（仅对回溯引擎生效）。
@@ -756,6 +777,58 @@ pub fn convert_replacement(
     Ok(out)
 }
 
+/// 统计非重叠匹配数（默认超时 [`DEFAULT_TIMEOUT`]）。
+pub fn count_matches(compiled: &CompiledUserRegex, text: &str) -> Result<usize, RegexShimError> {
+    count_matches_with_timeout(compiled, text, DEFAULT_TIMEOUT)
+}
+
+fn count_matches_with_timeout(
+    compiled: &CompiledUserRegex,
+    text: &str,
+    timeout: Duration,
+) -> Result<usize, RegexShimError> {
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(RegexShimError::TextTooLong {
+            limit: MAX_TEXT_BYTES,
+            actual: text.len(),
+        });
+    }
+    match &compiled.engine {
+        Engine::Linear(re) => Ok(re.find_iter(text).count()),
+        Engine::Backtracking(re) => {
+            let re = re.clone();
+            let owned_text = text.to_owned();
+            let (tx, rx) = mpsc::channel::<Result<usize, fancy_regex::Error>>();
+            std::thread::Builder::new()
+                .name("regex-shim-fancy".to_owned())
+                .spawn(move || {
+                    let result = (|| -> Result<usize, fancy_regex::Error> {
+                        let mut count = 0usize;
+                        for m in re.find_iter(&owned_text) {
+                            let _ = m?;
+                            count += 1;
+                        }
+                        Ok(count)
+                    })();
+                    let _ = tx.send(result);
+                })
+                .map_err(|e| RegexShimError::Unsupported {
+                    detail: format!("无法启动正则执行线程：{e}"),
+                })?;
+            match rx.recv_timeout(timeout) {
+                Ok(Ok(count)) => Ok(count),
+                Ok(Err(err)) => Err(map_fancy_error(err, timeout)),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    Err(RegexShimError::Timeout { limit: timeout })
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(RegexShimError::Unsupported {
+                    detail: "正则执行线程异常终止".to_owned(),
+                }),
+            }
+        }
+    }
+}
+
 /// 全量替换（默认超时 [`DEFAULT_TIMEOUT`]）。
 pub fn replace_all(
     compiled: &CompiledUserRegex,
@@ -765,11 +838,22 @@ pub fn replace_all(
     replace_all_with_timeout(compiled, text, replacement, DEFAULT_TIMEOUT)
 }
 
+/// 全量替换并统计命中数（单遍，默认超时 [`DEFAULT_TIMEOUT`]）。
+pub fn replace_all_with_hits(
+    compiled: &CompiledUserRegex,
+    text: &str,
+    replacement: &str,
+) -> Result<(String, usize), RegexShimError> {
+    replace_all_with_hits_and_timeout(compiled, text, replacement, DEFAULT_TIMEOUT)
+}
+
 /// 全量替换，自定义超时。
 ///
 /// 线性引擎路径忽略 `timeout`（线性时间，无需隔离，也避免大文本拷贝）；
 /// 回溯引擎路径把文本拷贝一份（≤[`MAX_TEXT_BYTES`]）移入独立线程执行，
 /// `recv_timeout` 到期返回 [`RegexShimError::Timeout`] 且不产出部分结果。
+/// 两路径均受 [`MAX_OUTPUT_BYTES`] 上限保护，超限时立即中止并返回
+/// [`RegexShimError::OutputTooLong`]，避免内存放大 OOM。
 /// 注意：Rust 无法强杀线程，超时后该线程仍会跑到回溯上限或自然结束才退出
 /// （回溯上限封顶其 CPU 消耗）；批量场景下多个超时线程可短暂并存，
 /// 接入方应限制并发的 fancy 替换数。
@@ -779,6 +863,222 @@ pub fn replace_all_with_timeout(
     replacement: &str,
     timeout: Duration,
 ) -> Result<String, RegexShimError> {
+    replace_all_with_hits_and_timeout(compiled, text, replacement, timeout).map(|(s, _)| s)
+}
+
+enum FancyExecError {
+    Fancy(fancy_regex::Error),
+    OutputTooLong { limit: usize, actual: usize },
+}
+
+fn map_fancy_error(err: fancy_regex::Error, timeout: Duration) -> RegexShimError {
+    match err {
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::BacktrackLimitExceeded) => {
+            RegexShimError::Timeout { limit: timeout }
+        }
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::StackOverflow) => {
+            RegexShimError::Unsupported {
+                detail: "正则回溯栈溢出，pattern 嵌套或重复过于复杂".to_owned(),
+            }
+        }
+        other => RegexShimError::Unsupported {
+            detail: format!("回溯引擎执行失败：{}", truncate_detail(&other.to_string())),
+        },
+    }
+}
+
+/// 计算单次匹配按 `rust_replacement`（经 [`convert_replacement`] 产出，
+/// 仅含 `$$` 与 `${group}`）展开后的字节数，用于在 `expand` 分配前拦截 OOM。
+fn estimate_expanded_len<F>(rust_replacement: &str, group_len: F) -> usize
+where
+    F: Fn(&str) -> usize,
+{
+    let bytes = rust_replacement.as_bytes();
+    let mut i = 0usize;
+    let mut total = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'$' {
+                total = total.saturating_add(1);
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'{' {
+                if let Some(rel_end) = rust_replacement[i + 2..].find('}') {
+                    let key = &rust_replacement[i + 2..i + 2 + rel_end];
+                    total = total.saturating_add(group_len(key));
+                    i = i + 2 + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        total = total.saturating_add(1);
+        i += 1;
+    }
+    total
+}
+
+fn replace_all_linear_bounded(
+    re: &regex::Regex,
+    text: &str,
+    rust_replacement: &str,
+    max_output_bytes: usize,
+) -> Result<(String, usize), RegexShimError> {
+    let mut new = String::with_capacity(text.len().min(max_output_bytes));
+    let mut last_match = 0usize;
+    let mut hits = 0usize;
+    if !rust_replacement.contains('$') {
+        for m in re.find_iter(text) {
+            hits += 1;
+            let prefix = &text[last_match..m.start()];
+            let projected = new
+                .len()
+                .saturating_add(prefix.len())
+                .saturating_add(rust_replacement.len());
+            if projected > max_output_bytes {
+                return Err(RegexShimError::OutputTooLong {
+                    limit: max_output_bytes,
+                    actual: projected,
+                });
+            }
+            new.push_str(prefix);
+            new.push_str(rust_replacement);
+            last_match = m.end();
+        }
+    } else {
+        for cap in re.captures_iter(text) {
+            hits += 1;
+            let m = cap.get(0).unwrap();
+            let prefix = &text[last_match..m.start()];
+            let exp_len = estimate_expanded_len(rust_replacement, |key| {
+                if key.bytes().all(|b| b.is_ascii_digit()) {
+                    key.parse::<usize>()
+                        .ok()
+                        .and_then(|idx| cap.get(idx))
+                        .map(|g| g.as_str().len())
+                        .unwrap_or(0)
+                } else {
+                    cap.name(key).map(|g| g.as_str().len()).unwrap_or(0)
+                }
+            });
+            let projected = new
+                .len()
+                .saturating_add(prefix.len())
+                .saturating_add(exp_len);
+            if projected > max_output_bytes {
+                return Err(RegexShimError::OutputTooLong {
+                    limit: max_output_bytes,
+                    actual: projected,
+                });
+            }
+            new.push_str(prefix);
+            cap.expand(rust_replacement, &mut new);
+            if new.len() > max_output_bytes {
+                return Err(RegexShimError::OutputTooLong {
+                    limit: max_output_bytes,
+                    actual: new.len(),
+                });
+            }
+            last_match = m.end();
+        }
+    }
+    let tail = &text[last_match..];
+    let final_len = new.len().saturating_add(tail.len());
+    if final_len > max_output_bytes {
+        return Err(RegexShimError::OutputTooLong {
+            limit: max_output_bytes,
+            actual: final_len,
+        });
+    }
+    new.push_str(tail);
+    Ok((new, hits))
+}
+
+fn replace_all_backtracking_bounded(
+    re: &fancy_regex::Regex,
+    text: &str,
+    rust_replacement: &str,
+    max_output_bytes: usize,
+) -> Result<(String, usize), FancyExecError> {
+    let mut new = String::with_capacity(text.len().min(max_output_bytes));
+    let mut last_match = 0usize;
+    let mut hits = 0usize;
+    if !rust_replacement.contains('$') {
+        for m in re.find_iter(text) {
+            let m = m.map_err(FancyExecError::Fancy)?;
+            hits += 1;
+            let prefix = &text[last_match..m.start()];
+            let projected = new
+                .len()
+                .saturating_add(prefix.len())
+                .saturating_add(rust_replacement.len());
+            if projected > max_output_bytes {
+                return Err(FancyExecError::OutputTooLong {
+                    limit: max_output_bytes,
+                    actual: projected,
+                });
+            }
+            new.push_str(prefix);
+            new.push_str(rust_replacement);
+            last_match = m.end();
+        }
+    } else {
+        for cap in re.captures_iter(text) {
+            let cap = cap.map_err(FancyExecError::Fancy)?;
+            hits += 1;
+            let m = cap.get(0).unwrap();
+            let prefix = &text[last_match..m.start()];
+            let exp_len = estimate_expanded_len(rust_replacement, |key| {
+                if key.bytes().all(|b| b.is_ascii_digit()) {
+                    key.parse::<usize>()
+                        .ok()
+                        .and_then(|idx| cap.get(idx))
+                        .map(|g| g.as_str().len())
+                        .unwrap_or(0)
+                } else {
+                    cap.name(key).map(|g| g.as_str().len()).unwrap_or(0)
+                }
+            });
+            let projected = new
+                .len()
+                .saturating_add(prefix.len())
+                .saturating_add(exp_len);
+            if projected > max_output_bytes {
+                return Err(FancyExecError::OutputTooLong {
+                    limit: max_output_bytes,
+                    actual: projected,
+                });
+            }
+            new.push_str(prefix);
+            cap.expand(rust_replacement, &mut new);
+            if new.len() > max_output_bytes {
+                return Err(FancyExecError::OutputTooLong {
+                    limit: max_output_bytes,
+                    actual: new.len(),
+                });
+            }
+            last_match = m.end();
+        }
+    }
+    let tail = &text[last_match..];
+    let final_len = new.len().saturating_add(tail.len());
+    if final_len > max_output_bytes {
+        return Err(FancyExecError::OutputTooLong {
+            limit: max_output_bytes,
+            actual: final_len,
+        });
+    }
+    new.push_str(tail);
+    Ok((new, hits))
+}
+
+/// 全量替换并统计命中数，自定义超时（单遍 + [`MAX_OUTPUT_BYTES`] 上限保护）。
+pub fn replace_all_with_hits_and_timeout(
+    compiled: &CompiledUserRegex,
+    text: &str,
+    replacement: &str,
+    timeout: Duration,
+) -> Result<(String, usize), RegexShimError> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(RegexShimError::TextTooLong {
             limit: MAX_TEXT_BYTES,
@@ -799,19 +1099,22 @@ pub fn replace_all_with_timeout(
     )?;
 
     match &compiled.engine {
-        Engine::Linear(re) => Ok(re.replace_all(text, rust_replacement.as_str()).into_owned()),
+        Engine::Linear(re) => {
+            replace_all_linear_bounded(re, text, rust_replacement.as_str(), MAX_OUTPUT_BYTES)
+        }
         Engine::Backtracking(re) => {
             let re = re.clone();
             let owned_text = text.to_owned();
-            let (tx, rx) = mpsc::channel::<Result<String, fancy_regex::Error>>();
+            let (tx, rx) = mpsc::channel::<Result<(String, usize), FancyExecError>>();
             std::thread::Builder::new()
                 .name("regex-shim-fancy".to_owned())
                 .spawn(move || {
-                    // try_replacen(limit=0) 即 replace_all，但传播回溯超限错误
-                    // 而非 panic（fancy-regex 0.14 源码已核对）。
-                    let result = re
-                        .try_replacen(&owned_text, 0, rust_replacement.as_str())
-                        .map(|cow| cow.into_owned());
+                    let result = replace_all_backtracking_bounded(
+                        &re,
+                        &owned_text,
+                        rust_replacement.as_str(),
+                        MAX_OUTPUT_BYTES,
+                    );
                     // 接收端已超时放弃时 send 失败属正常，忽略。
                     let _ = tx.send(result);
                 })
@@ -819,18 +1122,11 @@ pub fn replace_all_with_timeout(
                     detail: format!("无法启动正则执行线程：{e}"),
                 })?;
             match rx.recv_timeout(timeout) {
-                Ok(Ok(replaced)) => Ok(replaced),
-                Ok(Err(fancy_regex::Error::RuntimeError(
-                    fancy_regex::RuntimeError::BacktrackLimitExceeded,
-                ))) => Err(RegexShimError::Timeout { limit: timeout }),
-                Ok(Err(fancy_regex::Error::RuntimeError(
-                    fancy_regex::RuntimeError::StackOverflow,
-                ))) => Err(RegexShimError::Unsupported {
-                    detail: "正则回溯栈溢出，pattern 嵌套或重复过于复杂".to_owned(),
-                }),
-                Ok(Err(other)) => Err(RegexShimError::Unsupported {
-                    detail: format!("回溯引擎执行失败：{}", truncate_detail(&other.to_string())),
-                }),
+                Ok(Ok(pair)) => Ok(pair),
+                Ok(Err(FancyExecError::OutputTooLong { limit, actual })) => {
+                    Err(RegexShimError::OutputTooLong { limit, actual })
+                }
+                Ok(Err(FancyExecError::Fancy(err))) => Err(map_fancy_error(err, timeout)),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     Err(RegexShimError::Timeout { limit: timeout })
                 }
