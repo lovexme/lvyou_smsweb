@@ -705,7 +705,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lvyou-smsweb-rust"
-version = "5.5.7"
+version = "5.5.8"
 dependencies = [
  "argon2",
  "axum",

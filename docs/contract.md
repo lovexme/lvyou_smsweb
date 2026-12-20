@@ -1,3 +1,13 @@
+# 5.5.8 接口变更
+
+本次仅调整行为，未新增或删除接口。
+
+- 配置预览（`/api/devices/batch/config/preview`、`/api/devices/batch/config/preset/preview`）只对脱敏文本执行用户正则，`original`/`replaced`/`diff` 不再包含明文凭据；`original_hash` 仍是原文哈希，`replaced_hash` 为脱敏替换结果哈希。预览新增审计记录（`action=config_preview`）与按客户端 IP 的限流（30 次/60 秒）。
+- 正则替换结果上限 8 MiB，超限返回错误（不产出部分结果）。
+- 设备 Digest 应答 `realm` 不是 `asyncesp` 时判认证失败。
+- `POST /api/devices/{id}/wifi/delete` 回读未确认返回 502（`ok:false`、`status:unconfirmed`、`unconfirmed:true`）。
+- 通话事件负错误码不再按 0 处理。
+
 # 5.5.7 删除与历史查询
 
 本节优先于下方旧版对照表。登录和 CSRF 要求不变。删除前从设备列表或详情读取 `instance_id`，打开确认框时保存。收到设备变化提示后必须重新选择并确认，禁止自动改用新标识重试。
