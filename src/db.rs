@@ -1072,7 +1072,7 @@ impl Db {
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
             )
             .map_err(|e| e.to_string())?;
-        let offset = (page.max(1) - 1) * page_size.max(1);
+        let offset = (page.max(1) - 1).saturating_mul(page_size.max(1));
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {DEVICE_COLS} FROM devices{where_sql} \
