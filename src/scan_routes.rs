@@ -1169,38 +1169,57 @@ struct ScanParams {
     client_ip: String,
 }
 
+struct ScanPollGuard {
+    finished: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ScanPollGuard {
+    fn drop(&mut self) {
+        self.finished.store(true, Ordering::SeqCst);
+        self.handle.abort();
+    }
+}
+
 async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams) {
     let hosts = enumerate_hosts(&params.spec);
     let cancel = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
-    // 取消监听：轮询 cancel_requested 列（100ms）
-    {
+    // 取消监听：轮询 cancel_requested 列（100ms）；worker panic/退出或任务结束时兜底退出
+    let _poll_guard = {
         let state = state.clone();
         let cancel = cancel.clone();
         let finished = finished.clone();
         let scan_id = job.scan_id.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             while !finished.load(Ordering::SeqCst) {
                 if let Ok(conn) = state.db.0.lock() {
                     let _ = ensure_scan_table(&conn);
-                    let flag: Option<i64> = conn
+                    match conn
                         .query_row(
-                            "SELECT cancel_requested FROM scan_jobs WHERE scan_id=?1",
+                            "SELECT cancel_requested, status FROM scan_jobs WHERE scan_id=?1",
                             params![scan_id],
-                            |r| r.get(0),
+                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
                         )
                         .optional()
-                        .ok()
-                        .flatten();
-                    if flag == Some(1) {
-                        cancel.store(true, Ordering::SeqCst);
-                        break;
+                    {
+                        Ok(Some((1, _))) => {
+                            cancel.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        Ok(Some((_, status))) if status != "running" => break,
+                        Ok(None) => break,
+                        _ => {}
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         });
-    }
+        ScanPollGuard {
+            finished: finished.clone(),
+            handle,
+        }
+    };
 
     let deadline = Instant::now() + Duration::from_secs(MAX_SCAN_DURATION_SECS);
     let mut found_list: Vec<FoundDevice> = Vec::new();
