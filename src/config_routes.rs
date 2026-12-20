@@ -36,6 +36,11 @@
 //! 8. 设备 HTTP 200 但应答 JSON 明确 success=false / code!=0 时判失败
 //!    （修 F-02 只看 200）；应答为空/非 JSON 仍按原版以 200 为准
 //!    （saveForwardConfig/updateProf 成功应答形态未真机验证，不猜）。
+//! 9. 批量正则写入（Transform::Regex）写前校验主 JSON 内所有敏感键
+//!    （is_config_secret_key / is_config_url_key，递归遍历 Object/Array）
+//!    的值未发生变化：因预览对脱敏文本执行变换，若正则命中已打码的
+//!    敏感值（预览中不可见），写前直接拦截拒绝，不落快照、不下发设备；
+//!    预设（Transform::Preset）仅改模板段，不走此校验。
 //!
 //! v5.2.1 A路：配置预览逐台绑身份（instance/dev_id/mac/ip）整批
 //! 核对 409 零写入（P0-1）；增强转发强制 preview_id、普通转发
@@ -423,10 +428,14 @@ fn redact_config(text: &str) -> String {
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
+        // 禁止降级为 reqwest::Client::new()（会重新启用重定向并继承环境代理，破坏 SSRF 边界）；
+        // 构造失败时直接 fail-fast 报错。
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(3))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .expect("构造 HTTP 客户端失败")
     })
 }
 
@@ -476,7 +485,7 @@ async fn send_once(
     if let Some(a) = auth {
         req = req.header(reqwest::header::AUTHORIZATION, a);
     }
-    let resp = req.send().await.map_err(|e| {
+    let mut resp = req.send().await.map_err(|e| {
         if e.is_timeout() {
             DevError::new("设备响应超时")
         } else if e.is_connect() {
@@ -492,12 +501,23 @@ async fn send_once(
         .iter()
         .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
         .collect();
-    let bytes = resp
-        .bytes()
+    // 流式有界读（上限 2MiB）：先判 Content-Length，再逐块累加，超限立即中断不继续读。
+    const MAX_RESP_BYTES: usize = 2 * 1024 * 1024;
+    if let Some(len) = resp.content_length() {
+        if len > MAX_RESP_BYTES as u64 {
+            return Err(DevError::new("设备应答过大"));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|_| DevError::new("设备通信失败，结果未知"))?;
-    if bytes.len() > 2 * 1024 * 1024 {
-        return Err(DevError::new("设备应答过大"));
+        .map_err(|_| DevError::new("设备通信失败，结果未知"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESP_BYTES {
+            return Err(DevError::new("设备应答过大"));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     Ok((
         status,
@@ -676,6 +696,81 @@ fn validate_config_content(original: &str, replaced: &str) -> Option<&'static st
         }
     }
     None
+}
+
+fn is_sensitive_config_key(key: &str) -> bool {
+    is_config_secret_key(key) || is_config_url_key(key)
+}
+
+fn contains_sensitive_key(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, val)| is_sensitive_config_key(k) || contains_sensitive_key(val)),
+        Value::Array(items) => items.iter().any(contains_sensitive_key),
+        _ => false,
+    }
+}
+
+/// 递归比较两个 JSON 值内所有敏感键（is_config_secret_key / is_config_url_key）
+/// 的值是否发生变化（兼容字符串、数字、对象、数组等任意 serde_json::Value）。
+fn sensitive_values_changed(orig: &Value, repl: &Value) -> bool {
+    match (orig, repl) {
+        (Value::Object(o_map), Value::Object(r_map)) => {
+            for (k, o_val) in o_map {
+                if is_sensitive_config_key(k) {
+                    if r_map.get(k.as_str()) != Some(o_val) {
+                        return true;
+                    }
+                } else {
+                    match r_map.get(k.as_str()) {
+                        Some(r_val) => {
+                            if sensitive_values_changed(o_val, r_val) {
+                                return true;
+                            }
+                        }
+                        None => {
+                            if contains_sensitive_key(o_val) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, r_val) in r_map {
+                if !o_map.contains_key(k.as_str())
+                    && (is_sensitive_config_key(k) || contains_sensitive_key(r_val))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        (Value::Array(o_arr), Value::Array(r_arr)) => {
+            if o_arr.len() != r_arr.len() {
+                return o_arr.iter().any(contains_sensitive_key)
+                    || r_arr.iter().any(contains_sensitive_key);
+            }
+            o_arr
+                .iter()
+                .zip(r_arr.iter())
+                .any(|(o_val, r_val)| sensitive_values_changed(o_val, r_val))
+        }
+        _ => contains_sensitive_key(orig) || contains_sensitive_key(repl),
+    }
+}
+
+/// 写前敏感值变更校验：检测 Transform::Regex 对原文执行替换后是否改动了
+/// 主 JSON 中任一敏感键的值（预览中被打码不可见，防止「所见非所写」）。
+fn sensitive_config_changed(original: &str, replaced: &str) -> bool {
+    match (config_main_json(original), config_main_json(replaced)) {
+        (Some(o_main), Some(r_main)) => {
+            sensitive_values_changed(&Value::Object(o_main), &Value::Object(r_main))
+        }
+        (Some(_), None) => true,
+        (None, Some(r_main)) => contains_sensitive_key(&Value::Object(r_main)),
+        (None, None) => false,
+    }
 }
 
 /// 预设 clean_message_templates 模板全文，逐字复制原版
@@ -1578,6 +1673,18 @@ async fn write_one(
     if let Some(msg) = validate_config_content(&original, &replaced) {
         let mut v = base(false);
         v["error"] = json!(msg);
+        v["changed"] = json!(false);
+        return v;
+    }
+    // 预览对脱敏文本执行正则，写路径对原文执行正则；若正则命中已打码的
+    // 敏感键（值发生变化但预览中不可见），写前直接拒绝，不落快照、不下发。
+    if matches!(transform, Transform::Regex { .. })
+        && sensitive_config_changed(&original, &replaced)
+    {
+        let mut v = base(false);
+        v["error"] = json!(
+            "正则命中已打码的敏感配置（预览中不可见），已阻止写入；如需改密钥请逐台手动编辑"
+        );
         v["changed"] = json!(false);
         return v;
     }
