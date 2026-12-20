@@ -1,7 +1,9 @@
 //! fix2/b 回归测试：配置预览/写入语义分裂拦截 + 设备应答流式有界读。
-//! 1. Transform::Regex 命中已打码敏感键（如 wps / 嵌套 Object/Array 敏感键 / URL 键 /
-//!    数字敏感值）时，写前拒绝写入（ok=false, changed=false），不落快照、不下发设备。
-//! 2. 仅命中普通字段的正则仍正常写入成功（ok=true, changed=true），密钥原样保留。
+//! 1. Transform::Regex 命中已打码敏感值（如 wps / 嵌套 Object/Array 标量敏感键 /
+//!    URL 不可见 token 参数 / 数字敏感值 / 嵌套 auth.password）时，写前拒绝写入
+//!    （ok=false, changed=false），不落快照、不下发设备。
+//! 2. 仅命中普通字段、URL 可见域名/路径（token 不变）、或嵌套敏感对象 auth 内的
+//!    非敏感字段（enabled）时正常写入成功（ok=true, changed=true），密钥原样保留。
 //! 3. 设备返回超过 2MiB 应答时，有界流式读拦截并报「设备应答过大」。
 
 use axum::body::Body;
@@ -378,7 +380,7 @@ async fn regex_write_blocks_nested_numeric_secret_and_url_key() {
     assert_eq!(fake_nested.config(), nested_cfg);
     assert_eq!(fx.snapshot_count(id_nested), 0);
 
-    // 场景 2：is_config_url_key（forwardUrl）值被正则命中
+    // 场景 2：is_config_url_key（forwardUrl）仅修改可见域名（alpha->beta，token 不变）应放行
     // 独立 fixture：devices.ip 有 UNIQUE 约束，同一库里多台 127.0.0.1 设备插不进去
     let mut fx = fixture().await;
     let url_cfg = "{\"wps\":\"wifi-keep\",\"uip\":\"192.168.0.2\",\"name\":\"dev-alpha\",\"forwardUrl\":\"https://alpha.example.com/hook?token=tok\"}\n~~--==~~--==\ntpl";
@@ -392,6 +394,9 @@ async fn regex_write_blocks_nested_numeric_secret_and_url_key() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{praw}");
+    assert_eq!(pv["previews"][0]["ok"], json!(true), "{praw}");
+    assert_eq!(pv["previews"][0]["changed"], json!(true), "{praw}");
+    assert!(!praw.contains("token=tok"), "预览不应泄漏 URL token: {praw}");
     let preview_id = pv["preview_id"].as_str().unwrap().to_string();
 
     let (status, wv, wraw) = fx
@@ -407,11 +412,157 @@ async fn regex_write_blocks_nested_numeric_secret_and_url_key() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{wraw}");
-    assert_eq!(wv["results"][0]["ok"], json!(false), "{wraw}");
-    assert_eq!(wv["results"][0]["changed"], json!(false), "{wraw}");
+    let r = &wv["results"][0];
+    assert_eq!(r["ok"], json!(true), "改 forwardUrl 可见域名应放行: {wraw}");
+    assert_eq!(r["changed"], json!(true), "{wraw}");
+    assert!(r["snapshot_id"].as_i64().unwrap_or(0) > 0, "{wraw}");
+    assert_eq!(fake_url.write_count(), 1);
+    let final_cfg = fake_url.config();
+    assert!(
+        final_cfg.contains("\"forwardUrl\":\"https://beta.example.com/hook?token=tok\""),
+        "应更新可见域名并保留原 token: {final_cfg}"
+    );
+    assert!(final_cfg.contains("\"name\":\"dev-beta\""), "{final_cfg}");
+    assert!(final_cfg.contains("\"wps\":\"wifi-keep\""), "{final_cfg}");
+    assert_eq!(fx.snapshot_count(id_url), 1);
+}
+
+#[tokio::test]
+async fn regex_write_blocks_when_hitting_url_secret_token() {
+    let mut fx = fixture().await;
+    // name 含 "abc" 触发预览变更，forwardUrl 的 token=abc123 在预览中被打码成 ***；
+    // wps 不含 "abc"，确保拦截完全由 URL 不可见 token 变更触发。
+    let url_cfg = "{\"wps\":\"wifi-keep\",\"uip\":\"192.168.0.2\",\"name\":\"dev-abc\",\"forwardUrl\":\"https://example.com/hook?token=abc123\"}\n~~--==~~--==\ntpl";
+    let fake_url = spawn_fake(url_cfg).await;
+    let id_url = fx.add_device(&fake_url);
+
+    let (status, pv, praw) = fx
+        .post(
+            "/api/devices/batch/config/preview",
+            json!({"device_ids": [id_url], "pattern": "abc", "replacement": "xyz", "flags": ""}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{praw}");
+    assert_eq!(pv["previews"][0]["ok"], json!(true), "{praw}");
+    assert_eq!(pv["previews"][0]["changed"], json!(true), "{praw}");
+    assert!(!praw.contains("abc123"), "预览不应泄漏 URL token: {praw}");
+    let preview_id = pv["preview_id"].as_str().unwrap().to_string();
+
+    let (status, wv, wraw) = fx
+        .post(
+            "/api/devices/batch/config/write",
+            json!({
+                "device_ids": [id_url],
+                "pattern": "abc",
+                "replacement": "xyz",
+                "flags": "",
+                "preview_id": preview_id
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{wraw}");
+    let r = &wv["results"][0];
+    assert_eq!(r["ok"], json!(false), "改 URL 不可见 token 值必须拦截: {wraw}");
+    assert_eq!(r["changed"], json!(false), "{wraw}");
+    assert!(
+        r["error"].as_str().unwrap_or("").contains("敏感"),
+        "错误文案应说明命中敏感配置: {wraw}"
+    );
+    assert!(r.get("snapshot_id").is_none(), "拦截后不得落快照: {wraw}");
     assert_eq!(fake_url.write_count(), 0);
+    assert!(fake_url.last_write_propf().is_none());
     assert_eq!(fake_url.config(), url_cfg);
     assert_eq!(fx.snapshot_count(id_url), 0);
+}
+
+#[tokio::test]
+async fn regex_write_nested_secret_object_allows_non_secret_and_blocks_password() {
+    let auth_cfg = "{\"wps\":\"wifi-keep\",\"uip\":\"192.168.0.2\",\"name\":\"dev-pw\",\"auth\":{\"enabled\":true,\"password\":\"pw123\"}}\n~~--==~~--==\ntpl";
+
+    // 方向 1：嵌套敏感对象 auth 内只改非敏感字段 enabled（true->false）应放行
+    let mut fx = fixture().await;
+    let fake_allow = spawn_fake(auth_cfg).await;
+    let id_allow = fx.add_device(&fake_allow);
+
+    let (status, pv, praw) = fx
+        .post(
+            "/api/devices/batch/config/preview",
+            json!({"device_ids": [id_allow], "pattern": "true", "replacement": "false", "flags": ""}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{praw}");
+    assert_eq!(pv["previews"][0]["ok"], json!(true), "{praw}");
+    assert_eq!(pv["previews"][0]["changed"], json!(true), "{praw}");
+    assert!(!praw.contains("pw123"), "预览不应泄漏 auth.password: {praw}");
+    let preview_id = pv["preview_id"].as_str().unwrap().to_string();
+
+    let (status, wv, wraw) = fx
+        .post(
+            "/api/devices/batch/config/write",
+            json!({
+                "device_ids": [id_allow],
+                "pattern": "true",
+                "replacement": "false",
+                "flags": "",
+                "preview_id": preview_id
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{wraw}");
+    let r = &wv["results"][0];
+    assert_eq!(r["ok"], json!(true), "仅改 auth.enabled 应放行: {wraw}");
+    assert_eq!(r["changed"], json!(true), "{wraw}");
+    assert!(r["snapshot_id"].as_i64().unwrap_or(0) > 0, "{wraw}");
+    assert_eq!(fake_allow.write_count(), 1);
+    let final_cfg = fake_allow.config();
+    assert!(final_cfg.contains("\"enabled\":false"), "{final_cfg}");
+    assert!(final_cfg.contains("\"password\":\"pw123\""), "{final_cfg}");
+    assert!(final_cfg.contains("\"wps\":\"wifi-keep\""), "{final_cfg}");
+    assert_eq!(fx.snapshot_count(id_allow), 1);
+
+    // 方向 2：嵌套敏感对象 auth 内命中 password（pw->xx）应拦截
+    // 独立 fixture：devices.ip 有 UNIQUE 约束
+    let mut fx = fixture().await;
+    let fake_block = spawn_fake(auth_cfg).await;
+    let id_block = fx.add_device(&fake_block);
+
+    let (status, pv, praw) = fx
+        .post(
+            "/api/devices/batch/config/preview",
+            json!({"device_ids": [id_block], "pattern": "pw", "replacement": "xx", "flags": ""}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{praw}");
+    assert_eq!(pv["previews"][0]["ok"], json!(true), "{praw}");
+    assert_eq!(pv["previews"][0]["changed"], json!(true), "{praw}");
+    assert!(!praw.contains("pw123"), "预览不应泄漏 auth.password: {praw}");
+    let preview_id = pv["preview_id"].as_str().unwrap().to_string();
+
+    let (status, wv, wraw) = fx
+        .post(
+            "/api/devices/batch/config/write",
+            json!({
+                "device_ids": [id_block],
+                "pattern": "pw",
+                "replacement": "xx",
+                "flags": "",
+                "preview_id": preview_id
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{wraw}");
+    let r = &wv["results"][0];
+    assert_eq!(r["ok"], json!(false), "改 auth.password 必须拦截: {wraw}");
+    assert_eq!(r["changed"], json!(false), "{wraw}");
+    assert!(
+        r["error"].as_str().unwrap_or("").contains("敏感"),
+        "错误文案应说明命中敏感配置: {wraw}"
+    );
+    assert!(r.get("snapshot_id").is_none(), "拦截后不得落快照: {wraw}");
+    assert_eq!(fake_block.write_count(), 0);
+    assert!(fake_block.last_write_propf().is_none());
+    assert_eq!(fake_block.config(), auth_cfg);
+    assert_eq!(fx.snapshot_count(id_block), 0);
 }
 
 #[tokio::test]

@@ -36,11 +36,13 @@
 //! 8. 设备 HTTP 200 但应答 JSON 明确 success=false / code!=0 时判失败
 //!    （修 F-02 只看 200）；应答为空/非 JSON 仍按原版以 200 为准
 //!    （saveForwardConfig/updateProf 成功应答形态未真机验证，不猜）。
-//! 9. 批量正则写入（Transform::Regex）写前校验主 JSON 内所有敏感键
-//!    （is_config_secret_key / is_config_url_key，递归遍历 Object/Array）
-//!    的值未发生变化：因预览对脱敏文本执行变换，若正则命中已打码的
-//!    敏感值（预览中不可见），写前直接拦截拒绝，不落快照、不下发设备；
-//!    预设（Transform::Preset）仅改模板段，不走此校验。
+//! 9. 批量正则写入（Transform::Regex）写前校验主 JSON 内所有敏感配置
+//!    （与 redact_json_value 同口径：is_config_secret_key 标量整值比较、
+//!    Object/Array 递归比较子项、is_config_url_key 字符串仅比较预览不可见的
+//!    userinfo/敏感 query/redact_sensitive_text 片段）未发生变化：因预览对
+//!    脱敏文本执行变换，若正则命中已打码的敏感值（预览中不可见），写前直接
+//!    拦截拒绝，不落快照、不下发设备；可见部分（如 URL 域名/路径、嵌套对象里的
+//!    非敏感字段）变更正常放行；预设（Transform::Preset）仅改模板段，不走此校验。
 //!
 //! v5.2.1 A路：配置预览逐台绑身份（instance/dev_id/mac/ip）整批
 //! 核对 409 零写入（P0-1）；增强转发强制 preview_id、普通转发
@@ -698,34 +700,264 @@ fn validate_config_content(original: &str, replaced: &str) -> Option<&'static st
     None
 }
 
-fn is_sensitive_config_key(key: &str) -> bool {
-    is_config_secret_key(key) || is_config_url_key(key)
+const TEXT_SENSITIVE_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "api_key",
+    "apikey",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "auth",
+    "sign",
+    "pwd",
+    "key",
+];
+
+fn is_text_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_text_value_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'&' | b' '
+            | b'\t'
+            | b'\r'
+            | b'\n'
+            | b'"'
+            | b'\''
+            | b'<'
+            | b'>'
+            | b','
+            | b';'
+            | b'}'
+            | b']'
+            | b')'
+    )
+}
+
+/// 抽取 `redact_sensitive_text` 会打码的敏感片段（与 devices::redact_sensitive_text 同口径）。
+fn extract_redacted_text_fragments(input: &str) -> Vec<(String, String)> {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut fragments = Vec::new();
+    let mut i = 0usize;
+    while i < input.len() {
+        // Bearer <token>
+        if lb[i..].starts_with(b"bearer ") && (i == 0 || !is_text_word_byte(lb[i - 1])) {
+            let mut j = i + "bearer ".len();
+            while j < input.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            let start = j;
+            while j < input.len() && !is_text_value_delim(bytes[j]) {
+                j += 1;
+            }
+            if j > start {
+                fragments.push(("bearer".to_string(), input[start..j].to_string()));
+                i = j;
+                continue;
+            }
+        }
+        // 敏感键名 + (=|:) + 值
+        let mut matched = false;
+        if i == 0 || !is_text_word_byte(lb[i - 1]) {
+            for &key in TEXT_SENSITIVE_KEYS {
+                if !lb[i..].starts_with(key.as_bytes()) {
+                    continue;
+                }
+                let mut k = i + key.len();
+                while k < input.len() && matches!(bytes[k], b'"' | b'\'' | b' ' | b'\t') {
+                    k += 1;
+                }
+                if k >= input.len() || !matches!(bytes[k], b'=' | b':') {
+                    continue;
+                }
+                k += 1;
+                while k < input.len() && matches!(bytes[k], b' ' | b'\t') {
+                    k += 1;
+                }
+                let quote = if k < input.len() && matches!(bytes[k], b'"' | b'\'') {
+                    let q = bytes[k];
+                    k += 1;
+                    Some(q)
+                } else {
+                    None
+                };
+                let start = k;
+                while k < input.len() {
+                    let b = bytes[k];
+                    if Some(b) == quote || is_text_value_delim(b) {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k == start {
+                    continue;
+                }
+                fragments.push((key.to_string(), input[start..k].to_string()));
+                i = k;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        let ch_len = input[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += ch_len;
+    }
+    fragments
+}
+
+#[derive(PartialEq, Eq)]
+struct UrlSensitiveParts {
+    userinfo: Option<String>,
+    secret_query_params: Vec<(String, String)>,
+    redacted_text_fragments: Vec<(String, String)>,
+}
+
+/// 抽取 URL 中在 `redact_url_value` 里会被打码（预览不可见）的敏感片段：
+/// 1) userinfo（scheme:// 到第一个 / ? # 之间最后一个 @ 之前的部分）；
+/// 2) query 里被 `is_config_secret_key` 命中的非空参数（键+值）；
+/// 3) `redact_sensitive_text` 会打码的片段（Bearer / 敏感键值）。
+fn extract_url_sensitive_parts(s: &str) -> UrlSensitiveParts {
+    let userinfo = s.find("://").and_then(|scheme_pos| {
+        let auth_start = scheme_pos + 3;
+        let rest = &s[auth_start..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        rest[..auth_end]
+            .rfind('@')
+            .map(|at_rel| rest[..at_rel].to_string())
+    });
+    let secret_query_params = match s.find('?') {
+        Some(q_pos) => {
+            let after_q = &s[q_pos + 1..];
+            let query = match after_q.find('#') {
+                Some(f) => &after_q[..f],
+                None => after_q,
+            };
+            query
+                .split('&')
+                .filter_map(|pair| match pair.split_once('=') {
+                    Some((k, v)) if !v.is_empty() && is_config_secret_key(k) => {
+                        Some((k.to_string(), v.to_string()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let redacted_text_fragments = extract_redacted_text_fragments(s);
+    UrlSensitiveParts {
+        userinfo,
+        secret_query_params,
+        redacted_text_fragments,
+    }
+}
+
+fn url_has_sensitive_parts(s: &str) -> bool {
+    let parts = extract_url_sensitive_parts(s);
+    parts.userinfo.is_some()
+        || !parts.secret_query_params.is_empty()
+        || !parts.redacted_text_fragments.is_empty()
+}
+
+fn url_sensitive_parts_changed(orig: &str, repl: &str) -> bool {
+    extract_url_sensitive_parts(orig) != extract_url_sensitive_parts(repl)
+}
+
+fn entry_has_sensitive_value(k: &str, val: &Value) -> bool {
+    if is_config_secret_key(k) && !val.is_object() && !val.is_array() {
+        return true;
+    }
+    if is_config_url_key(k) {
+        return match val {
+            Value::String(s) => url_has_sensitive_parts(s),
+            Value::Object(_) | Value::Array(_) => contains_sensitive_key(val),
+            _ => true,
+        };
+    }
+    contains_sensitive_key(val)
 }
 
 fn contains_sensitive_key(v: &Value) -> bool {
     match v {
-        Value::Object(map) => map
-            .iter()
-            .any(|(k, val)| is_sensitive_config_key(k) || contains_sensitive_key(val)),
+        Value::Object(map) => map.iter().any(|(k, val)| entry_has_sensitive_value(k, val)),
         Value::Array(items) => items.iter().any(contains_sensitive_key),
         _ => false,
     }
 }
 
-/// 递归比较两个 JSON 值内所有敏感键（is_config_secret_key / is_config_url_key）
-/// 的值是否发生变化（兼容字符串、数字、对象、数组等任意 serde_json::Value）。
+/// 递归比较两个 JSON 值内所有预览不可见的敏感配置是否发生变化（与 `redact_json_value` 同口径）：
+/// - `is_config_secret_key` 且为标量（非 Object/Array）：整值比较；
+/// - `is_config_secret_key` 且为 Object/Array：递归比较子项（不误杀可见非敏感子字段）；
+/// - `is_config_url_key` 且为字符串：仅比较 URL 内不可见敏感片段（userinfo / 敏感 query 参数 /
+///   `redact_sensitive_text` 命中片段），可见域名/路径变更放行；
+/// - `is_config_url_key` 且为非字符串：Object/Array 递归，其余标量保守整值比较。
 fn sensitive_values_changed(orig: &Value, repl: &Value) -> bool {
     match (orig, repl) {
         (Value::Object(o_map), Value::Object(r_map)) => {
             for (k, o_val) in o_map {
-                if is_sensitive_config_key(k) {
+                if is_config_secret_key(k) && !o_val.is_object() && !o_val.is_array() {
                     if r_map.get(k.as_str()) != Some(o_val) {
                         return true;
+                    }
+                } else if is_config_url_key(k) {
+                    match o_val {
+                        Value::String(o_s) => match r_map.get(k.as_str()) {
+                            Some(Value::String(r_s)) => {
+                                if url_sensitive_parts_changed(o_s, r_s) {
+                                    return true;
+                                }
+                            }
+                            Some(r_val) => {
+                                if url_has_sensitive_parts(o_s)
+                                    || entry_has_sensitive_value(k, r_val)
+                                {
+                                    return true;
+                                }
+                            }
+                            None => {
+                                if url_has_sensitive_parts(o_s) {
+                                    return true;
+                                }
+                            }
+                        },
+                        Value::Object(_) | Value::Array(_) => match r_map.get(k.as_str()) {
+                            Some(r_val) => {
+                                if (!r_val.is_object()
+                                    && !r_val.is_array()
+                                    && entry_has_sensitive_value(k, r_val))
+                                    || sensitive_values_changed(o_val, r_val)
+                                {
+                                    return true;
+                                }
+                            }
+                            None => {
+                                if contains_sensitive_key(o_val) {
+                                    return true;
+                                }
+                            }
+                        },
+                        _ => {
+                            if r_map.get(k.as_str()) != Some(o_val) {
+                                return true;
+                            }
+                        }
                     }
                 } else {
                     match r_map.get(k.as_str()) {
                         Some(r_val) => {
-                            if sensitive_values_changed(o_val, r_val) {
+                            if (is_config_secret_key(k)
+                                && !r_val.is_object()
+                                && !r_val.is_array())
+                                || sensitive_values_changed(o_val, r_val)
+                            {
                                 return true;
                             }
                         }
@@ -738,9 +970,7 @@ fn sensitive_values_changed(orig: &Value, repl: &Value) -> bool {
                 }
             }
             for (k, r_val) in r_map {
-                if !o_map.contains_key(k.as_str())
-                    && (is_sensitive_config_key(k) || contains_sensitive_key(r_val))
-                {
+                if !o_map.contains_key(k.as_str()) && entry_has_sensitive_value(k, r_val) {
                     return true;
                 }
             }
