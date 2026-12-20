@@ -6,7 +6,7 @@
 |---|---|---|
 | `DELETE /api/devices/{id}` | 查询参数 `expected_instance_id`，仅传一次 | 标识缺失或重复返回 400，设备不存在返回 404，已替换返回 409 |
 | `POST /api/devices/batch/delete` | `{"device_ids":[12],"expected_instances":{"12":"确认时的实例标识"},"confirm":true}` | 标识映射缺失或不完整时整批拒绝。完整请求逐台校验，检查 `results` 中各台的 `ok` 和错误信息 |
-| `POST /api/devices/{id}/wifi/delete` | `{"ssid":"热点名称","expected_instance_id":"确认时的实例标识","confirm":true}` | 缺少标识返回 400，设备已替换返回 409。删除后仍需看 `verified` 和 `status` |
+| `POST /api/devices/{id}/wifi/delete` | `{"ssid":"热点名称","expected_instance_id":"确认时的实例标识","confirm":true}` | 缺少标识返回 400，设备已替换返回 409。删除后仍需看 `verified` 和 `status`；回读未确认返回 502（不再 200+`ok:false`），`status` 为 `unconfirmed` |
 
 - `GET /api/operations` 默认返回当前实例的时间线，`archived=true` 查询归档记录。归档包含旧版未绑定记录及已替换、已移除设备的记录。
 - 收件、发送、事件及通话列表按 `device_id` 筛选时仅返回当前实例。无筛选时保留历史记录。短信的 `instance_id` 和 `current_instance` 用于区分当前、历史及未绑定记录。
