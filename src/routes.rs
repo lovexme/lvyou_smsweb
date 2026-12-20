@@ -369,27 +369,33 @@ pub async fn logout(
     let mut audit_user = "-".to_string();
     if !token.is_empty() {
         let token_hash = auth::token_hash(&token);
-        if let Ok(Some((username, exp))) = state.db.get_session(&token_hash) {
-            // /api/logout 保持在中间件白名单以便过期/无效会话也能清 cookie，
-            // 但 cookie 鉴权且对应未过期有效会话时仍须校验 X-CSRF-Token
-            // （docs/contract.md F-14），防跨站请求伪造强制登出。
-            if via_cookie && exp > now_ts() {
-                let provided = headers
-                    .get("x-csrf-token")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .trim();
-                let secret = state
-                    .csrf_secret
-                    .read()
-                    .map_err(|_| ApiError::internal("服务器内部错误"))?
-                    .clone();
-                if !auth::csrf_matches(&secret, &token, provided) {
-                    return Err(ApiError::forbidden("CSRF token 缺失或不匹配"));
+        match state.db.get_session(&token_hash) {
+            Err(_) => return Err(ApiError::internal("服务器内部错误")),
+            Ok(Some((username, exp))) => {
+                // /api/logout 保持在中间件白名单以便过期/无效会话也能清 cookie，
+                // 但 cookie 鉴权且对应未过期有效会话时仍须校验 X-CSRF-Token
+                // （docs/contract.md F-14），防跨站请求伪造强制登出。
+                if via_cookie && exp > now_ts() {
+                    let provided = headers
+                        .get("x-csrf-token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .trim();
+                    let secret = state
+                        .csrf_secret
+                        .read()
+                        .map_err(|_| ApiError::internal("服务器内部错误"))?
+                        .clone();
+                    if !auth::csrf_matches(&secret, &token, provided) {
+                        return Err(ApiError::forbidden("CSRF token 缺失或不匹配"));
+                    }
+                }
+                if !username.is_empty() {
+                    audit_user = username;
                 }
             }
-            if !username.is_empty() {
-                audit_user = username;
+            Ok(None) => {
+                // 会话不存在：保持原逻辑，允许清 cookie
             }
         }
         let _ = state.db.delete_session(&token_hash);
