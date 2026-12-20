@@ -117,6 +117,26 @@ impl EvView {
         }
         0
     }
+    /// 解析可为负值或 0 的状态码/错误码（与 raw_i64 分离，后者仅认正值
+    /// 供时间戳/卡槽/子类型使用，避免负错误码被归零误判为成功）。
+    fn raw_code_i64(&self, keys: &[&str]) -> Option<i64> {
+        for k in keys {
+            match self.raw.get(k) {
+                Some(Value::Number(n)) => {
+                    if let Some(v) = n.as_i64() {
+                        return Some(v);
+                    }
+                }
+                Some(Value::String(s)) => {
+                    if let Ok(v) = s.trim().parse::<i64>() {
+                        return Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
     fn raw_str(&self, keys: &[&str]) -> String {
         for k in keys {
             match self.raw.get(k) {
@@ -548,7 +568,7 @@ fn apply_ack_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(), Strin
     if !matches!(sub, 21 | 23 | 24) {
         return Ok(());
     }
-    let code = ev.code.unwrap_or_else(|| ev.raw_i64(&["code"]));
+    let code = ev.code.or_else(|| ev.raw_code_i64(&["code"]));
     let device_id = resolve_device_id(conn, ev)?;
     let dev_id_text = ev.dev_id();
     let ts = ev.ts();
@@ -592,16 +612,16 @@ fn apply_ack_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(), Strin
     }
     let (new_state, new_answered, new_ended) = match (sub, ev.msg_type, code) {
         // 挂机已处理 -> 结束
-        (24, 402, 0) => ("ended", answered_ts, ts),
+        (24, 402, Some(0)) => ("ended", answered_ts, ts),
         // 接听已处理 -> 接通
-        (21, 402, 0) if state == "ringing" => (
+        (21, 402, Some(0)) if state == "ringing" => (
             "answered",
             if answered_ts > 0 { answered_ts } else { ts },
             0,
         ),
         // 拨号明确失败且未接通 -> failed
-        (23, _, c) if c != 0 && state != "answered" => ("failed", answered_ts, ts),
-        // 其余（401 受理、拨号 402、挂机/接听失败）：只记关联
+        (23, _, Some(c)) if c != 0 && state != "answered" => ("failed", answered_ts, ts),
+        // 其余（401 受理、拨号 402、挂机/接听失败、缺 code）：只记关联
         _ => (state.as_str(), answered_ts, 0),
     };
     conn.execute(
@@ -781,7 +801,7 @@ async fn list_events(
         event = e("event_ts", "INTEGER"),
         raw = e("raw", "TEXT"),
     );
-    let offset = (page - 1) * page_size;
+    let offset = (page - 1).saturating_mul(page_size);
     let mut stmt = conn
         .prepare(&select)
         .map_err(|_| ApiError::internal("服务器内部错误"))?;
@@ -918,7 +938,7 @@ async fn list_calls(
             |r| r.get(0),
         )
         .map_err(|_| ApiError::internal("服务器内部错误"))?;
-    let offset = (page - 1) * page_size;
+    let offset = (page - 1).saturating_mul(page_size);
     let mut stmt = conn
         .prepare(&format!(
             "SELECT id,COALESCE(call_key,''),device_id,COALESCE(dev_id_text,''),\

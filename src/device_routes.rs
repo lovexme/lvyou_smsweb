@@ -723,22 +723,32 @@ async fn wifi_delete(
                     outcome.device_type, outcome.code
                 ),
             );
-            Ok(json_ok(json!({
-                "ok": ok,
-                "status": status,
-                "unconfirmed": !ok,
-                "verified": verified,
-                "deviceId": id,
-                "device_id": id,
-                "ssid": ssid,
-                "code": outcome.code,
-                "device_code": outcome.code,
-                "device_type": outcome.device_type,
-                "note": outcome.note,
-                "error": error,
-                "detail": error,
-                "value": redact_value(&outcome.value),
-            })))
+            // 回读未确认不得返回 200 假成功（contract F-01）：未确认返回 502。
+            let http_status = if ok {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            Ok((
+                http_status,
+                Json(json!({
+                    "ok": ok,
+                    "status": status,
+                    "unconfirmed": !ok,
+                    "verified": verified,
+                    "deviceId": id,
+                    "device_id": id,
+                    "ssid": ssid,
+                    "code": outcome.code,
+                    "device_code": outcome.code,
+                    "device_type": outcome.device_type,
+                    "note": outcome.note,
+                    "error": error,
+                    "detail": error,
+                    "value": redact_value(&outcome.value),
+                })),
+            )
+                .into_response())
         }
         Err(f) => {
             let status = f.call_status();
