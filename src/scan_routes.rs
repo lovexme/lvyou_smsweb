@@ -1191,8 +1191,9 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
         let cancel = cancel.clone();
         let finished = finished.clone();
         let scan_id = job.scan_id.clone();
+        let finished_poll = finished.clone();
         let handle = tokio::spawn(async move {
-            while !finished.load(Ordering::SeqCst) {
+            while !finished_poll.load(Ordering::SeqCst) {
                 if let Ok(conn) = state.db.0.lock() {
                     let _ = ensure_scan_table(&conn);
                     match conn
