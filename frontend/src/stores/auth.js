@@ -18,6 +18,10 @@ import { useNoticeStore } from './notice'
 import { useScanStore } from './scan'
 import { runSessionResets } from '../utils/sessionReset'
 
+// 模块级会话状态递增序号：防 restore() 的在途 checkAuth() 晚到时
+// 覆盖其间发生的 login/logout/_becomeGuest/expireSession/handleUnauthorized。
+let authSeq = 0
+
 export const useAuthStore = defineStore('auth', () => {
   const status = ref('unknown')
   const authed = computed(() => status.value === 'authed')
@@ -60,6 +64,8 @@ export const useAuthStore = defineStore('auth', () => {
   // 同步进入 guest：先置状态再清数据，任何并发 401/守卫看到的都是
   // 已失效状态，不会重复触发。返回是否发生了状态迁移。
   function _becomeGuest() {
+    authSeq++
+    restorePromise = null
     const wasGuest = status.value === 'guest'
     status.value = 'guest'
     username.value = ''
@@ -110,6 +116,8 @@ export const useAuthStore = defineStore('auth', () => {
     notice.clear()
     try {
       const data = ensureOk(await loginApi(user, password), '登录失败')
+      authSeq++
+      restorePromise = null
       // P1-14 双保险：进入新会话前再清一遍旧会话残留（正常路径
       // 已在 _becomeGuest 清过），重登不见上一账号明文/缓存。
       _clearSessionData()
@@ -119,6 +127,8 @@ export const useAuthStore = defineStore('auth', () => {
       notice.set('登录成功', 'ok')
       return true
     } catch (e) {
+      authSeq++
+      restorePromise = null
       status.value = 'guest'
       clearStoredAuth()
       const code = e && e.response && e.response.status
@@ -160,9 +170,13 @@ export const useAuthStore = defineStore('auth', () => {
     if (restorePromise) return restorePromise
     if (!force && status.value === 'authed') return Promise.resolve(true)
     if (!force && status.value === 'guest') return Promise.resolve(false)
-    restorePromise = (async () => {
+    const seq = authSeq
+    const p = (async () => {
       const r = await checkAuth()
+      // 探活在途期间已发生登录/登出/失效等状态变更，丢弃陈旧结果不写状态
+      if (seq !== authSeq) return status.value === 'authed'
       if (r.ok) {
+        authSeq++
         status.value = 'authed'
         username.value = r.username || username.value
         if (r.username) uiUser.value = r.username
@@ -176,9 +190,10 @@ export const useAuthStore = defineStore('auth', () => {
       if (status.value !== 'authed') status.value = 'unknown'
       return status.value === 'authed'
     })().finally(() => {
-      restorePromise = null
+      if (restorePromise === p) restorePromise = null
     })
-    return restorePromise
+    restorePromise = p
+    return p
   }
 
   return {

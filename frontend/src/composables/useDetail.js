@@ -239,9 +239,16 @@ export function useDetail() {
     try {
       _data(await deleteWifi(id, ssid, expected), '删除 WiFi 失败')
     } catch (e) {
-      if (seq === detailSeq) setNotice(errText(e, '删除 WiFi 失败'), 'err')
-      if (seq === detailSeq) busy.wifi = false
-      return
+      // v5.5.8 后端 wifi_delete 未确认（unconfirmed/unknown）改返 502：
+      // 先提示 warn，再继续执行下方 refreshWifi() 回读核对，避免界面残留过期 WiFi 列表。
+      const d = e?.response?.data || e?.data
+      if (d?.unconfirmed || d?.status === 'unconfirmed' || d?.status === 'unknown') {
+        if (seq === detailSeq) setNotice(errText(e, '删除 WiFi 失败'), 'warn')
+      } else {
+        if (seq === detailSeq) setNotice(errText(e, '删除 WiFi 失败'), 'err')
+        if (seq === detailSeq) busy.wifi = false
+        return
+      }
     }
     if (seq !== detailSeq) return
     busy.wifi = false
