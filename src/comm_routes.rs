@@ -47,7 +47,7 @@
 //!    ssid/密码、SIM 号码、duration/TTS 等增加上限校验（原版多无）。
 //! 7. 不做原版 istargetdevice 前置探测（短信/WiFi 原版先探测）：
 //!    业务端点本身 Digest 认证，探测只增加请求数与副作用面；
-//!    realm 不强制 asyncesp（与 ctrl 层一致，待真机校准）。
+//!    realm 已强制校验 asyncesp（与 config_routes 一致）。
 //! 8. 限流经 platform::rate_check_and_add，DB 异常 fail-closed 500
 //!    （原版部分 fail-open）；阈值对齐原版：短信 10/60s·设备、
 //!    拨号 5/60s·设备、OTA 4/60s·客户端IP（check/upgrade 共用）。
@@ -565,6 +565,9 @@ async fn digest_req(
             .iter()
             .find_map(|h| parse_digest_challenge(h))
             .ok_or_else(|| CtrlError::AuthFailed("401 无 Digest challenge".into()))?;
+        if challenge.realm != "asyncesp" {
+            return Err(CtrlError::AuthFailed("设备 realm 不匹配".into()));
+        }
         if auth.is_some() {
             if challenge.stale && !stale_retried {
                 stale_retried = true;
@@ -713,11 +716,12 @@ enum Slot {
     Device(DeviceRecord),
 }
 
-fn resolve_slots(state: &AppState, ids: &[i64]) -> Vec<Slot> {
+fn resolve_slots(state: &AppState, ids: &[i64]) -> ApiResult<Vec<Slot>> {
     ids.iter()
         .map(|id| match state.db.get_device(*id) {
-            Ok(Some(dev)) => Slot::Device(dev),
-            _ => Slot::Missing(*id),
+            Ok(Some(dev)) => Ok(Slot::Device(dev)),
+            Ok(None) => Ok(Slot::Missing(*id)),
+            Err(_) => Err(ApiError::internal("服务器内部错误")),
         })
         .collect()
 }
@@ -893,8 +897,8 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
         rusqlite::params![now - 7 * 24 * 3600],
     );
     type Row = (String, String, String, i64, String, i64);
-    let fetch = |sql: &str, key: &str| -> Option<Row> {
-        conn.query_row(sql, rusqlite::params![key], |r| {
+    let fetch = |sql: &str, key: &str| -> Result<Option<Row>, String> {
+        match conn.query_row(sql, rusqlite::params![key], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -903,8 +907,11 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
                 r.get::<_, String>(4)?,
                 r.get::<_, i64>(5)?,
             ))
-        })
-        .ok()
+        }) {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     };
     const COLS: &str = "request_key,fingerprint,status,http_status,response_json,created_ts";
     let replay = |http_status: i64, response_json: &str| -> ClaimOutcome {
@@ -919,7 +926,7 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
     if let Some((_, fingerprint, status, http_status, response_json, created_ts)) = fetch(
         &format!("SELECT {COLS} FROM comm_sms_requests WHERE request_key=?1"),
         &claim.key,
-    ) {
+    )? {
         if fingerprint != claim.fingerprint {
             // 同号异内容：明确冲突（前端固定请求号后此为误用信号）
             return Ok(ClaimOutcome::Conflict);
@@ -993,14 +1000,16 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
 
     // 同指纹其他记录：处理中 -> 拒绝并发重复下发（覆盖重试换新请求号、
     // 以及无请求号重试撞上带请求号的在途发送）。
-    let pending_other: Option<String> = conn
-        .query_row(
-            "SELECT request_key FROM comm_sms_requests \
-             WHERE fingerprint=?1 AND status='pending' AND request_key<>?2 LIMIT 1",
-            rusqlite::params![claim.fingerprint, claim.key],
-            |r| r.get::<_, String>(0),
-        )
-        .ok();
+    let pending_other: Option<String> = match conn.query_row(
+        "SELECT request_key FROM comm_sms_requests \
+         WHERE fingerprint=?1 AND status='pending' AND request_key<>?2 LIMIT 1",
+        rusqlite::params![claim.fingerprint, claim.key],
+        |r| r.get::<_, String>(0),
+    ) {
+        Ok(k) => Some(k),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.to_string()),
+    };
     if pending_other.is_some() {
         return Ok(ClaimOutcome::InFlight);
     }
@@ -1018,21 +1027,23 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
     }
     // 无请求号：同指纹已处理记录在 5s 窗口内回放（先查已处理，再判窗口）。
     if claim.auto {
-        let done_other: Option<(i64, String, i64)> = conn
-            .query_row(
-                "SELECT http_status,response_json,created_ts FROM comm_sms_requests \
-                 WHERE fingerprint=?1 AND status='done' AND request_key<>?2 \
-                 ORDER BY created_ts DESC LIMIT 1",
-                rusqlite::params![claim.fingerprint, claim.key],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .ok();
+        let done_other: Option<(i64, String, i64)> = match conn.query_row(
+            "SELECT http_status,response_json,created_ts FROM comm_sms_requests \
+             WHERE fingerprint=?1 AND status='done' AND request_key<>?2 \
+             ORDER BY created_ts DESC LIMIT 1",
+            rusqlite::params![claim.fingerprint, claim.key],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        ) {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.to_string()),
+        };
         if let Some((http_status, response_json, created_ts)) = done_other {
             if now - created_ts < SMS_AUTO_DEDUP_WINDOW_SECS {
                 return Ok(replay(http_status, &response_json));
@@ -1764,7 +1775,7 @@ async fn wifi_preview(
     let (ssid, pwd) = parse_wifi_fields(&body)?;
     ensure_tables(&state).map_err(|_| ApiError::internal("服务器内部错误"))?;
 
-    let slots = resolve_slots(&state, &ids);
+    let slots = resolve_slots(&state, &ids)?;
     // v5.1.1（01）：预览保存每台身份（instance_id+dev_id/mac），执行前整批核对。
     let identities: Vec<DeviceIdentity> = slots
         .iter()
@@ -2011,7 +2022,7 @@ async fn wifi_batch(
             .0
             .lock()
             .map_err(|_| ApiError::internal("服务器内部错误"))?;
-        conn.query_row(
+        match conn.query_row(
             "SELECT device_ids_json,ssid,pwd_hash,used,expires_ts,identities_json
              FROM comm_wifi_previews WHERE preview_id=?1",
             rusqlite::params![preview_id],
@@ -2025,8 +2036,11 @@ async fn wifi_batch(
                     r.get::<_, String>(5)?,
                 ))
             },
-        )
-        .ok()
+        ) {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(_) => return Err(ApiError::internal("服务器内部错误")),
+        }
     };
     let Some((stored_ids_json, stored_ssid, stored_pwd_hash, used, expires_ts, identities_json)) =
         stored
@@ -2102,7 +2116,7 @@ async fn wifi_batch(
         ));
     }
 
-    let slots = resolve_slots(&state, &ids);
+    let slots = resolve_slots(&state, &ids)?;
     for slot in &slots {
         if let Slot::Missing(id) = slot {
             audit(
@@ -2310,7 +2324,7 @@ async fn sim_batch(
         return Err(e);
     }
     let (sim1, sim2) = parse_sim_fields(&body)?;
-    let slots = resolve_slots(&state, &ids);
+    let slots = resolve_slots(&state, &ids)?;
     verify_batch_instances(&slots, &body)?;
     for slot in &slots {
         if let Slot::Missing(id) = slot {
@@ -2475,7 +2489,7 @@ async fn ota_check(
     let body = parse_body(&body)?;
     let ids = parse_batch_ids(&body)?;
     ota_rate_gate(&state, &ip)?;
-    let slots = resolve_slots(&state, &ids);
+    let slots = resolve_slots(&state, &ids)?;
     for slot in &slots {
         if let Slot::Missing(id) = slot {
             audit(&state, "ota_check", Some(*id), &ip, "failed: 设备不存在");
@@ -2768,7 +2782,7 @@ async fn ota_upgrade(
         }
     }
     ota_rate_gate(&state, &ip)?;
-    let slots = resolve_slots(&state, &ids);
+    let slots = resolve_slots(&state, &ids)?;
     verify_batch_instances(&slots, &body)?;
     for slot in &slots {
         if let Slot::Missing(id) = slot {

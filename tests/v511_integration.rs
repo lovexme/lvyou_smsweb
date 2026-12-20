@@ -222,14 +222,14 @@ async fn v511_wifi_delete_readback_verified() {
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["ok"], true, "{raw}");
     assert_eq!(v["verified"], true, "{raw}");
-    // 再删一次：v5.2.1 P1-6 空列表且删前未证实目标存在 -> unconfirmed
+    // 再删一次：v5.2.1 P1-6 空列表且删前未证实目标存在 -> 502 unconfirmed
     let (status, v, raw) = fx
         .post(
             &format!("/api/devices/{}/wifi/delete", fx.device_id),
             serde_json::json!({"ssid": "MOCKWIFI", "confirm": true, "expected_instance_id": instance}),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}");
     assert_eq!(v["verified"], false, "{raw}");
     assert_eq!(v["status"], "unconfirmed", "{raw}");
 }

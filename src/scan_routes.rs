@@ -1314,8 +1314,18 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
             })),
             Err(e) => {
                 job.save_failed += 1;
+                eprintln!(
+                    "scan save_found failed (scan_id={} ip={}): {}",
+                    job.scan_id,
+                    found.ip,
+                    redact_sensitive_text(&e)
+                );
                 if save_errors.len() < 3 {
-                    save_errors.push(format!("{}: {}", found.ip, redact_sensitive_text(&e)));
+                    let msg: String = redact_sensitive_text(&format!("{}: 保存失败", found.ip))
+                        .chars()
+                        .take(120)
+                        .collect();
+                    save_errors.push(msg);
                 }
             }
         }
@@ -1343,12 +1353,16 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
         );
     } else if job.save_failed > 0 {
         job.status = "error".to_string();
+        let detail: String = redact_sensitive_text(&save_errors.join("；"))
+            .chars()
+            .take(120)
+            .collect();
         job.progress = format!(
             "发现 {} 台，成功添加 {} 台，失败 {} 台：{}",
             job.found,
             job.devices.as_array().map(|a| a.len()).unwrap_or(0),
             job.save_failed,
-            save_errors.join("；")
+            detail
         );
     } else {
         job.status = "done".to_string();

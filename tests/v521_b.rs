@@ -682,7 +682,7 @@ async fn wifi_delete_verified_only_on_known_shape_target_gone() {
         "删前有目标删后空列表应 verified: {raw}"
     );
 
-    // 形态不明：空串 / null / 未知对象 / 纯文本 -> unconfirmed
+    // 形态不明：空串 / null / 未知对象 / 纯文本 -> 502 unconfirmed
     for (ssid, val) in [
         ("target-a", json!("")),
         ("target-b", Value::Null),
@@ -693,27 +693,27 @@ async fn wifi_delete_verified_only_on_known_shape_target_gone() {
         *fx.mock().wifi_store.lock().unwrap() = vec![(ssid.into(), "password123".into())];
         fx.mock().set_wifi_store_val_override(Some(val));
         let (status, v, raw) = delete(ssid).await;
-        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}");
         assert_eq!(v["ok"], false, "形态不明不得 ok: {raw}");
         assert_eq!(v["verified"], false, "{raw}");
         assert_eq!(v["status"], "unconfirmed", "{raw}");
         assert_eq!(v["unconfirmed"], true, "{raw}");
     }
 
-    // 空列表且删前未证实目标存在 -> unconfirmed（数组与 JSON 字符串两形态）
+    // 空列表且删前未证实目标存在 -> 502 unconfirmed（数组与 JSON 字符串两形态）
     for val in [json!([]), json!("[]")] {
         fx.mock().set_wifi_store_val_override(Some(val));
         let (status, v, raw) = delete("never-existed").await;
-        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}");
         assert_eq!(v["verified"], false, "空列表无基线不得 verified: {raw}");
         assert_eq!(v["status"], "unconfirmed", "{raw}");
     }
 
-    // 形态正常但目标仍存在 -> unconfirmed
+    // 形态正常但目标仍存在 -> 502 unconfirmed
     fx.mock()
         .set_wifi_store_val_override(Some(json!("[{\"ssid\":\"stillhere\"}]")));
     let (status, v, raw) = delete("stillhere").await;
-    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}");
     assert_eq!(v["verified"], false, "{raw}");
     assert_eq!(v["status"], "unconfirmed", "{raw}");
 
