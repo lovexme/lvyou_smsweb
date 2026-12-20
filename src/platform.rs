@@ -104,12 +104,10 @@ fn uptime_seconds() -> u64 {
 
 // ---------- 审计 ----------
 
-/// 获取单连接 SQLite 互斥锁；若前一次持锁线程意外 panic 导致锁毒化，
-/// 仍通过 `into_inner()` 恢复访问而不让整站永久 500。取舍说明：本库为
-/// 单连接 SQLite，数据一致性由 SQLite 事务（未提交自动回滚）保障，
-/// 锁内不维护跨请求易损内存状态。
+/// 统一经由 [`crate::db::Db::lock_conn`] 获取单连接 SQLite 互斥锁
+/// （含毒化清除与残留事务回滚恢复，避免整站永久 500）。
 fn lock_db(state: &AppState) -> std::sync::MutexGuard<'_, Connection> {
-    state.db.0.lock().unwrap_or_else(|e| e.into_inner())
+    state.db.lock_conn()
 }
 
 /// audit_log 幂等迁移：补 user 列（阶段1建表无此列）+ action 索引。

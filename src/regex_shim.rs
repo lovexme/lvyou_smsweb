@@ -81,8 +81,7 @@
 //!    1s 超时与回溯上限是否误伤合法用例。
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// pattern 长度上限（字符数，对齐原版 10000）。
@@ -110,35 +109,57 @@ const MAX_EXPAND_BYTES_TOTAL: usize = 64 * 1024 * 1024;
 /// 限制并发数防止线程堆积耗尽 CPU 与系统线程资源。
 const MAX_CONCURRENT_FANCY_THREADS: usize = 4;
 
-static ACTIVE_FANCY_THREADS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_FANCY_THREADS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
 /// 回溯引擎线程并发计数守卫：在执行线程内部持有，确保线程真正退出（含 panic
 /// 或 spawn 失败）后才归还名额，避免超时未退出的线程绕过并发上限。
+/// 满额时在调用方超时预算内有界等待空位，避免正常并发（如批量预览/写入）被零等待误杀。
 struct FancyThreadGuard;
 
 impl FancyThreadGuard {
-    fn try_acquire() -> Option<Self> {
-        let mut cur = ACTIVE_FANCY_THREADS.load(Ordering::Acquire);
-        loop {
-            if cur >= MAX_CONCURRENT_FANCY_THREADS {
+    fn try_acquire(timeout: Duration) -> Option<Self> {
+        let (lock, cvar) = &ACTIVE_FANCY_THREADS;
+        let deadline = Instant::now() + timeout;
+        let mut active = lock.lock().unwrap_or_else(|e| {
+            lock.clear_poison();
+            e.into_inner()
+        });
+        while *active >= MAX_CONCURRENT_FANCY_THREADS {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return None;
+            };
+            if remaining.is_zero() {
                 return None;
             }
-            match ACTIVE_FANCY_THREADS.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(Self),
-                Err(actual) => cur = actual,
+            let (next_active, wait_res) =
+                cvar.wait_timeout(active, remaining).unwrap_or_else(|e| {
+                    lock.clear_poison();
+                    e.into_inner()
+                });
+            active = next_active;
+            if *active < MAX_CONCURRENT_FANCY_THREADS {
+                break;
+            }
+            if wait_res.timed_out() {
+                return None;
             }
         }
+        *active += 1;
+        Some(Self)
     }
 }
 
 impl Drop for FancyThreadGuard {
     fn drop(&mut self) {
-        ACTIVE_FANCY_THREADS.fetch_sub(1, Ordering::Release);
+        let (lock, cvar) = &ACTIVE_FANCY_THREADS;
+        {
+            let mut active = lock.lock().unwrap_or_else(|e| {
+                lock.clear_poison();
+                e.into_inner()
+            });
+            *active = active.saturating_sub(1);
+        }
+        cvar.notify_one();
     }
 }
 
@@ -836,12 +857,15 @@ fn count_matches_with_timeout(
     match &compiled.engine {
         Engine::Linear(re) => Ok(re.find_iter(text).count()),
         Engine::Backtracking(re) => {
-            // 超出回溯线程并发上限时返回 Timeout（与超时/回溯超限同属执行资源保护，非语法不支持）。
-            let guard = FancyThreadGuard::try_acquire()
+            let deadline = Instant::now() + timeout;
+            // 满额时在超时预算内有界等待空位；等不到再返回 Timeout（与超时/回溯超限同属执行资源保护，非语法不支持）。
+            let guard = FancyThreadGuard::try_acquire(timeout)
+                .ok_or(RegexShimError::Timeout { limit: timeout })?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
                 .ok_or(RegexShimError::Timeout { limit: timeout })?;
             let re = re.clone();
             let owned_text = text.to_owned();
-            let deadline = Instant::now() + timeout;
             let (tx, rx) = mpsc::channel::<Result<usize, FancyExecError>>();
             std::thread::Builder::new()
                 .name("regex-shim-fancy".to_owned())
@@ -863,7 +887,7 @@ fn count_matches_with_timeout(
                 .map_err(|e| RegexShimError::Unsupported {
                     detail: format!("无法启动正则执行线程：{e}"),
                 })?;
-            match rx.recv_timeout(timeout) {
+            match rx.recv_timeout(remaining) {
                 Ok(Ok(count)) => Ok(count),
                 Ok(Err(FancyExecError::Timeout)) => {
                     Err(RegexShimError::Timeout { limit: timeout })
@@ -1213,12 +1237,15 @@ pub fn replace_all_with_hits_and_timeout(
             replace_all_linear_bounded(re, text, rust_replacement.as_str(), MAX_OUTPUT_BYTES)
         }
         Engine::Backtracking(re) => {
-            // 超出回溯线程并发上限时返回 Timeout（与超时/回溯超限同属执行资源保护，非语法不支持）。
-            let guard = FancyThreadGuard::try_acquire()
+            let deadline = Instant::now() + timeout;
+            // 满额时在超时预算内有界等待空位；等不到再返回 Timeout（与超时/回溯超限同属执行资源保护，非语法不支持）。
+            let guard = FancyThreadGuard::try_acquire(timeout)
+                .ok_or(RegexShimError::Timeout { limit: timeout })?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
                 .ok_or(RegexShimError::Timeout { limit: timeout })?;
             let re = re.clone();
             let owned_text = text.to_owned();
-            let deadline = Instant::now() + timeout;
             let (tx, rx) = mpsc::channel::<Result<(String, usize), FancyExecError>>();
             std::thread::Builder::new()
                 .name("regex-shim-fancy".to_owned())
@@ -1237,7 +1264,7 @@ pub fn replace_all_with_hits_and_timeout(
                 .map_err(|e| RegexShimError::Unsupported {
                     detail: format!("无法启动正则执行线程：{e}"),
                 })?;
-            match rx.recv_timeout(timeout) {
+            match rx.recv_timeout(remaining) {
                 Ok(Ok(pair)) => Ok(pair),
                 Ok(Err(FancyExecError::Timeout)) => {
                     Err(RegexShimError::Timeout { limit: timeout })
