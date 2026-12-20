@@ -5,6 +5,35 @@ use lvyou_smsweb_rust::config::Config;
 use lvyou_smsweb_rust::{build_app, AppState};
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::time::Duration;
+
+/// 等待 SIGINT（Ctrl-C）或 Unix SIGTERM，返回触发信号名称。
+async fn wait_shutdown_signal() -> &'static str {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(e) => {
+                eprintln!("警告: 注册 SIGTERM 信号监听失败: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => "Ctrl-C",
+        _ = terminate => "SIGTERM",
+    }
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -52,13 +81,19 @@ async fn main() -> ExitCode {
     lvyou_smsweb_rust::probe::start(state.clone());
     let app = build_app(state);
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
     println!("listening on http://0.0.0.0:{port} (IPv4)");
     let app_v4 = app.clone();
-    let serve_v4 = tokio::spawn(async move {
+    let mut rx_v4 = shutdown_rx.clone();
+    let mut serve_v4 = tokio::spawn(async move {
         axum::serve(
             v4,
             app_v4.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .with_graceful_shutdown(async move {
+            let _ = rx_v4.wait_for(|&stopped| stopped).await;
+        })
         .await
     });
 
@@ -77,11 +112,16 @@ async fn main() -> ExitCode {
         socket.set_nonblocking(true)?;
         tokio::net::TcpListener::from_std(socket.into())
     })();
-    let serve_v6 = match v6_listener {
+    let mut serve_v6 = match v6_listener {
         Ok(v6) => {
             println!("listening on http://[::]:{port} (IPv6)");
+            let mut rx_v6 = shutdown_rx;
             Some(tokio::spawn(async move {
-                axum::serve(v6, app.into_make_service_with_connect_info::<SocketAddr>()).await
+                axum::serve(v6, app.into_make_service_with_connect_info::<SocketAddr>())
+                    .with_graceful_shutdown(async move {
+                        let _ = rx_v6.wait_for(|&stopped| stopped).await;
+                    })
+                    .await
             }))
         }
         Err(e) => {
@@ -90,23 +130,37 @@ async fn main() -> ExitCode {
         }
     };
 
-    tokio::select! {
-        r = serve_v4 => {
+    let signal_name = tokio::select! {
+        r = &mut serve_v4 => {
             eprintln!("IPv4 服务退出: {:?}", r);
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
         r = async {
-            match serve_v6 {
+            match serve_v6.as_mut() {
                 Some(h) => h.await,
                 None => std::future::pending().await,
             }
         } => {
             eprintln!("IPv6 服务退出: {:?}", r);
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
-        _ = tokio::signal::ctrl_c() => {
-            println!("收到 Ctrl-C，退出");
-            ExitCode::SUCCESS
+        sig = wait_shutdown_signal() => sig,
+    };
+
+    println!("收到 {signal_name}，退出");
+    // 通知双栈 listener 停止接收新连接并排空在途请求（最多等待 10 秒，防长连接卡死退出）。
+    let _ = shutdown_tx.send(true);
+    let drain = async {
+        let _ = serve_v4.await;
+        if let Some(h) = serve_v6 {
+            let _ = h.await;
         }
+    };
+    if tokio::time::timeout(Duration::from_secs(10), drain)
+        .await
+        .is_err()
+    {
+        eprintln!("警告: 优雅停机等待在途请求超时（10s），强制退出");
     }
+    ExitCode::SUCCESS
 }
