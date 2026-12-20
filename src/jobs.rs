@@ -227,7 +227,7 @@ pub async fn record(State(st): State<Arc<AppState>>, req: Request, next: Next) -
     let mut job = Pending { st, id };
     // Only the bounded JSON responses of the batch routes reach this point.
     let (parts, body) = next.run(req).await.into_parts();
-    let Ok(bytes) = to_bytes(body, usize::MAX).await else {
+    let Ok(bytes) = to_bytes(body, 2 * 1024 * 1024).await else {
         return ApiError::internal("任务返回中断，请核查设备").into_response();
     };
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);

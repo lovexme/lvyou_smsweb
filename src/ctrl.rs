@@ -254,12 +254,15 @@ pub struct CtrlClient {
 
 impl CtrlClient {
     pub fn new(timeout: Duration, allow_loopback: bool) -> Self {
+        // 禁止降级为 reqwest::Client::new()（会重新启用重定向并继承环境代理，破坏 SSRF 边界）；
+        // 保持 Self 签名兼容既有调用点，构造失败时直接 fail-fast 报错。
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(3)))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("构造 HTTP 客户端失败");
         Self {
             timeout,
             allow_loopback,
@@ -323,7 +326,7 @@ impl CtrlClient {
         if let Ok(base) = self.validate_base(&t.base_url) {
             self.tokens
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&Self::cache_key(&base, &t.user));
         }
     }
@@ -366,7 +369,7 @@ impl CtrlClient {
         }
         self.tokens
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(Self::cache_key(&base, &t.user), token.clone());
         Ok(token)
     }
@@ -409,14 +412,22 @@ impl CtrlClient {
             )));
         }
         let key = Self::cache_key(&base, &t.user);
-        let cached = self.tokens.lock().unwrap().get(&key).cloned();
+        let cached = self
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
         let token = match cached.or_else(|| t.token.clone().filter(|s| !s.trim().is_empty())) {
             Some(tok) => tok,
             None => self.fetch_token(t).await.map_err(CtrlFailure::bare)?,
         };
         match self.call_once(&base, &token, cmd, p).await {
             Err(f) if is_token_invalid(&f.error) => {
-                self.tokens.lock().unwrap().remove(&key);
+                self.tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
                 let fresh = self.fetch_token(t).await.map_err(CtrlFailure::bare)?;
                 self.call_once(&base, &fresh, cmd, p).await
             }
@@ -940,4 +951,50 @@ pub fn digest_authorization(
         out.push_str(&format!(", opaque=\"{}\"", esc(opaque)));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tokens_poisoned_mutex_recovers() {
+        let (addr, handle) =
+            crate::mock_device::spawn_mock(crate::mock_device::MockConfig::default()).await;
+        let client = CtrlClient::new(Duration::from_secs(3), true);
+        let target = DeviceTarget {
+            base_url: format!("http://{addr}"),
+            user: "admin".into(),
+            password: "mock-pass".into(),
+            token: None,
+        };
+
+        let tokens = Arc::clone(&client.tokens);
+        let _ = std::thread::spawn(move || {
+            let _guard = tokens.lock().unwrap();
+            panic!("intentional poison for test");
+        })
+        .join();
+        assert!(client.tokens.is_poisoned());
+
+        client.clear_cached_token(&target);
+        let tok = client
+            .fetch_token(&target)
+            .await
+            .expect("fetch_token should recover from poisoned tokens mutex");
+        assert_eq!(tok, "mock-token");
+
+        let out = client
+            .call(&target, "ping", &[])
+            .await
+            .expect("call with cached token should succeed after poison");
+        assert_eq!(out.code, 0);
+
+        handle.rotate_token("rotated-after-poison");
+        let out2 = client
+            .call(&target, "ping", &[])
+            .await
+            .expect("call should remove stale token and re-fetch after poison");
+        assert_eq!(out2.code, 0);
+    }
 }
