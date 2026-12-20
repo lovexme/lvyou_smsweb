@@ -72,7 +72,7 @@
 //!   新发送先持久化台账，失败不下发。下发后的更新异常标记 finalize_failed。
 
 use crate::ctrl::{
-    digest_authorization, parse_digest_challenge, pct_encode, CallStatus, CtrlError,
+    digest_authorization, parse_digest_challenge, pct_encode, read_body, CallStatus, CtrlError,
 };
 use crate::device_routes::wifi_store_ssids;
 // v1.2 B 路：短信发送结果落 sms_sent（状态机见 inbox_routes 模块头）。
@@ -123,7 +123,6 @@ const SMS_AUTO_DEDUP_WINDOW_SECS: i64 = 5;
 const SMS_PENDING_LEASE_MIN_SECS: i64 = 120;
 /// WiFi preview 确认集有效期（秒）。
 const WIFI_PREVIEW_TTL_SECS: i64 = 600;
-const MAX_BODY: usize = 2 * 1024 * 1024;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -493,11 +492,14 @@ fn verify_identities(state: &AppState, stored: &[DeviceIdentity]) -> Result<(), 
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
+        // 禁止降级为 reqwest::Client::new()（会重新启用重定向并继承环境代理，破坏 SSRF/凭据边界）；
+        // 构造失败时直接 fail-fast 报错，与 ctrl::CtrlClient::new 保持一致。
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .connect_timeout(Duration::from_secs(3))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .expect("构造 HTTP 客户端失败")
     })
 }
 
@@ -542,17 +544,8 @@ async fn digest_req(
         })?;
         let status = resp.status().as_u16();
         if status != 401 {
-            let bytes = resp.bytes().await.map_err(|e| {
-                if e.is_timeout() {
-                    CtrlError::Timeout
-                } else {
-                    CtrlError::UnknownOutcome("读取设备应答失败".into())
-                }
-            })?;
-            if bytes.len() > MAX_BODY {
-                return Err(CtrlError::Malformed("设备应答体超上限".into()));
-            }
-            return Ok((status, String::from_utf8_lossy(&bytes).into_owned()));
+            let text = read_body(resp).await?;
+            return Ok((status, text));
         }
         let headers: Vec<String> = resp
             .headers()
@@ -560,7 +553,8 @@ async fn digest_req(
             .iter()
             .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
             .collect();
-        let _ = resp.bytes().await;
+        // 401 应答体同样走流式有界读取，丢弃内容但受 2MiB 上限保护，防恶意大包 OOM
+        let _ = read_body(resp).await;
         let challenge = headers
             .iter()
             .find_map(|h| parse_digest_challenge(h))

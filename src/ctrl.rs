@@ -644,6 +644,10 @@ impl CtrlClient {
                 .iter()
                 .find_map(|h| parse_digest_challenge(h))
                 .ok_or_else(|| CtrlError::AuthFailed("401 无 Digest challenge".into()))?;
+            // 强制校验 realm 为 asyncesp，防恶意内网主机冒充设备套取 Digest 凭据
+            if challenge.realm != "asyncesp" {
+                return Err(CtrlError::AuthFailed("设备 realm 不匹配".into()));
+            }
             if auth.is_some() {
                 // 已带认证仍 401：仅 stale=true 允许再试一次
                 if challenge.stale && !stale_retried {
@@ -690,15 +694,27 @@ fn map_reqwest_err(e: &reqwest::Error) -> CtrlError {
     }
 }
 
-async fn read_body(resp: reqwest::Response) -> Result<String, CtrlError> {
-    let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
-    if bytes.len() > MAX_BODY {
-        return Err(CtrlError::Malformed(format!(
-            "应答体超上限 {} 字节",
-            bytes.len()
-        )));
+/// 流式有界读取设备响应体（上限 MAX_BODY = 2MiB）：
+/// 先检查 Content-Length，再逐块累加，超限立即返回错误并丢弃连接，防恶意设备流式大包 OOM。
+pub async fn read_body(mut resp: reqwest::Response) -> Result<String, CtrlError> {
+    if let Some(len) = resp.content_length().filter(|&len| len > MAX_BODY as u64) {
+        return Err(CtrlError::Malformed(format!("应答体超上限 {len} 字节")));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let cap = resp
+        .content_length()
+        .map(|n| n.min(64 * 1024) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| map_reqwest_err(&e))? {
+        let next_len = buf.len().saturating_add(chunk.len());
+        if next_len > MAX_BODY {
+            return Err(CtrlError::Malformed(format!(
+                "应答体超上限 {next_len} 字节"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -744,7 +760,11 @@ pub fn pct_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            // 按字节切片 + from_utf8 校验，防 % 后跟多字节 UTF-8 字符按字节切 &str 时 panic
+            if let Some(v) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            {
                 out.push(v);
                 i += 3;
                 continue;
@@ -773,9 +793,14 @@ pub struct DigestChallenge {
 pub fn parse_digest_challenge(header: &str) -> Option<DigestChallenge> {
     let rest = header.trim();
     let rest = rest.strip_prefix("Digest").or_else(|| {
-        // 大小写不敏感地找 Digest 前缀（原版探测大小写敏感，此处客户端宽容）
-        if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("digest") {
-            Some(&rest[6..])
+        // 大小写不敏感地找 Digest 前缀（原版探测大小写敏感，此处客户端宽容）；
+        // 按字节切片 + from_utf8 防多字节 UTF-8 落在第 6 字节边界触发 panic
+        let prefix = rest
+            .as_bytes()
+            .get(..6)
+            .and_then(|b| std::str::from_utf8(b).ok())?;
+        if prefix.eq_ignore_ascii_case("digest") {
+            rest.get(6..)
         } else {
             None
         }
