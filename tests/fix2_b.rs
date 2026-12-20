@@ -379,6 +379,8 @@ async fn regex_write_blocks_nested_numeric_secret_and_url_key() {
     assert_eq!(fx.snapshot_count(id_nested), 0);
 
     // 场景 2：is_config_url_key（forwardUrl）值被正则命中
+    // 独立 fixture：devices.ip 有 UNIQUE 约束，同一库里多台 127.0.0.1 设备插不进去
+    let mut fx = fixture().await;
     let url_cfg = "{\"wps\":\"wifi-keep\",\"uip\":\"192.168.0.2\",\"name\":\"dev-alpha\",\"forwardUrl\":\"https://alpha.example.com/hook?token=tok\"}\n~~--==~~--==\ntpl";
     let fake_url = spawn_fake(url_cfg).await;
     let id_url = fx.add_device(&fake_url);
