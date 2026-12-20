@@ -331,7 +331,7 @@ fn guess_cidr() -> (Ipv4Addr, u8) {
         None
     }
     if let Some(route) = run(&["ip", "-4", "route", "show", "default"]) {
-        for line in route.lines() {
+        if let Some(line) = route.lines().next() {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if let Some(pos) = parts.iter().position(|p| *p == "dev") {
                 if let Some(iface) = parts.get(pos + 1) {
@@ -342,7 +342,6 @@ fn guess_cidr() -> (Ipv4Addr, u8) {
                     }
                 }
             }
-            break;
         }
     }
     if let Some(text) = run(&["ip", "-o", "-4", "addr", "show"]) {

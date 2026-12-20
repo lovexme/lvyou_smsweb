@@ -316,7 +316,10 @@ async fn config_read_redacts_url_and_webhook_query_secrets() {
     let id = fx.add_device(&fake);
 
     let (status, v, raw) = fx
-        .post("/api/devices/batch/config/read", json!({"device_ids": [id]}))
+        .post(
+            "/api/devices/batch/config/read",
+            json!({"device_ids": [id]}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     let item = &v["configs"][0];

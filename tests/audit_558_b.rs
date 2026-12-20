@@ -28,10 +28,7 @@ const T0: i64 = 1_767_100_000;
 
 fn make_state() -> Arc<AppState> {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "lvyou-audit558b-test-{}-{n}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("lvyou-audit558b-test-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut map = HashMap::new();
     map.insert(
@@ -96,11 +93,8 @@ fn cookie_pair(headers: &HeaderMap, name: &str) -> Option<String> {
 
 async fn login(app: &Router) -> (String, String) {
     let body = json!({"username": "admin", "password": UI_PASS}).to_string();
-    let (status, headers, raw) = send(
-        app,
-        req(Method::POST, "/api/login", Some(body), None, None),
-    )
-    .await;
+    let (status, headers, raw) =
+        send(app, req(Method::POST, "/api/login", Some(body), None, None)).await;
     assert_eq!(status, StatusCode::OK, "login body={raw}");
     let auth = cookie_pair(&headers, "board_mgr_auth").expect("auth cookie");
     let csrf_pair = cookie_pair(&headers, "board_mgr_csrf").expect("csrf cookie");
@@ -131,11 +125,7 @@ async fn post_json(
 }
 
 async fn get_json(app: &Router, cookie: &str, uri: &str) -> (StatusCode, Value, String) {
-    let (status, _, raw) = send(
-        app,
-        req(Method::GET, uri, None, Some(cookie), None),
-    )
-    .await;
+    let (status, _, raw) = send(app, req(Method::GET, uri, None, Some(cookie), None)).await;
     let v = serde_json::from_str(&raw).unwrap_or(Value::Null);
     (status, v, raw)
 }
@@ -244,12 +234,7 @@ async fn events_negative_raw_code_not_coerced_to_zero() {
             alias: "neg-code-dev".into(),
         })
         .expect("insert device");
-    let instance_id = state
-        .db
-        .get_device(device_id)
-        .unwrap()
-        .unwrap()
-        .instance_id;
+    let instance_id = state.db.get_device(device_id).unwrap().unwrap().instance_id;
 
     let push = |ev: PushEvent| {
         events_routes::apply_call_push(&state, &ev).expect("apply_call_push");
@@ -381,12 +366,7 @@ async fn wifi_delete_unconfirmed_returns_502() {
             alias: "wifi-del-502".into(),
         })
         .expect("insert device");
-    let instance_id = state
-        .db
-        .get_device(device_id)
-        .unwrap()
-        .unwrap()
-        .instance_id;
+    let instance_id = state.db.get_device(device_id).unwrap().unwrap().instance_id;
 
     let app = build_app(state);
     let (cookie, csrf) = login(&app).await;
