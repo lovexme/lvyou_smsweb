@@ -180,6 +180,24 @@ impl Fixture {
         for _ in 0..200 {
             let (status, v, raw) = self.get(&format!("/api/scan/status/{scan_id}")).await;
             assert_eq!(status, StatusCode::OK, "scan status: {raw}");
+            let failed = v["failed"].as_u64().unwrap();
+            let reasons = v["failure_reasons"].as_object().unwrap();
+            assert_eq!(reasons.len(), 5);
+            assert_eq!(
+                [
+                    "unreachable",
+                    "timeout",
+                    "unrecognized",
+                    "auth_failed",
+                    "other"
+                ]
+                .iter()
+                .map(|key| reasons[*key].as_u64().unwrap())
+                .sum::<u64>(),
+                failed,
+                "{raw}"
+            );
+            assert_eq!(v["probed"], v["found"].as_u64().unwrap() + failed, "{raw}");
             if !matches!(v["status"].as_str(), Some("running" | "saving")) {
                 return v;
             }
@@ -209,7 +227,7 @@ async fn scan_discovers_mock_saves_actual_credentials() {
     let fx = fixture_with(
         MockConfig {
             user: "devuser".into(),
-            password: "dev-pass-123".into(),
+            password: " dev-pass-123 ".into(),
             ..MockConfig::default()
         },
         true,
@@ -220,7 +238,7 @@ async fn scan_discovers_mock_saves_actual_credentials() {
             "cidr": "127.0.0.1/32",
             "port": fx.mock_port,
             "user": "devuser",
-            "password": "dev-pass-123",
+            "password": " dev-pass-123 ",
             "group": "shop",
         }))
         .await;
@@ -237,7 +255,12 @@ async fn scan_discovers_mock_saves_actual_credentials() {
     let id = st["devices"][0]["id"].as_i64().expect("saved id");
     let dev = fx.state.db.get_device(id).unwrap().expect("device row");
     assert_eq!(dev.user, "devuser");
-    assert_eq!(dev.passwd, "dev-pass-123", "落库实际探测凭据，非写死 admin");
+    assert_eq!(dev.passwd, " dev-pass-123 ", "保留密码首尾空格");
+    assert_eq!(
+        dev.to_target().password,
+        dev.passwd,
+        "后续连接沿用验证过的密码"
+    );
     assert_eq!(dev.ip, "127.0.0.1");
     assert_eq!(dev.port, fx.mock_port as i64);
     assert_eq!(dev.grp, "shop");
@@ -317,6 +340,13 @@ async fn scan_wrong_password_not_found_and_counts_real() {
     assert_eq!(st["probed"], 2);
     assert_eq!(st["found"], 0);
     assert_eq!(st["failed"], 2, "probed=found+failed 计数真实");
+    assert_eq!(st["failure_reasons"]["auth_failed"], 1);
+    assert_eq!(st["failure_reasons"]["unreachable"], 1);
+    assert!(!st.to_string().contains("wrong-pass"));
+    assert!(fx
+        .audit_actions()
+        .iter()
+        .all(|(_, d)| !d.contains("wrong-pass")));
     assert_eq!(st["devices"].as_array().unwrap().len(), 0);
     let (_, total, _, _) = fx.state.db.list_devices(1, 10, "", "", 0).unwrap();
     assert_eq!(total, 0, "验证失败不得落库");
@@ -335,6 +365,51 @@ async fn scan_wrong_password_not_found_and_counts_real() {
     assert_eq!(st["probed"], 2);
     assert_eq!(st["found"], 1);
     assert_eq!(st["failed"], 1);
+    assert_eq!(st["failure_reasons"]["auth_failed"], 0);
+    assert_eq!(st["failure_reasons"]["unreachable"], 1);
+}
+
+#[tokio::test]
+async fn scan_separates_unrecognized_services_and_timeouts() {
+    let fx = fixture_with(
+        MockConfig {
+            realm: "unknown-service".into(),
+            ..MockConfig::default()
+        },
+        true,
+    )
+    .await;
+    let target = serde_json::json!({"cidr":"127.0.0.1", "port":fx.mock_port});
+    let unrecognized = fx.scan_and_wait(target.clone()).await;
+    assert_eq!(unrecognized["failure_reasons"]["unrecognized"], 1);
+    assert!(!unrecognized.to_string().contains("unknown-service"));
+    assert_eq!(fx.mock.requests_snapshot().len(), 1);
+    fx.mock.set_delay_ms(4500);
+    let timeout = fx.scan_and_wait(target).await;
+    assert_eq!(timeout["failure_reasons"]["timeout"], 1);
+    assert_eq!(timeout["save_failed"], 0);
+}
+
+#[tokio::test]
+async fn save_errors_are_separate_from_probe_failures() {
+    let fx = fixture().await;
+    fx.state
+        .db
+        .lock_conn()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_test_insert BEFORE INSERT ON devices
+             BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;",
+        )
+        .unwrap();
+    let st = fx
+        .scan_and_wait(serde_json::json!({
+            "cidr":"127.0.0.1", "port":fx.mock_port, "password":"mock-pass"
+        }))
+        .await;
+    assert_eq!(st["status"], "error", "{st}");
+    assert_eq!(st["found"], 1);
+    assert_eq!(st["save_failed"], 1);
+    assert_eq!(st["failed"], 0);
 }
 
 #[tokio::test]
@@ -437,6 +512,8 @@ async fn scan_cancel_and_single_active_limit() {
     assert_eq!(st["status"], "cancelled", "{st}");
     assert_eq!(st["total"], 1);
     assert_eq!(st["probed"], 0, "被取消的在途探测不计数");
+    assert_eq!(st["failed"], 0);
+    assert_eq!(st["save_failed"], 0);
     assert_eq!(st["found"], 0);
     // 再次取消已结束任务幂等
     let (status, v4, _) = fx

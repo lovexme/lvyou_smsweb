@@ -1,5 +1,5 @@
 # lvyou-smsweb (Rust) Dockerfile，构建上下文为仓库根目录。
-#   docker build -f deploy/Dockerfile -t lovexme/lvyou-smsweb:5.5.9 .
+#   docker build -f deploy/Dockerfile -t lovexme/lvyou-smsweb:5.5.10 .
 # 三阶段：node 构建前端 -> rust 构建二进制 -> slim runtime（非 root）。
 # 基础镜像已钉版本 tag；发布时再钉 digest（name:tag@sha256:...），
 # digest 须在有网环境实取，本文不编造。
@@ -38,7 +38,7 @@ RUN --mount=type=cache,id=lvyou-cargo-registry-$TARGETARCH,target=/usr/local/car
 
 # ---- 阶段3：runtime ----
 FROM debian:bookworm-slim
-# iproute2：扫描猜网段 exec `ip`（src/scan_routes.rs 固定 argv）；
+# iproute2：读取本地 IPv4 网卡（src/network.rs 固定 argv）；
 # curl：healthcheck；ca-certificates：设备 HTTPS/外连校验。
 # 不装 iputils-ping：设备 ping 是 HTTP /ctrl 命令，全仓无 ping exec。
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -60,7 +60,7 @@ ENV BMCONTAINER=1 \
     SERVER_PORT=8000
 EXPOSE 8000
 VOLUME ["/var/lib/lvyou-smsweb"]
-HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
   CMD curl --noproxy "*" -fsS "http://127.0.0.1:${SERVER_PORT:-8000}/api/health" || exit 1
 USER lvyou:lvyou
 ENTRYPOINT ["/usr/local/bin/lvyou-smsweb-rust"]

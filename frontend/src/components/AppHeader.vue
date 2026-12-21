@@ -27,8 +27,9 @@
     </nav>
     <div class="header-right">
       <span v-if="scanning && scanStatus" class="scan-progress" aria-live="polite">
-        {{ scanStatus.status === 'saving' ? '正在保存' : '扫描中' }}：已探测 {{ scanStatus.probed ?? scanStatus.scanned ?? 0 }}/{{ scanStatus.total ?? scanStatus.total_ips ?? 0 }}，
-        发现 {{ scanStatus.found || 0 }} 台，失败 {{ scanStatus.failed || 0 }}
+        {{ scanStatus.status === 'saving' ? '正在保存' : '扫描中' }} {{ scanStatus.cidr }}
+        · {{ scanStatus.probed ?? scanStatus.scanned ?? 0 }}/{{ scanStatus.total ?? scanStatus.total_ips ?? 0 }}
+        · 发现 {{ scanStatus.found || 0 }} 台
       </span>
       <button
         type="button"

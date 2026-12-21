@@ -43,7 +43,7 @@ fn stored_policy(s: &AppState) -> ResultBox<Option<Policy>> {
 fn policy(s: &AppState) -> ResultBox<Policy> {
     stored_policy(s)?.ok_or_else(|| "无效备份策略，已暂停自动备份".into())
 }
-fn directory(db: &Path) -> PathBuf {
+pub(crate) fn directory(db: &Path) -> PathBuf {
     let mut path = db.as_os_str().to_owned();
     path.push(".backups");
     PathBuf::from(path)
@@ -137,7 +137,7 @@ fn status(path: &Path) -> Health {
         .map_or(Health::Unchecked, |(_, _, result)| *result)
 }
 
-fn validate(path: &Path) -> rusqlite::Result<bool> {
+pub(crate) fn validate_copy(path: &Path, allow_legacy: bool) -> rusqlite::Result<bool> {
     let check = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -148,7 +148,7 @@ fn validate(path: &Path) -> rusqlite::Result<bool> {
         |r| r.get(0),
     )?;
     Ok(
-        tables == 2
+        (tables == 2 || (allow_legacy && crate::upgrade::is_legacy_device_db(&check)?))
             && check.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok",
     )
 }
@@ -158,7 +158,7 @@ fn inspect(path: &Path) -> Health {
     let Ok(before) = stamp(path) else {
         return Health::Unavailable;
     };
-    let result = match validate(path) {
+    let result = match validate_copy(path, false) {
         Ok(true) => Health::Verified,
         Ok(false) => Health::Invalid,
         Err(e)
@@ -201,6 +201,29 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64) -> ResultBox<bool> {
             }
         }
     }
+    let name = format!("{}-{ts}.sqlite", if auto { "auto" } else { "manual" });
+    write_copy(db, &name, false)?;
+    if auto {
+        // Do not let corrupted files displace a valid backup from the retention set.
+        let mut kept = 1;
+        for (time, _, _, name) in list(&dir)?.into_iter().filter(|x| x.1) {
+            if time >= ts {
+                continue;
+            }
+            let path = dir.join(name);
+            if kept >= p.keep {
+                fs::remove_file(path)?;
+            } else if inspect(&path) == Health::Verified {
+                kept += 1;
+            }
+        }
+    }
+    Ok(true)
+}
+// 定时、手工和升级备份共用一致性复制、校验和持久化逻辑。
+// 文件名由服务端生成，不能传入用户提供的路径。
+pub(crate) fn write_copy(db: &Path, name: &str, allow_legacy: bool) -> ResultBox<()> {
+    let dir = directory(db);
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -217,8 +240,7 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64) -> ResultBox<bool> {
             .unwrap_or_else(|| Path::new(".")),
     )?
     .sync_all()?;
-    let name = format!("{}-{ts}.sqlite", if auto { "auto" } else { "manual" });
-    let dest = dir.join(&name);
+    let dest = dir.join(name);
     if dest.try_exists()? {
         return Err("本秒已生成备份".into());
     }
@@ -237,7 +259,7 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64) -> ResultBox<bool> {
         drop(source);
         file.sync_all()?;
         drop(file);
-        if !validate(&part)? {
+        if !validate_copy(&part, allow_legacy)? {
             return Err("备份校验失败".into());
         }
         fs::rename(&part, &dest)?;
@@ -252,23 +274,9 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64) -> ResultBox<bool> {
     }
     result?;
     remember(&dest, stamp(&dest)?, Health::Verified);
-    if auto {
-        // Do not let corrupted files displace a valid backup from the retention set.
-        let mut kept = 1;
-        for (time, _, _, name) in list(&dir)?.into_iter().filter(|x| x.1) {
-            if time >= ts {
-                continue;
-            }
-            let path = dir.join(name);
-            if kept >= p.keep {
-                fs::remove_file(path)?;
-            } else if inspect(&path) == Health::Verified {
-                kept += 1;
-            }
-        }
-    }
-    Ok(true)
+    Ok(())
 }
+
 fn failure(e: impl std::fmt::Display) -> ApiError {
     eprintln!("数据库备份任务出错 {e}");
     ApiError::internal("备份操作未完成，请检查磁盘空间、目录权限和服务日志")

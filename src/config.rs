@@ -22,6 +22,8 @@ pub struct Config {
     /// 之外的用途，日志永不打印。
     pub ui_pass: String,
     pub db_path: PathBuf,
+    pub require_existing_db: bool,
+    pub scan_cidr: String,
     /// BMSTATIC 外部静态目录覆盖；None=用二进制内嵌前端（阶段3）。
     pub static_dir: Option<PathBuf>,
     pub token_ttl_seconds: i64,
@@ -225,7 +227,11 @@ impl Config {
             Some(v) if v.bytes().all(|b| b.is_ascii_digit()) => v
                 .parse()
                 .map_err(|_| ConfigError("SERVER_PORT 须为 1 到 65535 的整数".to_string()))?,
-            Some(_) => return Err(ConfigError("SERVER_PORT 仅允许数字，请移除空格或符号".to_string())),
+            Some(_) => {
+                return Err(ConfigError(
+                    "SERVER_PORT 仅允许数字，请移除空格或符号".to_string(),
+                ))
+            }
             None => 8000,
         };
         if port == 0 {
@@ -243,6 +249,11 @@ impl Config {
         let cfg = Config {
             ui_user,
             ui_pass,
+            require_existing_db: crate::upgrade::require_db(
+                &get("BMREQUIREDB").unwrap_or_default(),
+            )
+            .map_err(ConfigError)?,
+            scan_cidr: get("BMSCANCIDR").unwrap_or_default(),
             db_path: PathBuf::from(
                 get("BMDB").unwrap_or_else(|| "/opt/board-manager/data/data.db".to_string()),
             ),
@@ -311,7 +322,8 @@ impl Config {
                     })?;
                     if !(0..=3650).contains(&n) {
                         return Err(ConfigError(
-                            "BMPUSHRETENTIONDAYS 必须为 0 到 3650 的整数（天，0=不自动清理）".to_string(),
+                            "BMPUSHRETENTIONDAYS 必须为 0 到 3650 的整数（天，0=不自动清理）"
+                                .to_string(),
                         ));
                     }
                     n
@@ -401,6 +413,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nas_settings_work_in_config_file_and_reject_typos_in_guard() {
+        let mut values = parse_config_text("BMREQUIREDB=1\nBMSCANCIDR=192.168.31.0/24");
+        let cfg = Config::from_map(&values).unwrap();
+        assert!(cfg.require_existing_db);
+        assert_eq!(cfg.scan_cidr, "192.168.31.0/24");
+        values.insert("BMREQUIREDB".into(), "tru".into());
+        assert!(Config::from_map(&values).is_err());
+    }
 
     fn cfg_with(pass: &str) -> Config {
         let mut map = HashMap::new();

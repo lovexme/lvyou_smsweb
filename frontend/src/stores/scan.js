@@ -8,6 +8,7 @@ import { ref } from 'vue'
 import { apiErrorText, cancelScan, getScanStatus, startScan } from '../api/endpoints'
 import { useDevicesStore } from './devices'
 import { useNoticeStore } from './notice'
+import { rememberRange, scanReasons, scanSummary } from '../utils/scanTarget'
 
 const POLL_INTERVAL_MS = 2000
 // 原版 60 次（2 分钟）后放弃轮询：大网段扫描未结束时取消按钮随之消失、
@@ -15,39 +16,38 @@ const POLL_INTERVAL_MS = 2000
 const POLL_MAX_TICKS = 300
 
 export const useScanStore = defineStore('scan', () => {
+  const choosing = ref(false)
   const scanning = ref(false)
   const cancelling = ref(false)
   const scanId = ref('')
-  // {status, progress, total, probed, found, failed, save_failed, cidr}
+  // {status, progress, total, probed, found, failed, failure_reasons, save_failed, cidr}
   const scanStatus = ref(null)
 
   // 轮询代次：新扫描/取消收尾后，旧轮询响应不得覆盖当前状态。
   let _pollSeq = 0
 
-  function _countsText(st) {
-    if (!st) return ''
-    const total = st.total ?? st.total_ips ?? 0
-    const probed = st.probed ?? st.scanned ?? 0
-    return `已探测 ${probed}/${total}，发现 ${st.found || 0} 台，失败 ${st.failed || 0}`
-  }
-
-  async function start(payload = {}) {
+  // Read the optional device credentials only at dispatch. Pinia gets a
+  // function, never form values in its action arguments or state.
+  async function start(makePayload = () => ({})) {
     if (scanning.value) return false
     const notice = useNoticeStore()
     const devicesStore = useDevicesStore()
     const seq = ++_pollSeq
+    scanId.value = ''
     scanning.value = true
     cancelling.value = false
     scanStatus.value = null
     notice.set('正在提交扫描任务...', 'info')
     try {
-      const scanResp = await startScan(payload)
+      const payload = makePayload()
+      if (!payload) return false
+      const { data = {} } = await startScan(payload)
       if (seq !== _pollSeq) return false // 会话已清理，不写回/不轮询
-      const data = (scanResp && scanResp.data) || {}
       if (data.ok === false || !data.scanId) {
         notice.set(data.detail || data.error || '扫描任务创建失败', 'err')
         return false
       }
+      rememberRange(data.cidr)
       scanId.value = data.scanId
       scanStatus.value = {
         status: 'running',
@@ -74,6 +74,7 @@ export const useScanStore = defineStore('scan', () => {
           st = (statusResp && statusResp.data) || {}
           pollFailures = 0
         } catch (e) {
+          if (seq !== _pollSeq) return false
           pollFailures++
           // 任务不存在（404）是确定性失败，不无限轮询冒充进行中。
           if (e && e.response && e.response.status === 404) {
@@ -92,29 +93,30 @@ export const useScanStore = defineStore('scan', () => {
         // A poll started before the cancellation response may still say running.
         if (scanStatus.value?.status === 'saving' && st.status === 'running') continue
         scanStatus.value = st
+        const reasons = scanReasons(st)
+        const summary = scanSummary(st) + (reasons ? '。' + reasons : '')
         if (st.status === 'done') {
           completed = true
-          const saveFailed = st.save_failed ? `，入库失败 ${st.save_failed} 台` : ''
-          notice.set(
-            `扫描完成：${_countsText(st)}${saveFailed}` +
-              (st.found === 0 ? '。未发现设备不代表设备离线，请核对网络环境。容器部署信息见「设置 → 关于」。' : ''),
-            st.found && !st.save_failed ? 'ok' : 'warn'
-          )
+          const credentialIssue = st.failure_reasons?.auth_failed > 0
+          const hint = credentialIssue
+            ? '。可填写单台设备 IP，在高级设置中核对设备账号和密码。'
+            : st.found === 0 ? '。请核对网段和设备端口，网络信息见「设置 → 关于」。' : ''
+          notice.set('扫描完成，' + summary + hint, st.found && !st.save_failed && !credentialIssue ? 'ok' : 'warn')
           await devicesStore.refresh()
           break
         } else if (st.status === 'cancelled') {
           completed = true
-          notice.set(`扫描已取消：${_countsText(st)}`, 'warn')
+          notice.set('扫描已取消，' + summary, 'warn')
           await devicesStore.refresh()
           break
         } else if (st.status === 'error') {
           completed = true
-          notice.set(st.progress || `扫描出错：${_countsText(st)}`, 'err')
+          notice.set((st.progress || '扫描出错') + '。' + summary, 'err')
           await devicesStore.refresh()
           break
         } else {
-          notice.set(`${st.status === 'saving' ? '正在保存已发现设备' : '扫描中'}：${_countsText(st)}` +
-            (st.status !== 'saving' && st.progress ? '（' + st.progress + '）' : ''), 'info')
+          const action = st.status === 'saving' ? '正在保存已发现设备' : '扫描中'
+          notice.set(action + '，' + scanSummary(st), 'info')
         }
       }
       if (!completed) {
@@ -176,11 +178,13 @@ export const useScanStore = defineStore('scan', () => {
   // 后端扫描任务本身不取消（无会话也可继续），重登后以列表为准。
   function reset() {
     _pollSeq++
+    rememberRange(null)
+    choosing.value = false
     scanning.value = false
     cancelling.value = false
     scanId.value = ''
     scanStatus.value = null
   }
 
-  return { scanning, cancelling, scanId, scanStatus, start, cancel, reset }
+  return { choosing, scanning, cancelling, scanId, scanStatus, start, cancel, reset }
 })

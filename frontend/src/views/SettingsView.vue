@@ -92,8 +92,13 @@
       </section>
 
       <div class="settings-card">
-        <h3>关于</h3>
-        <div class="about-info">
+        <div class="card-head">
+          <h3>关于</h3>
+          <button type="button" class="btn-cancel btn-sm" :disabled="diagnosticsLoading" @click="loadDiagnostics">
+            {{ diagnosticsLoading ? '正在读取…' : '刷新诊断' }}
+          </button>
+        </div>
+        <div class="about-info" :aria-busy="diagnosticsLoading">
           <p><strong>绿邮群控系统</strong></p>
           <p>版本：{{ versionText }}</p>
           <p v-if="healthStatus">服务状态：{{ healthStatus }}</p>
@@ -101,19 +106,16 @@
             <p v-if="deployment.arch">运行架构：{{ deployment.arch }}</p>
             <p v-if="Number.isFinite(deployment.uptime_seconds)">服务已运行：{{ Math.floor(deployment.uptime_seconds / 3600) }} 小时 {{ Math.floor(deployment.uptime_seconds / 60) % 60 }} 分钟</p>
             <p>服务监听端口：{{ deployment.port }}</p>
-            <template v-if="deployment.container">
-              <p>容器网络（部署声明）：{{ deployment.networkMode || '未声明' }}</p>
-              <p class="setting-desc">以容器管理面板的实际配置为准。Host 模式直接使用 SERVER_PORT，桥接模式的对外端口由面板映射决定。</p>
-            </template>
+            <DeploymentDiagnostics :deployment="deployment" />
           </template>
-          <p v-else-if="deploymentError" class="setting-desc">暂时无法获取部署信息</p>
+          <p v-else-if="deploymentError" class="setting-desc" role="status">暂时无法获取部署信息，请稍后刷新诊断。</p>
           <p>License: MIT</p>
         </div>
       </div>
 
       <!-- 审计查询放设置页内简单列表（不新建 AuditView/路由） -->
       <div class="settings-card audit-card">
-        <div class="audit-head">
+        <div class="card-head">
           <h3>审计日志</h3>
           <button class="btn-cancel btn-sm" :disabled="auditLoading" @click="loadAudit(auditPage)">
             {{ auditLoading ? '加载中...' : '刷新' }}
@@ -171,6 +173,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores'
+import DeploymentDiagnostics from '../components/DeploymentDiagnostics.vue'
 import ProbePolicyCard from '../components/ProbePolicyCard.vue'
 import { useTheme } from '../composables/useTheme'
 import { useNotice } from '../composables/useNotice'
@@ -240,22 +243,41 @@ const healthStatus = ref('')
 
 const deployment = ref(null)
 const deploymentError = ref(false)
-async function loadDeployment() {
+const diagnosticsLoading = ref(false)
+let diagnosticsSeq = 0
+
+async function loadDiagnostics() {
+  if (diagnosticsLoading.value) return
+  const seq = ++diagnosticsSeq
+  diagnosticsLoading.value = true
+  // 两项独立读取，旧服务没有部署接口时仍可显示健康状态。
+  await Promise.all([loadHealth(seq), loadDeployment(seq)])
+  if (seq === diagnosticsSeq) diagnosticsLoading.value = false
+}
+
+async function loadDeployment(seq) {
   try {
-    deployment.value = ensureOk(unwrap(await api.get('/api/deployment')), '读取部署信息失败')
+    const data = ensureOk(unwrap(await api.get('/api/deployment')), '读取部署信息失败')
+    if (seq !== diagnosticsSeq) return
+    deployment.value = data
+    deploymentError.value = false
   } catch {
+    if (seq !== diagnosticsSeq) return
+    deployment.value = null
     deploymentError.value = true
   }
 }
 
-async function loadHealth() {
+async function loadHealth(seq) {
   try {
     const data = ensureOk(unwrap(await healthApi()), '健康检查失败')
+    if (seq !== diagnosticsSeq) return
     versionText.value = data.version ? `v${data.version}` : '未知'
     healthStatus.value = data.status === 'ok'
-      ? (data.db === 'ok' ? '正常（数据库正常）' : '正常')
+      ? (data.db === 'ok' ? '在线（数据库可读）' : '在线')
       : `${data.status || '异常'}${data.db ? `（数据库 ${data.db}）` : ''}`
-  } catch (e) {
+  } catch {
+    if (seq !== diagnosticsSeq) return
     versionText.value = '未知（健康检查失败）'
     healthStatus.value = ''
   }
@@ -309,6 +331,10 @@ function searchAudit() {
 // P1-14：会话失效/登出清改密表单与审计缓存，密码不跨会话残留。
 const _unregisterSessionReset = registerSessionReset(() => {
   auditSeq++
+  diagnosticsSeq++
+  deployment.value = null
+  deploymentError.value = false
+  diagnosticsLoading.value = false
   currentPassword.value = ''
   newPassword.value = ''
   confirmPassword.value = ''
@@ -325,8 +351,7 @@ onUnmounted(_unregisterSessionReset)
 
 onMounted(() => {
   // 会话判定归路由守卫（F6），此处不再 restore 后跳登录
-  loadHealth()
-  loadDeployment()
+  loadDiagnostics()
   loadAudit(1)
 })
 </script>
@@ -403,9 +428,9 @@ onMounted(() => {
 .about-info { display: flex; flex-direction: column; gap: 8px; font-size: 14px; color: var(--text-secondary); overflow-wrap: anywhere; }
 .about-info strong { color: var(--text-primary); font-size: 16px; }
 .audit-card { grid-column: 1 / -1; }
-.audit-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
-.audit-head h3 { flex: 1; margin-bottom: 0; padding-bottom: 0; border-bottom: none; }
-.audit-head .btn-sm { margin-left: 0; }
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.card-head h3 { flex: 1; margin-bottom: 0; padding-bottom: 0; border-bottom: none; }
+.card-head .btn-sm { margin-left: 0; }
 .audit-filter { display: flex; gap: 8px; margin-bottom: 14px; }
 .audit-filter .form-input { flex: 1; min-width: 0; }
 .audit-filter .btn-cancel { padding: 11px 18px; }

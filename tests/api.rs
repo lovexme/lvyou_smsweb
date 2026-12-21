@@ -352,3 +352,29 @@ async fn probe_policy_settings_follow_deploy_can_override_disable_and_restore() 
     assert_eq!(v["saved_interval_seconds"], Value::Null);
     assert_eq!(v["effective_interval_seconds"], 2400);
 }
+
+#[tokio::test]
+async fn deployment_diagnostics_require_login_and_expose_no_secrets() {
+    let password = "local-only-deployment-fixture";
+    let app = test_app(password);
+    let (status, _, public) = send(&app, req(Method::GET, "/api/health", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!public.contains("network") && !public.contains("mount"));
+    let (status, _, _) = send(&app, req(Method::GET, "/api/deployment", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, headers, _) = login(&app, password).await;
+    let auth = cookie_pair(&headers, "board_mgr_auth").unwrap();
+    let mut request = req(Method::GET, "/api/deployment", None);
+    request
+        .headers_mut()
+        .insert(header::COOKIE, auth.parse().unwrap());
+    let (status, _, body) = send(&app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains(password) && !body.contains("data.db") && !body.contains("BMUIPASS"));
+    let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(data["checks"]["dbWritable"], true);
+    assert!(data["network"]["interfaces"].is_array());
+    assert!(data["network"]["choices"].is_array());
+    assert!(data["network"]["mode"].is_string());
+    assert!(data["checks"]["ipv6Listening"].is_null());
+}

@@ -41,8 +41,18 @@ for arch in amd64 arm64; do
   check_app
   # An empty volume cannot initialize without a password. Reuse the existing DB.
   docker rm -f "$name"
-  docker run -d "${args[@]}" "$image"
+  docker run -d "${args[@]}" -e BMREQUIREDB=1 "$image"
   check_app
+  [[ $(docker inspect -f '{{.RestartCount}}' "$name") == 0 ]]
+  # A new, empty volume must never be initialized in upgrade-only mode.
+  docker rm -f "$name"
+  if timeout 90 docker run "${args[@]}" -e BMREQUIREDB=1 \
+      -e BMDB=/var/lib/lvyou-smsweb/missing.db "$image"; then
+    echo 'Missing DB unexpectedly accepted' >&2
+    exit 1
+  fi
+  [[ $(docker inspect -f '{{.State.ExitCode}}' "$name") == 1 ]]
+  docker logs "$name" 2>&1 | grep -F 'BMREQUIREDB'
   docker rm -f "$name"
   docker volume rm "$volume"
   trap - EXIT

@@ -224,7 +224,6 @@ impl DeviceRecord {
     /// 探测凭据，不应依赖此回落。token 空 -> None，由 ctrl 层抓取。
     pub fn to_target(&self) -> DeviceTarget {
         let user = self.user.trim();
-        let password = self.passwd.trim();
         DeviceTarget {
             base_url: self.base_url(),
             user: if user.is_empty() {
@@ -232,10 +231,11 @@ impl DeviceRecord {
             } else {
                 user.to_string()
             },
-            password: if password.is_empty() {
+            // 只用 trim 判断旧行是否为空，非空密码需与设备认证时完全一致。
+            password: if self.passwd.trim().is_empty() {
                 "admin".to_string()
             } else {
-                password.to_string()
+                self.passwd.clone()
             },
             token: {
                 let t = self.token.trim();

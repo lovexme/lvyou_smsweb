@@ -889,9 +889,7 @@ fn count_matches_with_timeout(
                 })?;
             match rx.recv_timeout(remaining) {
                 Ok(Ok(count)) => Ok(count),
-                Ok(Err(FancyExecError::Timeout)) => {
-                    Err(RegexShimError::Timeout { limit: timeout })
-                }
+                Ok(Err(FancyExecError::Timeout)) => Err(RegexShimError::Timeout { limit: timeout }),
                 Ok(Err(FancyExecError::OutputTooLong { limit, actual })) => {
                     Err(RegexShimError::OutputTooLong { limit, actual })
                 }
@@ -1031,6 +1029,8 @@ fn replace_all_linear_bounded(
             last_match = m.end();
         }
     } else {
+        // 无子组的空匹配每次展开结果相同。仍逐次计入模板字节预算。
+        let mut empty_len = None;
         for cap in re.captures_iter(text) {
             hits += 1;
             let m = cap.get(0).unwrap();
@@ -1044,17 +1044,22 @@ fn replace_all_linear_bounded(
                     actual: expand_bytes_total.saturating_add(min_step),
                 });
             }
-            let exp_len = estimate_expanded_len(rust_replacement, |key| {
-                if key.bytes().all(|b| b.is_ascii_digit()) {
-                    key.parse::<usize>()
-                        .ok()
-                        .and_then(|idx| cap.get(idx))
-                        .map(|g| g.as_str().len())
-                        .unwrap_or(0)
-                } else {
-                    cap.name(key).map(|g| g.as_str().len()).unwrap_or(0)
-                }
-            });
+            let empty_only = cap.len() == 1 && m.start() == m.end();
+            let exp_len = if empty_only {
+                *empty_len.get_or_insert_with(|| estimate_expanded_len(rust_replacement, |_| 0))
+            } else {
+                estimate_expanded_len(rust_replacement, |key| {
+                    if key.bytes().all(|b| b.is_ascii_digit()) {
+                        key.parse::<usize>()
+                            .ok()
+                            .and_then(|idx| cap.get(idx))
+                            .map(|g| g.as_str().len())
+                            .unwrap_or(0)
+                    } else {
+                        cap.name(key).map(|g| g.as_str().len()).unwrap_or(0)
+                    }
+                })
+            };
             let step_bytes = prefix
                 .len()
                 .saturating_add(exp_len.max(rust_replacement.len()));
@@ -1076,7 +1081,9 @@ fn replace_all_linear_bounded(
                 });
             }
             new.push_str(prefix);
-            cap.expand(rust_replacement, &mut new);
+            if !empty_only || exp_len != 0 {
+                cap.expand(rust_replacement, &mut new);
+            }
             if new.len() > max_output_bytes {
                 return Err(RegexShimError::OutputTooLong {
                     limit: max_output_bytes,
@@ -1137,6 +1144,8 @@ fn replace_all_backtracking_bounded(
             last_match = m.end();
         }
     } else {
+        // 无子组的空匹配每次展开结果相同。仍逐次计入模板字节预算。
+        let mut empty_len = None;
         for cap in re.captures_iter(text) {
             if Instant::now() > deadline {
                 return Err(FancyExecError::Timeout);
@@ -1152,17 +1161,22 @@ fn replace_all_backtracking_bounded(
                     actual: expand_bytes_total.saturating_add(min_step),
                 });
             }
-            let exp_len = estimate_expanded_len(rust_replacement, |key| {
-                if key.bytes().all(|b| b.is_ascii_digit()) {
-                    key.parse::<usize>()
-                        .ok()
-                        .and_then(|idx| cap.get(idx))
-                        .map(|g| g.as_str().len())
-                        .unwrap_or(0)
-                } else {
-                    cap.name(key).map(|g| g.as_str().len()).unwrap_or(0)
-                }
-            });
+            let empty_only = cap.len() == 1 && m.start() == m.end();
+            let exp_len = if empty_only {
+                *empty_len.get_or_insert_with(|| estimate_expanded_len(rust_replacement, |_| 0))
+            } else {
+                estimate_expanded_len(rust_replacement, |key| {
+                    if key.bytes().all(|b| b.is_ascii_digit()) {
+                        key.parse::<usize>()
+                            .ok()
+                            .and_then(|idx| cap.get(idx))
+                            .map(|g| g.as_str().len())
+                            .unwrap_or(0)
+                    } else {
+                        cap.name(key).map(|g| g.as_str().len()).unwrap_or(0)
+                    }
+                })
+            };
             let step_bytes = prefix
                 .len()
                 .saturating_add(exp_len.max(rust_replacement.len()));
@@ -1184,7 +1198,9 @@ fn replace_all_backtracking_bounded(
                 });
             }
             new.push_str(prefix);
-            cap.expand(rust_replacement, &mut new);
+            if !empty_only || exp_len != 0 {
+                cap.expand(rust_replacement, &mut new);
+            }
             if new.len() > max_output_bytes {
                 return Err(FancyExecError::OutputTooLong {
                     limit: max_output_bytes,
@@ -1266,9 +1282,7 @@ pub fn replace_all_with_hits_and_timeout(
                 })?;
             match rx.recv_timeout(remaining) {
                 Ok(Ok(pair)) => Ok(pair),
-                Ok(Err(FancyExecError::Timeout)) => {
-                    Err(RegexShimError::Timeout { limit: timeout })
-                }
+                Ok(Err(FancyExecError::Timeout)) => Err(RegexShimError::Timeout { limit: timeout }),
                 Ok(Err(FancyExecError::OutputTooLong { limit, actual })) => {
                     Err(RegexShimError::OutputTooLong { limit, actual })
                 }

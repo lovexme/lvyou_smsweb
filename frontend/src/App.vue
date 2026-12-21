@@ -7,12 +7,14 @@ import { storeToRefs } from 'pinia'
 import NoticeBar from './components/NoticeBar.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
 import PromptModal from './components/PromptModal.vue'
-import { useAuthStore } from './stores'
+import ScanTargetDialog from './components/ScanTargetDialog.vue'
+import { useAuthStore, useScanStore } from './stores'
 import { useTheme } from './composables/useTheme'
 import { useDetail } from './composables/useDetail'
 
 const { loadTheme } = useTheme()
 const authStore = useAuthStore()
+const scan = useScanStore()
 const { status } = storeToRefs(authStore)
 const { closeDetailModal } = useDetail()
 
@@ -56,6 +58,7 @@ onUnmounted(() => {
     </router-view>
     <ConfirmModal />
     <PromptModal />
+    <ScanTargetDialog v-if="scan.choosing && authStore.authed" />
   </div>
 </template>
 

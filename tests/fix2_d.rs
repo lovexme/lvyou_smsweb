@@ -59,9 +59,8 @@ fn backtracking_empty_match_zero_expansion_template_budget_errors_quickly() {
     let replacement = r"\0".repeat(250_000);
 
     let started = Instant::now();
-    let err =
-        replace_all_with_timeout(&compiled, &text, &replacement, Duration::from_secs(2))
-            .unwrap_err();
+    let err = replace_all_with_timeout(&compiled, &text, &replacement, Duration::from_secs(2))
+        .unwrap_err();
     let elapsed = started.elapsed();
 
     assert!(
@@ -94,4 +93,14 @@ fn normal_replace_linear_and_backtracking_regression() {
         replace_all(&fancy, r#"{"wps":"old","uip":"1.2.3.4"}"#, "new").unwrap(),
         r#"{"wps":"new","uip":"1.2.3.4"}"#
     );
+}
+
+#[test]
+fn empty_match_optimization_keeps_literals_and_lookahead_captures() {
+    let empty = compile("(?:)", "").unwrap();
+    assert_eq!(replace_all(&empty, "ab", r"<\0>").unwrap(), "<>a<>b<>");
+    let ahead = compile("(?=(.))", "").unwrap();
+    assert_eq!(replace_all(&ahead, "ab", r"\1").unwrap(), "aabb");
+    let mixed = compile("a*", "").unwrap();
+    assert_eq!(replace_all(&mixed, "baac", r"\0").unwrap(), "baac");
 }

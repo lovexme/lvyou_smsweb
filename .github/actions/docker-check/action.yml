@@ -26,7 +26,7 @@ runs:
           exit 1
         fi
         [[ "$(python3 -c 'import json; print(json.load(open("frontend/package.json"))["version"])')" == "$version" ]]
-        for file in deploy/docker-compose.yml deploy/compose.panel.yml; do
+        for file in deploy/docker-compose.yml deploy/compose.panel.yml deploy/compose.bridge.yml; do
           grep -Fq 'image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:'"$version"'}"' "$file"
         done
         echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -38,11 +38,12 @@ runs:
         project=$(mktemp -d)
         trap 'rm -rf "$project"' EXIT
         mkdir "$project/deploy"
-        cp deploy/{docker-compose.yml,compose.panel.yml,env.example} "$project/deploy/"
+        cp deploy/{docker-compose.yml,compose.panel.yml,compose.bridge.yml,env.example} "$project/deploy/"
         cd "$project/deploy"
         sed "s/^BMUIPASS=.*/BMUIPASS=$(openssl rand -hex 24)/" env.example > .env
         docker compose --env-file .env -f docker-compose.yml config --quiet
         docker compose --env-file .env -f compose.panel.yml config --quiet
+        docker compose --env-file .env -f compose.bridge.yml config --quiet
 
     # Warm the same Buildx builder used for local loads and the final push.
     - name: Build both platforms without publishing

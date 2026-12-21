@@ -78,8 +78,8 @@ export function useDeviceActions() {
     await devicesStore.refresh()
   }
 
-  async function startScanAdd() {
-    await scanStore.start()
+  function startScanAdd() {
+    if (!scanStore.scanning) scanStore.choosing = true
   }
 
   async function cancelScanAdd() {

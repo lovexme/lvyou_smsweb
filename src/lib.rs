@@ -16,6 +16,7 @@ pub mod events_routes;
 pub mod inbox_routes;
 pub mod jobs;
 pub mod mock_device;
+pub mod network;
 pub mod operations;
 pub mod platform;
 pub mod probe;
@@ -24,6 +25,7 @@ pub mod regex_shim;
 pub mod routes;
 pub mod scan_routes;
 pub mod snapshots;
+pub mod upgrade;
 
 use axum::middleware;
 use axum::routing::{get, post};
@@ -72,6 +74,10 @@ impl AppState {
     /// - DB 已有哈希：直接采用，env 中的旧口令被忽略（改密真正生效）。
     pub fn new(config: Config) -> Result<Arc<Self>, String> {
         let db = Db::open(&config.db_path)?;
+        Self::with_db(config, db)
+    }
+
+    fn with_db(config: Config, db: Db) -> Result<Arc<Self>, String> {
         {
             let conn = db.lock_conn();
             operations::init(&conn).map_err(|e| e.to_string())?;

@@ -503,21 +503,16 @@ pub async fn change_password(
     Ok(resp)
 }
 
-/// 仅显示部署声明，不推断实际网络拓扑，不向公开健康接口添加运行环境信息。
+/// 登录后才可获取。保持健康端点最小化，网卡与磁盘检查移到阻塞线程。
 pub async fn deployment(State(state): State<Arc<AppState>>) -> Response {
-    let mode = match std::env::var("BMNETWORKMODE").as_deref() {
-        Ok("host") => Some("host"),
-        Ok("bridge") => Some("bridge"),
-        _ => None,
-    };
-    json_ok(json!({
-        "ok": true,
-        "port": state.config.port,
-        "container": std::env::var("BMCONTAINER").as_deref() == Ok("1"),
-        "networkMode": mode,
-        "arch": std::env::consts::ARCH,
-        "uptime_seconds": state.started.elapsed().as_secs(),
-    }))
+    match tokio::task::spawn_blocking(move || crate::network::report(&state)).await {
+        Ok(report) => json_ok(report),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail":"读取部署诊断失败，请稍后重试"})),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn health(State(state): State<Arc<AppState>>) -> Response {

@@ -41,6 +41,7 @@
 //! 每 AppState 一份 DB 天然隔离，取消经 cancel_requested 列传递，
 //! 完成后保留 3600s（对齐原版 BMSCANTTL）。
 
+use crate::ctrl::CtrlError;
 use crate::db::now_ts;
 use crate::device_routes::ClientIp;
 use crate::devices::{
@@ -69,8 +70,8 @@ pub const MAX_SCAN_HOSTS: usize = 1024;
 /// 扫描并发上限（任务定版 ≤32；原版共享池 64 无扫描专用上限）。
 pub const MAX_SCAN_CONCURRENCY: usize = 32;
 pub const DEFAULT_SCAN_CONCURRENCY: usize = 16;
-/// TCP 连接超时默认 300ms（对齐原版 BMTCPTIMEOUT=0.3s）。
-pub const DEFAULT_TCP_TIMEOUT_MS: u64 = 300;
+/// 给无线设备留出连接时间。每次请求仍可设置 50 至 2000ms。
+pub const DEFAULT_TCP_TIMEOUT_MS: u64 = 600;
 /// 同一时刻扫描任务数上限（contract F-16 定版：只允许一个，第二个 409）。
 pub const MAX_ACTIVE_SCANS: i64 = 1;
 /// 扫描启动限流：每客户端 IP 6 次/60s（原版无限流）。
@@ -285,67 +286,11 @@ fn parse_cidr(raw: &str, allow_loopback: bool) -> ApiResult<CidrSpec> {
     validate_network(network, prefix, allow_loopback)
 }
 
-/// cidr 缺省时猜本机网段（原版 guess_ipv4_cidr：默认路由接口优先，
-/// 其次任一非 lo 接口，兜底 192.168.1.0/24）。固定 argv 调 `ip`，
-/// 无 shell、无用户输入。猜出的网段同样过私网校验；前缀小于 /22
-/// 时收窄到本机 IP 所在的 /22（status.cidr 如实显示实际扫描网段，
-/// 不静默截断前 1024 个地址）。
-fn guess_cidr() -> (Ipv4Addr, u8) {
-    fn run(argv: &[&str]) -> Option<String> {
-        let out = std::process::Command::new(argv[0])
-            .args(&argv[1..])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            Some(String::from_utf8_lossy(&out.stdout).into_owned())
-        } else {
-            None
-        }
-    }
-    fn parse_inet(text: &str, skip_lo: bool) -> Option<(Ipv4Addr, u8)> {
-        for line in text.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            // ip -o -4 addr show: "2: eth0    inet 192.168.1.5/24 ..."
-            // ip -4 addr show dev X: "    inet 192.168.1.5/24 ..."
-            if skip_lo && parts.get(1).map(|s| s.trim_end_matches(':')) == Some("lo") {
-                continue;
-            }
-            for (i, p) in parts.iter().enumerate() {
-                if *p == "inet" {
-                    if let Some(cidr) = parts.get(i + 1) {
-                        if let Some((ip, pfx)) = cidr.split_once('/') {
-                            if let (Ok(ip), Ok(pfx)) = (ip.parse::<Ipv4Addr>(), pfx.parse::<u8>()) {
-                                if pfx <= 32 && !ip.is_loopback() {
-                                    return Some((ip, pfx));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-    if let Some(route) = run(&["ip", "-4", "route", "show", "default"]) {
-        if let Some(line) = route.lines().next() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if let Some(pos) = parts.iter().position(|p| *p == "dev") {
-                if let Some(iface) = parts.get(pos + 1) {
-                    if let Some(text) = run(&["ip", "-4", "addr", "show", "dev", iface]) {
-                        if let Some(found) = parse_inet(&text, false) {
-                            return found;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(text) = run(&["ip", "-o", "-4", "addr", "show"]) {
-        if let Some(found) = parse_inet(&text, true) {
-            return found;
-        }
-    }
-    (Ipv4Addr::new(192, 168, 1, 0), 24)
+/// 部署配置和自动推荐复用扫描边界，不接受仅用于开发的回环目标。
+pub(crate) fn private_scan_cidr(raw: &str) -> Result<String, String> {
+    parse_cidr(raw, false)
+        .map(|spec| spec.normalized)
+        .map_err(|err| err.detail)
 }
 
 fn enumerate_hosts(spec: &CidrSpec) -> Vec<Ipv4Addr> {
@@ -366,6 +311,47 @@ fn enumerate_hosts(spec: &CidrSpec) -> Vec<Ipv4Addr> {
 
 // ---------- 扫描任务表 ----------
 
+// 仅记录每类总数。设备应答、错误文本和扫描凭据不进入任务表。
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+struct FailureCounts {
+    unreachable: u32,
+    timeout: u32,
+    unrecognized: u32,
+    auth_failed: u32,
+    other: u32,
+}
+
+impl FailureCounts {
+    fn record(&mut self, reason: ProbeFailure) {
+        match reason {
+            ProbeFailure::Unreachable => self.unreachable += 1,
+            ProbeFailure::Timeout => self.timeout += 1,
+            ProbeFailure::Unrecognized => self.unrecognized += 1,
+            ProbeFailure::AuthFailed => self.auth_failed += 1,
+            ProbeFailure::Other => self.other += 1,
+        }
+    }
+
+    fn total(&self) -> i64 {
+        i64::from(self.unreachable)
+            + i64::from(self.timeout)
+            + i64::from(self.unrecognized)
+            + i64::from(self.auth_failed)
+            + i64::from(self.other)
+    }
+
+    fn from_stored(raw: &str, failed: u32) -> Self {
+        // 旧任务只有 failed。保留总数，不能推断旧任务的失败原因。
+        serde_json::from_str::<Self>(raw)
+            .ok()
+            .filter(|counts| counts.total() == i64::from(failed))
+            .unwrap_or(Self {
+                other: failed,
+                ..Self::default()
+            })
+    }
+}
+
 #[derive(Clone)]
 struct ScanJob {
     scan_id: String,
@@ -375,7 +361,7 @@ struct ScanJob {
     total: i64,
     probed: i64,
     found: i64,
-    failed: i64,
+    failure_reasons: FailureCounts,
     save_failed: i64,
     devices: Value,
     created_at: i64,
@@ -397,10 +383,26 @@ fn ensure_scan_table(conn: &rusqlite::Connection) -> Result<(), String> {
              devices_json TEXT NOT NULL DEFAULT '[]',
              cancel_requested INTEGER NOT NULL DEFAULT 0,
              created_at INTEGER NOT NULL DEFAULT 0,
-             finished_at INTEGER NOT NULL DEFAULT 0
+             finished_at INTEGER NOT NULL DEFAULT 0,
+             failure_reasons_json TEXT NOT NULL DEFAULT '{}'
          );",
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    let has_reasons: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('scan_jobs') WHERE name='failure_reasons_json')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !has_reasons {
+        conn.execute(
+            "ALTER TABLE scan_jobs ADD COLUMN failure_reasons_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// 清理过期任务（完成后保留 SCAN_TTL_SECS）与僵死 running 任务
@@ -429,7 +431,7 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScanJob> {
         total: r.get(4)?,
         probed: r.get(5)?,
         found: r.get(6)?,
-        failed: r.get(7)?,
+        failure_reasons: FailureCounts::from_stored(&r.get::<_, String>(12)?, r.get(7)?),
         save_failed: r.get(8)?,
         devices: serde_json::from_str(&devices_json).unwrap_or_else(|_| json!([])),
         created_at: r.get(10)?,
@@ -438,7 +440,7 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScanJob> {
 }
 
 const JOB_COLS: &str =
-    "scan_id,status,progress,cidr,total,probed,found,failed,save_failed,devices_json,created_at,finished_at";
+    "scan_id,status,progress,cidr,total,probed,found,failed,save_failed,devices_json,created_at,finished_at,failure_reasons_json";
 
 fn get_job(state: &AppState, scan_id: &str) -> ApiResult<Option<ScanJob>> {
     let conn = db_lock(state)?;
@@ -456,12 +458,11 @@ fn get_job(state: &AppState, scan_id: &str) -> ApiResult<Option<ScanJob>> {
 /// worker 持久化任务快照（不触碰 cancel_requested 列）。
 fn persist_job(state: &AppState, job: &ScanJob) {
     let conn = state.db.lock_conn();
-    if ensure_scan_table(&conn).is_err() {
-        return;
-    }
+    // 任务只会在建表和迁移成功后创建，无需每批更新都检查表结构。
     if let Err(e) = conn.execute(
         "UPDATE scan_jobs SET status=?2,progress=?3,total=?4,probed=?5,found=?6,failed=?7,\
-         save_failed=?8,devices_json=?9,finished_at=?10 WHERE scan_id=?1 AND status IN ('running','saving')",
+         save_failed=?8,devices_json=?9,finished_at=?10,failure_reasons_json=?11 \
+         WHERE scan_id=?1 AND status IN ('running','saving')",
         params![
             job.scan_id,
             job.status,
@@ -469,10 +470,11 @@ fn persist_job(state: &AppState, job: &ScanJob) {
             job.total,
             job.probed,
             job.found,
-            job.failed,
+            job.failure_reasons.total(),
             job.save_failed,
             job.devices.to_string(),
             job.finished_at,
+            json!(job.failure_reasons).to_string(),
         ],
     ) {
         eprintln!("scan job persist failed scan_id={}: {e}", job.scan_id);
@@ -488,7 +490,8 @@ fn job_to_json(job: &ScanJob) -> Value {
         "total": job.total,
         "probed": job.probed,
         "found": job.found,
-        "failed": job.failed,
+        "failed": job.failure_reasons.total(),
+        "failure_reasons": job.failure_reasons,
         "save_failed": job.save_failed,
         // 原版兼容字段：scanned=真实已探测数（非原版 80 开放数冒充）
         "scanned": job.probed,
@@ -509,35 +512,71 @@ struct FoundDevice {
 
 enum ProbeOutcome {
     Found(Box<FoundDevice>),
-    Failed,
+    Failed(ProbeFailure),
     Aborted,
+}
+
+#[derive(Debug)]
+enum ProbeFailure {
+    Unreachable,
+    Timeout,
+    Unrecognized,
+    AuthFailed,
+    Other,
+}
+
+impl From<std::io::Error> for ProbeFailure {
+    fn from(error: std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            Self::Timeout
+        } else {
+            Self::Unreachable
+        }
+    }
+}
+
+impl From<CtrlError> for ProbeFailure {
+    fn from(error: CtrlError) -> Self {
+        match error {
+            CtrlError::Timeout => Self::Timeout,
+            CtrlError::Connect(_) => Self::Unreachable,
+            CtrlError::AuthFailed(_)
+            | CtrlError::Http {
+                status: 401 | 403, ..
+            } => Self::AuthFailed,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// 读 HTTP 响应头（至 \r\n\r\n 或上限/超时/EOF）。用 try_read 避免
 /// 依赖 tokio io-util 特性。
-async fn read_http_head(stream: &tokio::net::TcpStream, timeout: Duration) -> Option<String> {
+async fn read_http_head(
+    stream: &tokio::net::TcpStream,
+    timeout: Duration,
+) -> Result<String, ProbeFailure> {
     let deadline = Instant::now() + timeout;
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
     loop {
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16 * 1024 {
-            break;
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok(String::from_utf8_lossy(&buf[..end]).into_owned());
         }
-        let remain = deadline.checked_duration_since(Instant::now())?;
-        match tokio::time::timeout(remain, stream.readable()).await {
-            Ok(Ok(())) => match stream.try_read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(_) => break,
-            },
-            _ => return None,
+        if buf.len() >= 16 * 1024 {
+            return Err(ProbeFailure::Unrecognized);
         }
-    }
-    if buf.is_empty() {
-        None
-    } else {
-        Some(String::from_utf8_lossy(&buf).into_owned())
+        let remain = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(ProbeFailure::Timeout)?;
+        tokio::time::timeout(remain, stream.readable())
+            .await
+            .map_err(|_| ProbeFailure::Timeout)??;
+        match stream.try_read(&mut chunk) {
+            Ok(0) => return Err(ProbeFailure::Unrecognized),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 
@@ -552,35 +591,30 @@ async fn probe_host(
     user: &str,
     password: &str,
     tcp_timeout: Duration,
-) -> ProbeOutcome {
-    let stream =
-        match tokio::time::timeout(tcp_timeout, tokio::net::TcpStream::connect((ip, port))).await {
-            Ok(Ok(s)) => s,
-            _ => return ProbeOutcome::Failed,
-        };
+) -> Result<Box<FoundDevice>, ProbeFailure> {
+    let stream = tokio::time::timeout(tcp_timeout, tokio::net::TcpStream::connect((ip, port)))
+        .await
+        .map_err(|_| ProbeFailure::Timeout)??;
     // Digest 指纹（原版 D1）：无认证 GET /mgr 期望 401 + realm=asyncesp
     let req = format!("GET /mgr HTTP/1.1\r\nHost: {ip}:{port}\r\nConnection: close\r\n\r\n");
     let write_deadline = Instant::now() + tcp_timeout.max(Duration::from_millis(500));
     let mut written = 0usize;
     while written < req.len() {
-        let Some(remain) = write_deadline.checked_duration_since(Instant::now()) else {
-            return ProbeOutcome::Failed;
-        };
-        match tokio::time::timeout(remain, stream.writable()).await {
-            Ok(Ok(())) => match stream.try_write(&req.as_bytes()[written..]) {
-                Ok(0) => return ProbeOutcome::Failed,
-                Ok(n) => written += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(_) => return ProbeOutcome::Failed,
-            },
-            _ => return ProbeOutcome::Failed,
+        let remain = write_deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(ProbeFailure::Timeout)?;
+        tokio::time::timeout(remain, stream.writable())
+            .await
+            .map_err(|_| ProbeFailure::Timeout)??;
+        match stream.try_write(&req.as_bytes()[written..]) {
+            Ok(0) => return Err(ProbeFailure::Unreachable),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e.into()),
         }
     }
     // 指纹应答超时对齐 ctrl 单请求超时（原版 BMHTTPTIMEOUT 量级）
-    let head = match read_http_head(&stream, state.ctrl.timeout).await {
-        Some(h) => h,
-        None => return ProbeOutcome::Failed,
-    };
+    let head = read_http_head(&stream, state.ctrl.timeout).await?;
     drop(stream);
     let mut lines = head.lines();
     let status: u16 = lines
@@ -589,7 +623,7 @@ async fn probe_host(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     if status != 401 {
-        return ProbeOutcome::Failed;
+        return Err(ProbeFailure::Unrecognized);
     }
     let realm_ok = lines.any(|line| {
         let Some((name, value)) = line.split_once(':') else {
@@ -601,7 +635,7 @@ async fn probe_host(
                 .unwrap_or(false)
     });
     if !realm_ok {
-        return ProbeOutcome::Failed;
+        return Err(ProbeFailure::Unrecognized);
     }
 
     // ctrl 层凭据验证（validate_base 私网白名单在此再次把关）
@@ -613,10 +647,9 @@ async fn probe_host(
     };
     let verify_timeout =
         (state.ctrl.timeout * 2 + Duration::from_secs(2)).min(Duration::from_secs(30));
-    match tokio::time::timeout(verify_timeout, state.ctrl.fetch_token(&target)).await {
-        Ok(Ok(_token)) => {}
-        _ => return ProbeOutcome::Failed,
-    }
+    tokio::time::timeout(verify_timeout, state.ctrl.fetch_token(&target))
+        .await
+        .map_err(|_| ProbeFailure::Timeout)??;
     // stat 取 devId + SIM 回写字段；失败则 readcard 兜底取 devId，
     // 仍取不到用 ip 占位（落库时标注），不否定已验证设备。
     let mut dev_id: Option<String> = None;
@@ -634,7 +667,7 @@ async fn probe_host(
             dev_id = extract_dev_id(&outcome.raw).or_else(|| extract_dev_id(&outcome.value));
         }
     }
-    ProbeOutcome::Found(Box::new(FoundDevice { ip, dev_id, stat }))
+    Ok(Box::new(FoundDevice { ip, dev_id, stat }))
 }
 
 fn extract_dev_id(v: &Value) -> Option<String> {
@@ -670,7 +703,10 @@ async fn probe_cancellable(
     tokio::pin!(fut);
     loop {
         tokio::select! {
-            r = &mut fut => return r,
+            r = &mut fut => return match r {
+                Ok(found) => ProbeOutcome::Found(found),
+                Err(reason) => ProbeOutcome::Failed(reason),
+            },
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
                 if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
                     return ProbeOutcome::Aborted;
@@ -743,7 +779,7 @@ fn find_existing(
 static STALE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn is_default_cred(user: &str, passwd: &str) -> bool {
-    user.trim() == "admin" && passwd.trim() == "admin"
+    user.trim() == "admin" && passwd == "admin"
 }
 
 /// 保存一台已验证设备。返回 (id, 展示 devId, 是否 ip 占位)。
@@ -1179,8 +1215,8 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
         let finished_poll = finished.clone();
         let handle = tokio::spawn(async move {
             while !finished_poll.load(Ordering::SeqCst) {
-                { let conn = state.db.lock_conn();
-                    let _ = ensure_scan_table(&conn);
+                {
+                    let conn = state.db.lock_conn();
                     match conn
                         .query_row(
                             "SELECT cancel_requested, status FROM scan_jobs WHERE scan_id=?1",
@@ -1241,16 +1277,16 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
                     job.found += 1;
                     found_list.push(*found);
                 }
-                Ok(ProbeOutcome::Failed) => {
+                Ok(ProbeOutcome::Failed(reason)) => {
                     job.probed += 1;
-                    job.failed += 1;
+                    job.failure_reasons.record(reason);
                 }
                 Ok(ProbeOutcome::Aborted) => {
                     // 取消/超时放弃的在途探测不计数（语义真实）
                 }
                 Err(_) => {
                     job.probed += 1;
-                    job.failed += 1;
+                    job.failure_reasons.record(ProbeFailure::Other);
                 }
             }
         }
@@ -1390,14 +1426,20 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
         &params.client_ip,
         &format!(
             "scan_id={} cidr={} total={} probed={} found={} failed={} save_failed={}",
-            job.scan_id, job.cidr, job.total, job.probed, job.found, job.failed, job.save_failed
+            job.scan_id,
+            job.cidr,
+            job.total,
+            job.probed,
+            job.found,
+            job.failure_reasons.total(),
+            job.save_failed
         ),
     );
 }
 
 /// POST /api/scan/start {cidr?,group?,user?,password?,port?,concurrency?,timeout_ms?}
 /// 字段形态对齐原版 ScanStartReq；port/concurrency/timeout_ms 为
-/// 阶段2新增可选边界参数（默认 80/16/300ms，上限见模块头）。
+/// 阶段2新增可选边界参数（默认 80/16/600ms，上限见模块头）。
 async fn scan_start(
     State(state): State<Arc<AppState>>,
     addr: ClientIp,
@@ -1420,14 +1462,13 @@ async fn scan_start(
         }
         None => None,
     };
-    // 原版：user/password 空回落 admin/admin（strip 后判定）
+    // 保持空值回落，非空密码的首尾空格也参与设备认证。
     let user = opt_string(&body, "user")?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "admin".to_string());
     let password = opt_string(&body, "password")?
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "admin".to_string());
     if user.chars().count() > 64 || has_control(&user) {
         return Err(ApiError::bad_request("user 过长或含非法字符"));
@@ -1460,11 +1501,13 @@ async fn scan_start(
     let spec = match cidr_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(cidr) => parse_cidr(cidr, allow_loopback)?,
         None => {
-            let (ip, prefix) = tokio::task::spawn_blocking(guess_cidr)
-                .await
-                .unwrap_or((Ipv4Addr::new(192, 168, 1, 0), 24));
-            let prefix = prefix.max(22);
-            validate_network(u32::from(ip) & mask(prefix), prefix, allow_loopback)?
+            let setting = state.config.scan_cidr.clone();
+            let cidr =
+                tokio::task::spawn_blocking(move || crate::network::default_scan_target(&setting))
+                    .await
+                    .map_err(|_| ApiError::internal("自动识别网段失败，请手动指定设备内网地址"))?
+                    .map_err(ApiError::bad_request)?;
+            parse_cidr(&cidr, allow_loopback)?
         }
     };
 
@@ -1520,7 +1563,7 @@ async fn scan_start(
                 total: spec.total as i64,
                 probed: 0,
                 found: 0,
-                failed: 0,
+                failure_reasons: FailureCounts::default(),
                 save_failed: 0,
                 devices: json!([]),
                 created_at: now_ts(),
@@ -1597,7 +1640,10 @@ fn begin_saving(conn: &rusqlite::Connection, scan_id: &str) -> rusqlite::Result<
     .optional()
 }
 
-fn request_scan_cancel(conn: &rusqlite::Connection, scan_id: &str) -> rusqlite::Result<Option<String>> {
+fn request_scan_cancel(
+    conn: &rusqlite::Connection,
+    scan_id: &str,
+) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "UPDATE scan_jobs SET cancel_requested=1 WHERE scan_id=?1 AND status='running' AND cancel_requested=0 RETURNING cidr",
         params![scan_id],
@@ -1621,11 +1667,14 @@ async fn scan_cancel(
         match request_scan_cancel(&conn, &scan_id).map_err(db_err)? {
             Some(cidr) => cidr,
             None => {
-                let (status, requested): (String, bool) = conn.query_row(
-                    "SELECT status,cancel_requested FROM scan_jobs WHERE scan_id=?1",
-                    params![scan_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                ).optional().map_err(db_err)?
+                let (status, requested): (String, bool) = conn
+                    .query_row(
+                        "SELECT status,cancel_requested FROM scan_jobs WHERE scan_id=?1",
+                        params![scan_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(db_err)?
                     .ok_or_else(|| ApiError::not_found("扫描任务不存在"))?;
                 return Ok(json_ok(json!({
                     "ok":true, "scanId":scan_id, "status":status,
@@ -2107,14 +2156,63 @@ async fn batch_delete(
 }
 
 #[cfg(test)]
-mod cancellation_boundary_tests {
+mod scan_job_tests {
     use super::*;
+
+    #[test]
+    fn configured_targets_obey_private_ipv4_boundaries() {
+        assert_eq!(
+            private_scan_cidr(" 192.168.31.9/24 ").unwrap(),
+            "192.168.31.0/24"
+        );
+        assert_eq!(private_scan_cidr("10.0.0.8").unwrap(), "10.0.0.8/32");
+        for invalid in ["", "127.0.0.1", "fd00::1", "8.8.8.8", "10.0.0.0/21"] {
+            assert!(private_scan_cidr(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn old_jobs_keep_counts_when_migrated_or_breakdown_unavailable() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_scan_table(&conn).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE scan_jobs DROP COLUMN failure_reasons_json;
+             INSERT INTO scan_jobs(scan_id,status,total,probed,found,failed,save_failed)
+             VALUES('old','error',3,3,1,2,1);",
+        )
+        .unwrap();
+        ensure_scan_table(&conn).unwrap();
+        ensure_scan_table(&conn).unwrap();
+        let status = || {
+            let job = conn
+                .query_row(&format!("SELECT {JOB_COLS} FROM scan_jobs"), [], row_to_job)
+                .unwrap();
+            job_to_json(&job)
+        };
+        let migrated = status();
+        assert_eq!(migrated["failed"], 2);
+        assert_eq!(migrated["save_failed"], 1);
+        assert_eq!(migrated["failure_reasons"]["other"], 2);
+        let invalid = json!({
+            "unreachable":0, "timeout":0, "unrecognized":0, "auth_failed":1, "other":0
+        });
+        conn.execute(
+            "UPDATE scan_jobs SET failure_reasons_json=?1",
+            [invalid.to_string()],
+        )
+        .unwrap();
+        assert_eq!(status(), migrated);
+    }
 
     #[test]
     fn cancellation_only_wins_before_saving() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         ensure_scan_table(&conn).unwrap();
-        conn.execute("INSERT INTO scan_jobs(scan_id) VALUES ('early'),('late')", []).unwrap();
+        conn.execute(
+            "INSERT INTO scan_jobs(scan_id) VALUES ('early'),('late')",
+            [],
+        )
+        .unwrap();
         assert!(request_scan_cancel(&conn, "early").unwrap().is_some());
         assert!(request_scan_cancel(&conn, "early").unwrap().is_none());
         assert_eq!(begin_saving(&conn, "early").unwrap(), Some(true));

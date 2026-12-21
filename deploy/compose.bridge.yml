@@ -1,0 +1,42 @@
+# Linux NAS 的 Bridge 新装模板。设置 BMUIPASS，建议另填板子所在的 BMSCANCIDR。
+# 宿主端口由 LVYOU_HOST_PORT 设置，容器内监听 8000。请限制面板可访问的网络。
+# 旧部署升级应沿用原来的卷与配置，见 deploy/README.md。
+services:
+  lvyou-smsweb:
+    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.5.10}"
+    container_name: lvyou-smsweb
+    # 验证通过后如需开机自启，设 LVYOU_RESTART=unless-stopped 并重建容器。
+    restart: "${LVYOU_RESTART:-on-failure:3}"
+    ports:
+      - "${LVYOU_HOST_PORT:-18080}:8000"
+    environment:
+      # 仅供设置页展示。切换网络模式时请同步更新或移除。
+      BMNETWORKMODE: "bridge"
+      # 可指定板子的私有 IPv4 网段。多网卡时也可在页面选择。
+      BMSCANCIDR: "${BMSCANCIDR:-}"
+      # 仅已初始化的 Rust 面板升级时设为 1，拒绝在错挂的空卷上新建库。
+      BMREQUIREDB: "${BMREQUIREDB:-0}"
+      SERVER_PORT: "8000"
+      BMUIUSER: "${BMUIUSER:-admin}"
+      # 未设置时由程序取默认值；显式 0 关闭后台探活。
+      BMHEARTBEATWINDOWSECS: "${BMHEARTBEATWINDOWSECS:-}"
+      BMPROBEINTERVALSECS: "${BMPROBEINTERVALSECS:-}"
+      # 仅首次初始化时写入数据库。之后改密码请用 UI 设置。
+      BMUIPASS: "${BMUIPASS:?请在面板项目环境变量中设置 BMUIPASS 强口令}"
+    volumes:
+      - lvyou-data:/var/lib/lvyou-smsweb
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # 健康检查由镜像提供。
+
+volumes:
+  lvyou-data:
+    # 新装自动创建。不要勾选删除数据卷，不要运行 down -v。
+    # 如需接入旧卷，先停旧容器、独立备份，再取消下方注释并填写已核实的原卷名。
+    # external: true
+    name: "${LVYOU_DATA_VOLUME:-lvyou-panel-data}"

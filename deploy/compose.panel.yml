@@ -3,7 +3,7 @@
 # 旧部署升级应沿用原来的卷与配置，见 deploy/README.md。
 services:
   lvyou-smsweb:
-    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.5.9}"
+    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.5.10}"
     container_name: lvyou-smsweb
     # 验证通过后如需开机自启，设 LVYOU_RESTART=unless-stopped 并重建容器。
     restart: "${LVYOU_RESTART:-on-failure:3}"
@@ -11,6 +11,10 @@ services:
     environment:
       # 仅供设置页展示。切换网络模式时请同步更新或移除。
       BMNETWORKMODE: "host"
+      # 可指定板子的私有 IPv4 网段。多网卡时也可在页面选择。
+      BMSCANCIDR: "${BMSCANCIDR:-}"
+      # 仅已初始化的 Rust 面板升级时设为 1，拒绝在错挂的空卷上新建库。
+      BMREQUIREDB: "${BMREQUIREDB:-0}"
       SERVER_PORT: "${SERVER_PORT:-8000}"
       BMUIUSER: "${BMUIUSER:-admin}"
       # 未设置时由程序取默认值；显式 0 关闭后台探活。

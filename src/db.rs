@@ -656,6 +656,22 @@ fn check_db_directory(path: &Path) -> Result<(), String> {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_checked(path, false, |_| Ok(()))
+    }
+
+    // 服务入口先在同一个连接上做升级前检查，再建表或修改 user_version。
+    pub(crate) fn open_checked(
+        path: &Path,
+        require_existing: bool,
+        before_migration: impl FnOnce(&mut Connection) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        if require_existing
+            && !path
+                .try_exists()
+                .map_err(|e| format!("无法检查旧库: {e}。{DB_WRITE_HINT}"))?
+        {
+            return Err(format!("BMREQUIREDB=1，未找到旧数据库。{DB_WRITE_HINT}"));
+        }
         check_db_directory(path)?;
         if path.is_dir() {
             return Err(format!(
@@ -668,8 +684,8 @@ impl Db {
         // 对三文件统一收紧（见下方）。
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            if !path.exists() {
+            use std::os::unix::fs::OpenOptionsExt;
+            if !require_existing && !path.exists() {
                 if let Ok(f) = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -679,15 +695,24 @@ impl Db {
                     drop(f);
                 }
             }
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
-        let conn = Connection::open(path)
+        let mut flags = rusqlite::OpenFlags::default();
+        if require_existing {
+            flags.remove(rusqlite::OpenFlags::SQLITE_OPEN_CREATE);
+        }
+        let mut conn = Connection::open_with_flags(path, flags)
             .map_err(|e| format!("打开数据库 {} 失败: {e}。{DB_WRITE_HINT}", path.display()))?;
         if conn
             .is_readonly(rusqlite::DatabaseName::Main)
             .map_err(|e| e.to_string())?
         {
             return Err(format!("数据库 {} 仅可读。{DB_WRITE_HINT}", path.display()));
+        }
+        before_migration(&mut conn)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;

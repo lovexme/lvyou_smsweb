@@ -1,3 +1,9 @@
+# 5.5.10 设备发现与部署诊断
+
+- 登录后 `GET /api/deployment` 的 `networkMode` 仍表示部署声明。新增 `network` 提供网卡推测、候选范围、警告和可空的 `automatic`，`checks` 返回数据库写入检查、挂载迹象、原库保护、升级备份和面板 IPv6 监听状态。公开健康接口不返回这些信息。
+- `POST /api/scan/start` 的 `cidr` 可填单个私有 IPv4 或 /22 至 /32 的 IPv4 私网。缺省时优先采用 `BMSCANCIDR`，然后尝试唯一可用网段。不明确时返回 400 并要求指定范围。页面会把已经确认的范围一同提交。设备端口默认 80，连接超时默认 600 毫秒，可选 50 至 2000。只接受登录会话或受支持的认证方式，权限和速率限制保持不变。
+- `GET /api/scan/status/{scan_id}` 新增 `failure_reasons`。字段 `unreachable`、`timeout`、`unrecognized`、`auth_failed`、`other` 为汇总计数，合计等于 `failed`。旧任务缺少分类时计入 `other`。入库失败仍以 `save_failed` 单独报告。
+
 # 5.5.9 安全与健壮性修复（行为变更）
 
 本次未新增/删除接口，均为行为收紧，属审计修复：

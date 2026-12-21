@@ -2,7 +2,7 @@
 //! IPv6 监听失败时降级为仅 IPv4 并告警（原版双进程任一退出全停）。
 
 use lvyou_smsweb_rust::config::Config;
-use lvyou_smsweb_rust::{build_app, AppState};
+use lvyou_smsweb_rust::{build_app, upgrade};
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -66,7 +66,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let state = match AppState::new(config) {
+    let state = match upgrade::start(config) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("启动失败: {e}");
@@ -129,6 +129,8 @@ async fn main() -> ExitCode {
             None
         }
     };
+
+    lvyou_smsweb_rust::network::set_ipv6_listening(serve_v6.is_some());
 
     let signal_name = tokio::select! {
         r = &mut serve_v4 => {

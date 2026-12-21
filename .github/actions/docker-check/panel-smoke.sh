@@ -8,6 +8,7 @@ project="lvyou-panel-$arch-$$"
 workdir=$(mktemp -d)
 export SERVER_PORT=18080 BMUIUSER=panel-test LVYOU_IMAGE="$image"
 export BMHEARTBEATWINDOWSECS=1800 BMPROBEINTERVALSECS=0
+export BMSCANCIDR=192.168.31.0/24 BMREQUIREDB=0
 export LVYOU_DATA_VOLUME="$project-data" DOCKER_DEFAULT_PLATFORM="linux/$arch"
 BMUIPASS=$(openssl rand -hex 24)
 export BMUIPASS
@@ -32,6 +33,8 @@ verify_panel() {
   # Ensure explicit operator values survive Compose interpolation; zero disables probing.
   [[ $(docker exec "$project" printenv BMHEARTBEATWINDOWSECS) == "$BMHEARTBEATWINDOWSECS" ]]
   [[ $(docker exec "$project" printenv BMPROBEINTERVALSECS) == "$BMPROBEINTERVALSECS" ]]
+  [[ $(docker exec "$project" printenv BMSCANCIDR) == "$BMSCANCIDR" ]]
+  [[ $(docker exec "$project" printenv BMREQUIREDB) == "$BMREQUIREDB" ]]
   [[ $(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}}' "$project") == on-failure:3 ]]
   [[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/lvyou-smsweb"}}{{.Type}}{{end}}{{end}}' "$project") == "$1" ]]
   for _ in {1..90}; do
