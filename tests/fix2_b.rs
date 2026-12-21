@@ -637,3 +637,87 @@ async fn oversized_device_response_is_rejected() {
     assert_eq!(v["configs"][0]["ok"], json!(false), "{raw}");
     assert_eq!(v["configs"][0]["error"], json!("设备应答过大"), "{raw}");
 }
+
+#[tokio::test]
+async fn regex_write_blocks_when_hitting_redacted_plain_string_fragments() {
+    // 交叉验证阻断 2：redact_json_value 对 JSON 内所有 Value::String 都会跑
+    // redact_sensitive_text，非敏感键（headers/note）与数组元素里的 Bearer/token=
+    // 在预览中已被打码；写前校验必须同样按「打码片段是否变化」拦截。
+    // pattern 同时命中可见字段 name（dev-abc）与被打码的 Bearer 片段（abc123），
+    // 这样预览 changed=true、会真的进入写路径；若不拦截，headers/notes 会被静默改掉。
+    let cfg = "{\"wps\":\"wifi-keep\",\"uip\":\"192.168.0.2\",\"name\":\"dev-abc\",\"headers\":\"Authorization: Bearer abc123\",\"notes\":[\"Bearer abc123\"]}\n~~--==~~--==\ntpl";
+
+    // 方向 1：正则命中 headers/notes 里的 Bearer 片段 → 拦截
+    let mut fx = fixture().await;
+    let fake_block = spawn_fake(cfg).await;
+    let id_block = fx.add_device(&fake_block);
+    let (status, pv, praw) = fx
+        .post(
+            "/api/devices/batch/config/preview",
+            json!({"device_ids": [id_block], "pattern": "abc", "replacement": "xyz", "flags": ""}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{praw}");
+    assert_eq!(pv["previews"][0]["ok"], json!(true), "{praw}");
+    assert_eq!(pv["previews"][0]["changed"], json!(true), "{praw}");
+    assert!(!praw.contains("abc123"), "预览不应泄漏 Bearer 片段: {praw}");
+    let preview_id = pv["preview_id"].as_str().unwrap().to_string();
+    let (status, wv, wraw) = fx
+        .post(
+            "/api/devices/batch/config/write",
+            json!({
+                "device_ids": [id_block],
+                "pattern": "abc",
+                "replacement": "xyz",
+                "flags": "",
+                "preview_id": preview_id
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{wraw}");
+    let r = &wv["results"][0];
+    assert_eq!(r["ok"], json!(false), "命中被打码的普通字符串片段必须拦截: {wraw}");
+    assert_eq!(r["changed"], json!(false), "{wraw}");
+    assert!(
+        r["error"].as_str().unwrap_or("").contains("敏感"),
+        "错误文案应说明命中敏感配置: {wraw}"
+    );
+    assert!(r.get("snapshot_id").is_none(), "{wraw}");
+    assert_eq!(fake_block.write_count(), 0);
+    assert_eq!(fake_block.config(), cfg);
+    assert_eq!(fx.snapshot_count(id_block), 0);
+
+    // 方向 2：正则只改可见的 name 字段（不触碰任何被打码片段）→ 放行
+    let mut fx2 = fixture().await;
+    let fake_allow = spawn_fake(cfg).await;
+    let id_allow = fx2.add_device(&fake_allow);
+    let (status, pv, praw) = fx2
+        .post(
+            "/api/devices/batch/config/preview",
+            json!({"device_ids": [id_allow], "pattern": "dev-abc", "replacement": "dev-xyz", "flags": ""}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{praw}");
+    let preview_id = pv["preview_id"].as_str().unwrap().to_string();
+    let (status, wv, wraw) = fx2
+        .post(
+            "/api/devices/batch/config/write",
+            json!({
+                "device_ids": [id_allow],
+                "pattern": "dev-abc",
+                "replacement": "dev-xyz",
+                "flags": "",
+                "preview_id": preview_id
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{wraw}");
+    let r = &wv["results"][0];
+    assert_eq!(r["ok"], json!(true), "仅改可见 name 应放行: {wraw}");
+    assert_eq!(r["changed"], json!(true), "{wraw}");
+    assert_eq!(fake_allow.write_count(), 1);
+    let final_cfg = fake_allow.config();
+    assert!(final_cfg.contains("Bearer abc123"), "{final_cfg}");
+    assert!(final_cfg.contains("dev-xyz"), "{final_cfg}");
+    assert_eq!(fx2.snapshot_count(id_allow), 1);
+}

@@ -64,7 +64,7 @@ fn store<T>(
     action: impl FnOnce(&Connection, &str) -> rusqlite::Result<T>,
 ) -> ApiResult<T> {
     let err = || ApiError::internal("任务记录暂不可用");
-    let db = st.db.0.lock().map_err(|_| err())?;
+    let db = st.db.lock_conn();
     init(&db).map_err(|_| err())?;
     action(&db, &st.config.ui_user).map_err(|_| err())
 }

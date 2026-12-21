@@ -459,9 +459,7 @@ fn get_job(state: &AppState, scan_id: &str) -> ApiResult<Option<ScanJob>> {
 
 /// worker 持久化任务快照（不触碰 cancel_requested 列）。
 fn persist_job(state: &AppState, job: &ScanJob) {
-    let Ok(conn) = state.db.0.lock() else {
-        return;
-    };
+    let conn = state.db.lock_conn();
     if ensure_scan_table(&conn).is_err() {
         return;
     }
@@ -1193,7 +1191,7 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
         let finished_poll = finished.clone();
         let handle = tokio::spawn(async move {
             while !finished_poll.load(Ordering::SeqCst) {
-                if let Ok(conn) = state.db.0.lock() {
+                { let conn = state.db.lock_conn();
                     let _ = ensure_scan_table(&conn);
                     match conn
                         .query_row(
@@ -1292,7 +1290,7 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
     // Serialize the last possible cancellation with entering the save phase.
     // An accepted request must count even if the polling watcher hasn't seen it.
     let boundary = (|| -> rusqlite::Result<Option<bool>> {
-        let conn = state.db.0.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let conn = state.db.lock_conn();
         begin_saving(&conn, &job.scan_id)
     })();
     finished.store(true, Ordering::SeqCst);

@@ -397,9 +397,7 @@ struct DeviceIdentity {
 }
 
 fn read_instance_id(state: &AppState, id: i64) -> String {
-    let Ok(conn) = state.db.0.lock() else {
-        return String::new();
-    };
+    let conn = state.db.lock_conn();
     // 列不存在（A 路未落地）时 query 报错 -> 空串，仅靠硬件标识核对。
     conn.query_row(
         "SELECT COALESCE(instance_id,'') FROM devices WHERE id=?1",
@@ -1144,9 +1142,7 @@ fn sms_sent_insert_dispatched(
 /// 状态推进到 sent/delivered/failed，本更新不回退（推送证据更强）。
 fn sms_sent_finish(state: &AppState, request_key: &str, status: &str, detail: &str) -> bool {
     // 推送回执优先。只有核实记录已被推进，才允许 UPDATE 命中 0 行。
-    let Ok(conn) = state.db.0.lock() else {
-        return false;
-    };
+    let conn = state.db.lock_conn();
     match conn.execute(
         "UPDATE sms_sent SET status=?2, detail=?3, updated_ts=?4
          WHERE request_key=?1 AND status IN ('dispatched','unknown')",

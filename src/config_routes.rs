@@ -889,6 +889,9 @@ fn contains_sensitive_key(v: &Value) -> bool {
     match v {
         Value::Object(map) => map.iter().any(|(k, val)| entry_has_sensitive_value(k, val)),
         Value::Array(items) => items.iter().any(contains_sensitive_key),
+        // 普通字符串也可能被 redact_json_value 里的 redact_sensitive_text 打码
+        // （如 "Authorization: Bearer xxx" / "token=xxx"），必须计入
+        Value::String(s) => !extract_redacted_text_fragments(s).is_empty(),
         _ => false,
     }
 }
@@ -986,6 +989,10 @@ fn sensitive_values_changed(orig: &Value, repl: &Value) -> bool {
                 .zip(r_arr.iter())
                 .any(|(o_val, r_val)| sensitive_values_changed(o_val, r_val))
         }
+        // 普通字符串（非敏感键名）：比较 redact_sensitive_text 会打码的片段是否变化
+        (Value::String(o_s), Value::String(r_s)) => {
+            extract_redacted_text_fragments(o_s) != extract_redacted_text_fragments(r_s)
+        }
         _ => contains_sensitive_key(orig) || contains_sensitive_key(repl),
     }
 }
@@ -993,14 +1000,26 @@ fn sensitive_values_changed(orig: &Value, repl: &Value) -> bool {
 /// 写前敏感值变更校验：检测 Transform::Regex 对原文执行替换后是否改动了
 /// 主 JSON 中任一敏感键的值（预览中被打码不可见，防止「所见非所写」）。
 fn sensitive_config_changed(original: &str, replaced: &str) -> bool {
-    match (config_main_json(original), config_main_json(replaced)) {
+    let main_changed = match (config_main_json(original), config_main_json(replaced)) {
         (Some(o_main), Some(r_main)) => {
             sensitive_values_changed(&Value::Object(o_main), &Value::Object(r_main))
         }
         (Some(_), None) => true,
         (None, Some(r_main)) => contains_sensitive_key(&Value::Object(r_main)),
         (None, None) => false,
+    };
+    if main_changed {
+        return true;
     }
+    // 分隔符后的模板段在预览里同样被 redact_sensitive_text 打码，写前也要比对
+    // 被打码片段是否变化（如模板里带 Bearer/token= 时正则不得静默改掉）。
+    let tail = |t: &str| -> String {
+        t.split_once(SEPARATOR)
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_default()
+    };
+    extract_redacted_text_fragments(&tail(original))
+        != extract_redacted_text_fragments(&tail(replaced))
 }
 
 /// 预设 clean_message_templates 模板全文，逐字复制原版
@@ -1764,7 +1783,7 @@ fn insert_snapshot(
     original: &str,
     replaced_hash: &str,
 ) -> Result<i64, String> {
-    let conn = state.db.0.lock().map_err(|_| "db lock".to_string())?;
+    let conn = state.db.lock_conn();
     conn.execute(
         "INSERT INTO config_snapshots(ts,preview_id,device_id,ip,original_config,\
          original_hash,replaced_hash,status,binding) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -1785,7 +1804,7 @@ fn insert_snapshot(
 }
 
 fn set_snapshot_status(state: &AppState, snapshot_id: i64, status: &str) {
-    if let Ok(conn) = state.db.0.lock() {
+    { let conn = state.db.lock_conn();
         let _ = conn.execute(
             "UPDATE config_snapshots SET status=?1 WHERE id=?2",
             rusqlite::params![status, snapshot_id],
@@ -3037,7 +3056,7 @@ async fn backup_list(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResu
     let dev = backup_device(&state, id)?;
     let binding = snapshot_binding(&dev);
     let err = |_| ApiError::internal("读取配置版本失败");
-    let conn = state.db.0.lock().map_err(|_| ApiError::internal("数据库不可用"))?;
+    let conn = state.db.lock_conn();
     let mut stmt = conn.prepare(
         "SELECT id,ts,status,binding,CASE WHEN preview_id='manual' THEN 'manual'
          WHEN preview_id LIKE 'restore:%' THEN 'restore' ELSE 'write' END
@@ -3125,7 +3144,7 @@ async fn backup_action(
     let _guard = lock.lock().await;
     let dev = backup_device(&state,id)?;
     let (target,hash,binding): (String,String,String) = {
-        let conn = state.db.0.lock().map_err(|_| ApiError::internal("数据库不可用"))?;
+        let conn = state.db.lock_conn();
         conn.query_row("SELECT original_config,original_hash,binding FROM config_snapshots
             WHERE id=?1 AND device_id=?2", [sid,id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
             .map_err(|_| ApiError::not_found("找不到该设备的配置版本"))?
