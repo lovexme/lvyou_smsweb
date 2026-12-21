@@ -1,3 +1,16 @@
+# 5.5.9 安全与健壮性修复（行为变更）
+
+本次未新增/删除接口，均为行为收紧，属审计修复：
+
+- 设备 HTTP（`/ctrl`、`/mgr`、`/api/push` 之外全部设备访问）：Digest `realm` 不是 `asyncesp` 一律判认证失败（此前仅配置/短信路径校验，`ctrl.rs` 漏校验）；设备响应体改为流式有界读取（2 MiB，超限立即中断，不再先全量读入）；`comm_routes`/`config_routes` 的独立 HTTP 客户端补 `.no_proxy()` 且构造失败 fail-fast（不再降级为带重定向的默认客户端）。
+- 批量配置写入（`/api/devices/batch/config/write` 等，`Transform::Regex`）：写前比对主 JSON 内所有「预览中被打码」的敏感值（含 `is_config_secret_key` 标量、`is_config_url_key` 的 userinfo/敏感 query、普通字符串与模板段里的 `Bearer xxx`/`token=xxx` 等），只要这些值相对原文发生变化即拒绝写入（`ok:false`，不落快照、不下发设备）；**可见部分**（URL 域名/路径、嵌套对象里的非敏感字段）变更照常放行。
+- `POST /api/logout`：cookie 会话有效且未过期时仍须携带匹配的 `X-CSRF-Token`，缺失/不匹配返回 403（会话过期/不存在仍 200 清 cookie）；`get_session` 出现 DB 错误时返回 500（不再 fail-open）。
+- 正则替换：线性引擎新增累计展开预算（64 MiB，防 `(?:)` 空匹配 + 超长零展开模板打满 CPU）；回溯引擎全局并发上限 4，满额时在超时预算内等待空位而非立即失败，线程循环内检查 deadline；超过上限返回超时错误。
+- 分页：`/api/devices`、`/api/audit`、`/api/numbers` 的 `page` 乘法改饱和运算（大页码不再溢出）。
+- 进程信号：`SIGTERM` 现在触发优雅停机（排空在途请求，最多等 10 秒后退出）。
+- 数据库锁：所有 `db.0.lock()` 统一经 `Db::lock_conn()`（持锁线程 panic 导致锁毒化时自动 `clear_poison` + `ROLLBACK` 残留事务后恢复，不再整站 500）。
+- 前端：WiFi 删除返回 502 `unconfirmed` 时改为警告提示并仍执行回读核对；`auth.restore()` 增加序号防在途响应覆盖新会话；`_readCookie` 对非法 `%` 序列回退原值不再抛 `URIError`。
+
 # 5.5.8 接口变更
 
 本次仅调整行为，未新增或删除接口。
