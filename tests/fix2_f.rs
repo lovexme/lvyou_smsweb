@@ -222,46 +222,41 @@ async fn db_poison_recovery_restores_health_rate_limit_and_http_health() {
 async fn db_poison_recovery_covers_inbox_and_events_routes() {
     // 第三轮交叉验证阻断 A：ensure_tables 等入口此前绕开 lock_conn，
     // 毒化后 /api/inbox、/api/events 仍会 500。补端到端断言防回归。
+    //
+    // 注意：不能走 build_app()——auth_middleware 会先调 Db::get_session()，
+    // 它本身就走 lock_conn 把毒化清掉了，测不到目标函数。这里直接挂子路由
+    // （inbox_routes::router / events_routes::router / scan_routes::router），
+    // 并在每个请求前重新毒化，确保是 handler 自身触发的 clear_poison。
+    use lvyou_smsweb_rust::{events_routes, inbox_routes, scan_routes};
+
     let state = make_state();
-    let app = build_app(state.clone());
-
-    // 先登录拿 cookie，后续用 cookie 调路由（auth_middleware 也走 Db::lock）
-    let (status, headers, raw) = send(
-        &app,
-        req(
-            Method::POST,
-            "/api/login",
-            Some(format!(r#"{{"username":"admin","password":"{UI_PASS}"}}"#)),
-            None,
-            None,
+    let apps: Vec<(&str, Router)> = vec![
+        (
+            "/api/inbox?page=1",
+            inbox_routes::router().with_state(state.clone()),
         ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "login body={raw}");
-    let cookie = headers
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find(|v| v.starts_with("board_mgr_auth="))
-        .expect("auth cookie")
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+        (
+            "/api/events?page=1",
+            events_routes::router().with_state(state.clone()),
+        ),
+        (
+            "/api/numbers?page=1",
+            scan_routes::router().with_state(state.clone()),
+        ),
+    ];
 
-    // 毒化：持锁 panic
-    let st = state.clone();
-    let _ = std::thread::spawn(move || {
-        let _g = st.db.lock_conn();
-        panic!("poison for route-level recovery test");
-    })
-    .join();
-    assert!(state.db.0.is_poisoned(), "mutex should be poisoned");
+    for (uri, app) in apps {
+        // 每次请求前重新毒化
+        let st = state.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = st.db.lock_conn();
+            panic!("poison for route-level recovery test");
+        })
+        .join();
+        assert!(state.db.0.is_poisoned(), "mutex should be poisoned before {uri}");
 
-    // 毒化后直接走各模块路由（原实现会 500）
-    for uri in ["/api/inbox?page=1", "/api/events?page=1", "/api/numbers?page=1"] {
-        let (st_code, _, body) = send(&app, req(Method::GET, uri, None, Some(&cookie), None)).await;
-        assert_eq!(st_code, StatusCode::OK, "{uri} after poison body={body}");
+        let (code, _, body) = send(&app, req(Method::GET, uri, None, None, None)).await;
+        assert_eq!(code, StatusCode::OK, "{uri} after poison body={body}");
+        assert!(!state.db.0.is_poisoned(), "{uri} 恢复后应已清除毒化标志");
     }
-    assert!(!state.db.0.is_poisoned(), "路由恢复后应已清除毒化标志");
 }
