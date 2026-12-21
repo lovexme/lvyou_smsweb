@@ -1,76 +1,69 @@
 <template>
-  <header class="header">
+  <header class="header app-header">
     <div class="header-left">
-      <div class="logo" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="currentColor">
-          <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z" />
-          <path d="M12 6a2 2 0 100 4 2 2 0 000-4zm-4 8a4 4 0 118 0v1H8v-1z" />
-        </svg>
-      </div>
-      <div class="header-title">
-        <h1>控制台</h1>
-        <p>管理中心</p>
-      </div>
+      <img class="logo" src="../assets/lvyou.svg" width="40" height="40" alt="" />
+      <h1>绿邮<span>控制台</span></h1>
     </div>
-    <!-- v1.2 D 路：全站导航。收件箱未读角标调 /api/inbox?page_size=1
-         取 unread_count，失败静默（不弹提示、不显示假角标）。 -->
     <nav class="header-nav" aria-label="主导航">
-      <router-link class="header-nav-link" to="/dashboard">设备</router-link>
-      <router-link class="header-nav-link" to="/numbers">号码</router-link>
-      <router-link class="header-nav-link" to="/inbox">
-        收件箱
-        <span v-if="unreadBadge" class="nav-badge" :aria-label="`未读 ${unreadCount} 条`">{{ unreadBadge }}</span>
+      <router-link
+        v-for="item in navigation" :key="item.to" :to="item.to" class="header-nav-link"
+        :aria-label="item.icon === 'inbox' && unreadBadge ? '收件箱，未读 ' + unreadCount + ' 条' : item.label"
+      >
+        <AppIcon :name="item.icon" />
+        <span>{{ item.label }}</span>
+        <span v-if="item.icon === 'inbox' && unreadBadge" class="nav-badge" aria-hidden="true">{{ unreadBadge }}</span>
       </router-link>
-      <router-link class="header-nav-link" to="/events">事件中心</router-link>
-      <router-link class="header-nav-link" to="/push-setup">推送接入</router-link>
-      <router-link class="header-nav-link" to="/operations">运维</router-link>
     </nav>
     <div class="header-right">
-      <span v-if="scanning && scanStatus" class="scan-progress" aria-live="polite">
-        {{ scanStatus.status === 'saving' ? '正在保存' : '扫描中' }} {{ scanStatus.cidr }}
-        · {{ scanStatus.probed ?? scanStatus.scanned ?? 0 }}/{{ scanStatus.total ?? scanStatus.total_ips ?? 0 }}
-        · 发现 {{ scanStatus.found || 0 }} 台
-      </span>
-      <button
-        type="button"
-        class="header-btn icon-btn"
-        :aria-label="isDark ? '切换到浅色模式' : '切换到深色模式'"
-        :title="isDark ? '切换到浅色模式' : '切换到深色模式'"
-        @click="emit('toggle-theme')"
-      >
-        <svg v-if="isDark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true">
-          <circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>
-        </svg>
-        <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true">
-          <path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/>
-        </svg>
+      <button type="button" class="header-btn icon-btn" :aria-label="themeLabel" :title="themeLabel" @click="emit('toggle-theme')">
+        <AppIcon :name="isDark ? 'sun' : 'moon'" />
       </button>
       <button type="button" class="header-btn icon-btn" aria-label="设置" title="设置" @click="emit('open-settings')">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true">
-          <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-2 2 2 2 0 01-2-2v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83 0 2 2 0 010-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 01-2-2 2 2 0 012-2h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 010-2.83 2 2 0 012.83 0l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 012-2 2 2 0 012 2v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 0 2 2 0 010 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 012 2 2 2 0 01-2 2h-.09a1.65 1.65 0 00-1.51 1z"/>
-        </svg>
+        <AppIcon name="settings" />
       </button>
       <template v-if="showScan">
-        <button v-if="!scanning" type="button" class="header-btn primary" @click="emit('scan')">扫描</button>
-        <button v-else type="button" class="header-btn" :disabled="cancelling || scanStatus?.status !== 'running'" @click="emit('cancel-scan')">
+        <button v-if="!scanning" type="button" class="header-btn scan-btn" @click="emit('scan')">
+          <AppIcon name="scan" :size="18" />扫描
+        </button>
+        <button v-else type="button" class="header-btn scan-btn"
+          :disabled="cancelling || scanStatus?.status !== 'running'" :aria-label="cancelLabel" @click="emit('cancel-scan')">
           <span class="spinner spinner-sm" aria-hidden="true"></span>
-          {{ scanStatus?.status === 'saving' ? '正在保存...' : cancelling ? '取消中...' : '取消扫描' }}
+          {{ cancelLabel }}
         </button>
       </template>
-      <button v-if="showRefresh" type="button" class="header-btn" :disabled="loading" @click="emit('refresh')">
-        {{ loading ? '刷新中...' : '刷新' }}
+      <button v-if="showRefresh" type="button" class="header-btn refresh-btn" :disabled="loading"
+        :aria-label="loading ? '刷新中' : '刷新'" title="刷新" @click="emit('refresh')">
+        <AppIcon name="refresh" :class="{ rotating: loading }" :size="18" />
+        <span class="action-text">{{ loading ? '刷新中' : '刷新' }}</span>
       </button>
-      <button type="button" class="header-btn logout" @click="emit('logout')">退出</button>
+      <button type="button" class="header-btn logout" aria-label="退出" title="退出" @click="emit('logout')">
+        <AppIcon name="exit" :size="18" /><span class="action-text">退出</span>
+      </button>
+    </div>
+    <div v-if="scanning && scanStatus" class="scan-progress" aria-live="polite">
+      {{ scanStatus.status === 'saving' ? '正在保存' : '扫描中' }} {{ scanStatus.cidr }}
+      · {{ scanStatus.probed ?? scanStatus.scanned ?? 0 }}/{{ scanStatus.total ?? scanStatus.total_ips ?? 0 }}
+      · 发现 {{ scanStatus.found || 0 }} 台
     </div>
   </header>
 </template>
 
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import AppIcon from './AppIcon.vue'
 import { startVisiblePoll } from '../utils/inbox54'
 
 import { api } from '../api/client'
 import { registerSessionReset } from '../utils/sessionReset'
+
+const navigation = [
+  { to: '/dashboard', label: '设备', icon: 'devices' },
+  { to: '/numbers', label: '号码', icon: 'numbers' },
+  { to: '/inbox', label: '收件箱', icon: 'inbox' },
+  { to: '/events', label: '事件中心', icon: 'events' },
+  { to: '/push-setup', label: '推送接入', icon: 'push' },
+  { to: '/operations', label: '运维', icon: 'operations' }
+]
 
 const props = defineProps({
   unreadTotal: { type: Number, default: null },
@@ -87,6 +80,10 @@ const props = defineProps({
 
 const emit = defineEmits(['scan', 'cancel-scan', 'refresh', 'logout', 'toggle-theme', 'open-settings'])
 
+const themeLabel = computed(() => props.isDark ? '切换到浅色模式' : '切换到深色模式')
+const cancelLabel = computed(() =>
+  props.scanStatus?.status === 'saving' ? '正在保存' : props.cancelling ? '取消中' : '取消扫描'
+)
 const badgeCount = ref(null)
 const unreadCount = computed(() => props.unreadTotal ?? badgeCount.value)
 const unreadBadge = computed(() => {
@@ -130,16 +127,3 @@ onMounted(() => {
   stopPoll = startVisiblePoll(loadUnread, 30000)
 })
 </script>
-
-<style scoped>
-.scan-progress {
-  align-self: center;
-  font-size: 13px;
-  color: var(--text-muted);
-}
-@media (max-width: 640px) {
-  .header-nav { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); }
-  .header-nav-link { justify-content: center; padding: 8px 2px; min-height: 40px; text-align: center; }
-  .nav-badge { margin-left: 2px; }
-}
-</style>

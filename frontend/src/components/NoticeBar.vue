@@ -38,14 +38,22 @@ function close() {
 <style scoped>
 .notice-bar-root {
   position: fixed;
-  top: 16px;
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
   left: 50%;
   transform: translateX(-50%);
   z-index: 2000;
   width: max-content;
   max-width: min(92vw, 640px);
+  max-height: 45vh;
+  overflow: auto;
   margin-bottom: 0;
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border-left: 4px solid var(--primary);
   box-shadow: var(--shadow-lg);
   gap: 16px;
 }
+.notice-bar-root.notice-ok { border-left-color: var(--success); }
+.notice-bar-root.notice-err { border-left-color: var(--danger); }
+.notice-bar-root.notice-warn { border-left-color: var(--warning); }
 </style>

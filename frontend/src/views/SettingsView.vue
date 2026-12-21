@@ -3,16 +3,14 @@
     <header class="header">
       <div class="header-left">
         <button type="button" class="back-btn" aria-label="返回设备列表" @click="router.push('/dashboard')" title="返回">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
-            <polyline points="15 18 9 12 15 6"/>
-          </svg>
+          <AppIcon name="back" />
         </button>
         <div class="header-title">
           <h1>系统设置</h1>
         </div>
       </div>
       <div class="header-right">
-        <button type="button" class="header-btn logout" @click="handleLogout">退出</button>
+        <button type="button" class="header-btn logout" @click="handleLogout"><AppIcon name="exit" :size="18" />退出</button>
       </div>
     </header>
 
@@ -170,6 +168,7 @@
 </template>
 
 <script setup>
+import AppIcon from '../components/AppIcon.vue'
 import { onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores'

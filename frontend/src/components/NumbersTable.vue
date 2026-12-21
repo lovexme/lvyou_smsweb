@@ -1,4 +1,5 @@
 <script setup>
+import AppIcon from './AppIcon.vue'
 import { storeToRefs } from 'pinia'
 
 import { useDevicesStore } from '../stores'
@@ -12,7 +13,7 @@ const { filteredNumbers } = storeToRefs(devicesStore)
   <div class="numbers-table">
     <div v-if="filteredNumbers.length === 0" class="empty-state compact">
       <div class="empty-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V6c0-1.11-.89-2-2-2zm0 14H4v-6h16v6zm0-10H4V6h16v2z"/></svg>
+        <AppIcon name="numbers" />
       </div>
       <p>暂无号码数据</p>
     </div>

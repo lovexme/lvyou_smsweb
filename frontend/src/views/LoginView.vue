@@ -1,13 +1,8 @@
 <template>
   <div class="login-container">
     <div class="login-box">
-      <div class="login-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="currentColor">
-          <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z" />
-          <path d="M12 6a2 2 0 100 4 2 2 0 000-4zm-4 8a4 4 0 118 0v1H8v-1z" />
-        </svg>
-      </div>
-      <h1 class="login-title">控制台</h1>
+      <img class="login-icon" src="../assets/lvyou.svg" alt="" width="64" height="64" />
+      <h1 class="login-title">绿邮控制台</h1>
       <p class="login-subtitle">请输入用户名和密码登录系统</p>
       <!-- F6：网络错误时会话状态未知（未销毁），提供重新检测 -->
       <div v-if="sessionUnknown" class="login-offline" role="status">

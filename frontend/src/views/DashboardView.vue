@@ -567,7 +567,6 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.dashboard { padding: 24px; max-width: 1440px; margin: 0 auto; }
 .device-status-stale { margin: 0 0 12px; font-size: .9rem; }
 .slot-restart-group {
   display: inline-flex;
