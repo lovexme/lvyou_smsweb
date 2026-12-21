@@ -180,5 +180,6 @@ onMounted(load)
 .probe-form .probe-warning { color: var(--text-secondary); font-weight: 500; }
 .probe-card > .btn-cancel { justify-self: start; }
 .probe-summary { border-top: 1px solid var(--border); padding-top: 12px; }
-.probe-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.probe-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+.probe-form .btn-confirm { padding: 11px 18px; }
 </style>
