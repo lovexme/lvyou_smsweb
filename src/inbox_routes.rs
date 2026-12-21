@@ -109,11 +109,7 @@ pub fn router() -> Router<Arc<AppState>> {
 // ---------- 建表兜底（冻结字段；A 路已建则 no-op） ----------
 
 pub fn ensure_tables(state: &AppState) -> Result<(), String> {
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     ensure_tables_conn(&conn)
 }
 
@@ -211,11 +207,7 @@ pub fn record_sent(
 ) -> Result<(), String> {
     ensure_tables(state)?;
     let now = now_ts();
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     let written = conn.execute(
         "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts,instance_id,dev_id_text)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,
@@ -919,7 +911,7 @@ fn replay_receipts(
 
 pub fn apply_sms_push_input(state: &AppState, input: &SmsPushInput) -> Result<(), String> {
     ensure_tables(state)?;
-    let conn = state.db.0.lock().map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     apply_sms_push_input_conn(&tx, input)?;
     tx.commit().map_err(|e| e.to_string())
@@ -1134,11 +1126,7 @@ pub fn cleanup_read_inbox(state: &AppState, days: i64) -> Result<usize, String> 
     ensure_tables(state)?;
     let now = now_ts();
     let cutoff = now - days.saturating_mul(86_400);
-    let mut db = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let mut db = state.db.lock_conn();
     let conn = db.transaction().map_err(|e| e.to_string())?;
     let deleted = crate::db::Db::expire_read(&conn, cutoff, now).map_err(|e| e.to_string())?;
     conn.execute(
@@ -1243,7 +1231,7 @@ async fn list_inbox(
     };
     let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
 
-    let conn = state.db.0.lock().map_err(|_| internal())?;
+    let conn = state.db.lock_conn();
     let total: i64 = conn
         .query_row(
             &format!("SELECT COUNT(*) FROM sms_inbox {where_sql}"),
@@ -1318,9 +1306,7 @@ async fn list_inbox(
 }
 
 fn unread_count_now(state: &AppState, device_id: Option<i64>) -> i64 {
-    let Ok(conn) = state.db.0.lock() else {
-        return 0;
-    };
+    let conn = state.db.lock_conn();
     match device_id {
         Some(d) => conn.query_row(
             "SELECT COUNT(*) FROM sms_inbox WHERE is_read=0 AND device_id=?1
@@ -1339,7 +1325,7 @@ fn unread_count_now(state: &AppState, device_id: Option<i64>) -> i64 {
 async fn mark_read(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult<Response> {
     ensure_tables(&state).map_err(|_| internal())?;
     let updated = {
-        let conn = state.db.0.lock().map_err(|_| internal())?;
+        let conn = state.db.lock_conn();
         conn.execute(
             "UPDATE sms_inbox SET is_read=1 WHERE id=?1",
             rusqlite::params![id],
@@ -1373,7 +1359,7 @@ async fn mark_all_read(State(state): State<Arc<AppState>>, body: Bytes) -> ApiRe
         }
     };
     let updated = {
-        let conn = state.db.0.lock().map_err(|_| internal())?;
+        let conn = state.db.lock_conn();
         match device_id {
             Some(d) => conn.execute(
                 "UPDATE sms_inbox SET is_read=1 WHERE is_read=0 AND device_id=?1
@@ -1456,7 +1442,7 @@ async fn list_sent(
     };
     let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
 
-    let conn = state.db.0.lock().map_err(|_| internal())?;
+    let conn = state.db.lock_conn();
     let total: i64 = conn
         .query_row(
             &format!("SELECT COUNT(*) FROM {SENT_VIEW} {where_sql}"),

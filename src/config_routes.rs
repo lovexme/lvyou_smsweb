@@ -36,6 +36,13 @@
 //! 8. 设备 HTTP 200 但应答 JSON 明确 success=false / code!=0 时判失败
 //!    （修 F-02 只看 200）；应答为空/非 JSON 仍按原版以 200 为准
 //!    （saveForwardConfig/updateProf 成功应答形态未真机验证，不猜）。
+//! 9. 批量正则写入（Transform::Regex）写前校验主 JSON 内所有敏感配置
+//!    （与 redact_json_value 同口径：is_config_secret_key 标量整值比较、
+//!    Object/Array 递归比较子项、is_config_url_key 字符串仅比较预览不可见的
+//!    userinfo/敏感 query/redact_sensitive_text 片段）未发生变化：因预览对
+//!    脱敏文本执行变换，若正则命中已打码的敏感值（预览中不可见），写前直接
+//!    拦截拒绝，不落快照、不下发设备；可见部分（如 URL 域名/路径、嵌套对象里的
+//!    非敏感字段）变更正常放行；预设（Transform::Preset）仅改模板段，不走此校验。
 //!
 //! v5.2.1 A路：配置预览逐台绑身份（instance/dev_id/mac/ip）整批
 //! 核对 409 零写入（P0-1）；增强转发强制 preview_id、普通转发
@@ -235,11 +242,7 @@ fn device_write_lock(device_id: i64) -> Arc<tokio::sync::Mutex<()>> {
 // ---------- 模块内建表（幂等） ----------
 
 fn ensure_tables(state: &AppState) -> ApiResult<()> {
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| ApiError::internal("服务器内部错误"))?;
+    let conn = state.db.lock_conn();
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS config_previews (
              preview_id TEXT PRIMARY KEY,
@@ -423,10 +426,14 @@ fn redact_config(text: &str) -> String {
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
+        // 禁止降级为 reqwest::Client::new()（会重新启用重定向并继承环境代理，破坏 SSRF 边界）；
+        // 构造失败时直接 fail-fast 报错。
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(3))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .expect("构造 HTTP 客户端失败")
     })
 }
 
@@ -476,7 +483,7 @@ async fn send_once(
     if let Some(a) = auth {
         req = req.header(reqwest::header::AUTHORIZATION, a);
     }
-    let resp = req.send().await.map_err(|e| {
+    let mut resp = req.send().await.map_err(|e| {
         if e.is_timeout() {
             DevError::new("设备响应超时")
         } else if e.is_connect() {
@@ -492,12 +499,23 @@ async fn send_once(
         .iter()
         .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
         .collect();
-    let bytes = resp
-        .bytes()
+    // 流式有界读（上限 2MiB）：先判 Content-Length，再逐块累加，超限立即中断不继续读。
+    const MAX_RESP_BYTES: usize = 2 * 1024 * 1024;
+    if let Some(len) = resp.content_length() {
+        if len > MAX_RESP_BYTES as u64 {
+            return Err(DevError::new("设备应答过大"));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|_| DevError::new("设备通信失败，结果未知"))?;
-    if bytes.len() > 2 * 1024 * 1024 {
-        return Err(DevError::new("设备应答过大"));
+        .map_err(|_| DevError::new("设备通信失败，结果未知"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESP_BYTES {
+            return Err(DevError::new("设备应答过大"));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     Ok((
         status,
@@ -676,6 +694,328 @@ fn validate_config_content(original: &str, replaced: &str) -> Option<&'static st
         }
     }
     None
+}
+
+const TEXT_SENSITIVE_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "api_key",
+    "apikey",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "auth",
+    "sign",
+    "pwd",
+    "key",
+];
+
+fn is_text_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_text_value_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'&' | b' '
+            | b'\t'
+            | b'\r'
+            | b'\n'
+            | b'"'
+            | b'\''
+            | b'<'
+            | b'>'
+            | b','
+            | b';'
+            | b'}'
+            | b']'
+            | b')'
+    )
+}
+
+/// 抽取 `redact_sensitive_text` 会打码的敏感片段（与 devices::redact_sensitive_text 同口径）。
+fn extract_redacted_text_fragments(input: &str) -> Vec<(String, String)> {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut fragments = Vec::new();
+    let mut i = 0usize;
+    while i < input.len() {
+        // Bearer <token>
+        if lb[i..].starts_with(b"bearer ") && (i == 0 || !is_text_word_byte(lb[i - 1])) {
+            let mut j = i + "bearer ".len();
+            while j < input.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            let start = j;
+            while j < input.len() && !is_text_value_delim(bytes[j]) {
+                j += 1;
+            }
+            if j > start {
+                fragments.push(("bearer".to_string(), input[start..j].to_string()));
+                i = j;
+                continue;
+            }
+        }
+        // 敏感键名 + (=|:) + 值
+        let mut matched = false;
+        if i == 0 || !is_text_word_byte(lb[i - 1]) {
+            for &key in TEXT_SENSITIVE_KEYS {
+                if !lb[i..].starts_with(key.as_bytes()) {
+                    continue;
+                }
+                let mut k = i + key.len();
+                while k < input.len() && matches!(bytes[k], b'"' | b'\'' | b' ' | b'\t') {
+                    k += 1;
+                }
+                if k >= input.len() || !matches!(bytes[k], b'=' | b':') {
+                    continue;
+                }
+                k += 1;
+                while k < input.len() && matches!(bytes[k], b' ' | b'\t') {
+                    k += 1;
+                }
+                let quote = if k < input.len() && matches!(bytes[k], b'"' | b'\'') {
+                    let q = bytes[k];
+                    k += 1;
+                    Some(q)
+                } else {
+                    None
+                };
+                let start = k;
+                while k < input.len() {
+                    let b = bytes[k];
+                    if Some(b) == quote || is_text_value_delim(b) {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k == start {
+                    continue;
+                }
+                fragments.push((key.to_string(), input[start..k].to_string()));
+                i = k;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        let ch_len = input[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += ch_len;
+    }
+    fragments
+}
+
+#[derive(PartialEq, Eq)]
+struct UrlSensitiveParts {
+    userinfo: Option<String>,
+    secret_query_params: Vec<(String, String)>,
+    redacted_text_fragments: Vec<(String, String)>,
+}
+
+/// 抽取 URL 中在 `redact_url_value` 里会被打码（预览不可见）的敏感片段：
+/// 1) userinfo（scheme:// 到第一个 / ? # 之间最后一个 @ 之前的部分）；
+/// 2) query 里被 `is_config_secret_key` 命中的非空参数（键+值）；
+/// 3) `redact_sensitive_text` 会打码的片段（Bearer / 敏感键值）。
+fn extract_url_sensitive_parts(s: &str) -> UrlSensitiveParts {
+    let userinfo = s.find("://").and_then(|scheme_pos| {
+        let auth_start = scheme_pos + 3;
+        let rest = &s[auth_start..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        rest[..auth_end]
+            .rfind('@')
+            .map(|at_rel| rest[..at_rel].to_string())
+    });
+    let secret_query_params = match s.find('?') {
+        Some(q_pos) => {
+            let after_q = &s[q_pos + 1..];
+            let query = match after_q.find('#') {
+                Some(f) => &after_q[..f],
+                None => after_q,
+            };
+            query
+                .split('&')
+                .filter_map(|pair| match pair.split_once('=') {
+                    Some((k, v)) if !v.is_empty() && is_config_secret_key(k) => {
+                        Some((k.to_string(), v.to_string()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let redacted_text_fragments = extract_redacted_text_fragments(s);
+    UrlSensitiveParts {
+        userinfo,
+        secret_query_params,
+        redacted_text_fragments,
+    }
+}
+
+fn url_has_sensitive_parts(s: &str) -> bool {
+    let parts = extract_url_sensitive_parts(s);
+    parts.userinfo.is_some()
+        || !parts.secret_query_params.is_empty()
+        || !parts.redacted_text_fragments.is_empty()
+}
+
+fn url_sensitive_parts_changed(orig: &str, repl: &str) -> bool {
+    extract_url_sensitive_parts(orig) != extract_url_sensitive_parts(repl)
+}
+
+fn entry_has_sensitive_value(k: &str, val: &Value) -> bool {
+    if is_config_secret_key(k) && !val.is_object() && !val.is_array() {
+        return true;
+    }
+    if is_config_url_key(k) {
+        return match val {
+            Value::String(s) => url_has_sensitive_parts(s),
+            Value::Object(_) | Value::Array(_) => contains_sensitive_key(val),
+            _ => true,
+        };
+    }
+    contains_sensitive_key(val)
+}
+
+fn contains_sensitive_key(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => map.iter().any(|(k, val)| entry_has_sensitive_value(k, val)),
+        Value::Array(items) => items.iter().any(contains_sensitive_key),
+        // 普通字符串也可能被 redact_json_value 里的 redact_sensitive_text 打码
+        // （如 "Authorization: Bearer xxx" / "token=xxx"），必须计入
+        Value::String(s) => !extract_redacted_text_fragments(s).is_empty(),
+        _ => false,
+    }
+}
+
+/// 递归比较两个 JSON 值内所有预览不可见的敏感配置是否发生变化（与 `redact_json_value` 同口径）：
+/// - `is_config_secret_key` 且为标量（非 Object/Array）：整值比较；
+/// - `is_config_secret_key` 且为 Object/Array：递归比较子项（不误杀可见非敏感子字段）；
+/// - `is_config_url_key` 且为字符串：仅比较 URL 内不可见敏感片段（userinfo / 敏感 query 参数 /
+///   `redact_sensitive_text` 命中片段），可见域名/路径变更放行；
+/// - `is_config_url_key` 且为非字符串：Object/Array 递归，其余标量保守整值比较。
+fn sensitive_values_changed(orig: &Value, repl: &Value) -> bool {
+    match (orig, repl) {
+        (Value::Object(o_map), Value::Object(r_map)) => {
+            for (k, o_val) in o_map {
+                if is_config_secret_key(k) && !o_val.is_object() && !o_val.is_array() {
+                    if r_map.get(k.as_str()) != Some(o_val) {
+                        return true;
+                    }
+                } else if is_config_url_key(k) {
+                    match o_val {
+                        Value::String(o_s) => match r_map.get(k.as_str()) {
+                            Some(Value::String(r_s)) => {
+                                if url_sensitive_parts_changed(o_s, r_s) {
+                                    return true;
+                                }
+                            }
+                            Some(r_val) => {
+                                if url_has_sensitive_parts(o_s)
+                                    || entry_has_sensitive_value(k, r_val)
+                                {
+                                    return true;
+                                }
+                            }
+                            None => {
+                                if url_has_sensitive_parts(o_s) {
+                                    return true;
+                                }
+                            }
+                        },
+                        Value::Object(_) | Value::Array(_) => match r_map.get(k.as_str()) {
+                            Some(r_val) => {
+                                if (!r_val.is_object()
+                                    && !r_val.is_array()
+                                    && entry_has_sensitive_value(k, r_val))
+                                    || sensitive_values_changed(o_val, r_val)
+                                {
+                                    return true;
+                                }
+                            }
+                            None => {
+                                if contains_sensitive_key(o_val) {
+                                    return true;
+                                }
+                            }
+                        },
+                        _ => {
+                            if r_map.get(k.as_str()) != Some(o_val) {
+                                return true;
+                            }
+                        }
+                    }
+                } else {
+                    match r_map.get(k.as_str()) {
+                        Some(r_val) => {
+                            if (is_config_secret_key(k)
+                                && !r_val.is_object()
+                                && !r_val.is_array())
+                                || sensitive_values_changed(o_val, r_val)
+                            {
+                                return true;
+                            }
+                        }
+                        None => {
+                            if contains_sensitive_key(o_val) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, r_val) in r_map {
+                if !o_map.contains_key(k.as_str()) && entry_has_sensitive_value(k, r_val) {
+                    return true;
+                }
+            }
+            false
+        }
+        (Value::Array(o_arr), Value::Array(r_arr)) => {
+            if o_arr.len() != r_arr.len() {
+                return o_arr.iter().any(contains_sensitive_key)
+                    || r_arr.iter().any(contains_sensitive_key);
+            }
+            o_arr
+                .iter()
+                .zip(r_arr.iter())
+                .any(|(o_val, r_val)| sensitive_values_changed(o_val, r_val))
+        }
+        // 普通字符串（非敏感键名）：比较 redact_sensitive_text 会打码的片段是否变化
+        (Value::String(o_s), Value::String(r_s)) => {
+            extract_redacted_text_fragments(o_s) != extract_redacted_text_fragments(r_s)
+        }
+        _ => contains_sensitive_key(orig) || contains_sensitive_key(repl),
+    }
+}
+
+/// 写前敏感值变更校验：检测 Transform::Regex 对原文执行替换后是否改动了
+/// 主 JSON 中任一敏感键的值（预览中被打码不可见，防止「所见非所写」）。
+fn sensitive_config_changed(original: &str, replaced: &str) -> bool {
+    let main_changed = match (config_main_json(original), config_main_json(replaced)) {
+        (Some(o_main), Some(r_main)) => {
+            sensitive_values_changed(&Value::Object(o_main), &Value::Object(r_main))
+        }
+        (Some(_), None) => true,
+        (None, Some(r_main)) => contains_sensitive_key(&Value::Object(r_main)),
+        (None, None) => false,
+    };
+    if main_changed {
+        return true;
+    }
+    // 分隔符后的模板段在预览里同样被 redact_sensitive_text 打码，写前也要比对
+    // 被打码片段是否变化（如模板里带 Bearer/token= 时正则不得静默改掉）。
+    let tail = |t: &str| -> String {
+        t.split_once(SEPARATOR)
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_default()
+    };
+    extract_redacted_text_fragments(&tail(original))
+        != extract_redacted_text_fragments(&tail(replaced))
 }
 
 /// 预设 clean_message_templates 模板全文，逐字复制原版
@@ -1021,11 +1361,7 @@ fn store_preview(
         Transform::Preset { preset } => ("", "", "", preset.as_str()),
     };
     let now = now_ts();
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| ApiError::internal("服务器内部错误"))?;
+    let conn = state.db.lock_conn();
     conn.execute(
         "INSERT INTO config_previews(preview_id,created_ts,expires_ts,kind,device_ids,\
          pattern,replacement,flags,preset,binding_hash,items,consumed) \
@@ -1066,11 +1402,7 @@ fn consume_preview(
     ensure_tables(state)?;
     let conflict = |msg: &str| ApiError::new(StatusCode::CONFLICT, msg.to_string());
     let row = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         conn.query_row(
             "SELECT expires_ts,kind,device_ids,pattern,replacement,flags,preset,items,consumed \
              FROM config_previews WHERE preview_id=?1",
@@ -1148,11 +1480,7 @@ fn consume_preview(
     // 单条带未消费+未过期条件的 UPDATE 原子抢占，查受影响行数——
     // 并发消费同一预览只有一个成功（单胜者）。
     let claimed = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         conn.execute(
             "UPDATE config_previews SET consumed=1 \
              WHERE preview_id=?1 AND consumed=0 AND expires_ts>=?2",
@@ -1439,7 +1767,7 @@ fn insert_snapshot(
     original: &str,
     replaced_hash: &str,
 ) -> Result<i64, String> {
-    let conn = state.db.0.lock().map_err(|_| "db lock".to_string())?;
+    let conn = state.db.lock_conn();
     conn.execute(
         "INSERT INTO config_snapshots(ts,preview_id,device_id,ip,original_config,\
          original_hash,replaced_hash,status,binding) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -1460,7 +1788,7 @@ fn insert_snapshot(
 }
 
 fn set_snapshot_status(state: &AppState, snapshot_id: i64, status: &str) {
-    if let Ok(conn) = state.db.0.lock() {
+    { let conn = state.db.lock_conn();
         let _ = conn.execute(
             "UPDATE config_snapshots SET status=?1 WHERE id=?2",
             rusqlite::params![status, snapshot_id],
@@ -1578,6 +1906,18 @@ async fn write_one(
     if let Some(msg) = validate_config_content(&original, &replaced) {
         let mut v = base(false);
         v["error"] = json!(msg);
+        v["changed"] = json!(false);
+        return v;
+    }
+    // 预览对脱敏文本执行正则，写路径对原文执行正则；若正则命中已打码的
+    // 敏感键（值发生变化但预览中不可见），写前直接拒绝，不落快照、不下发。
+    if matches!(transform, Transform::Regex { .. })
+        && sensitive_config_changed(&original, &replaced)
+    {
+        let mut v = base(false);
+        v["error"] = json!(
+            "正则命中已打码的敏感配置（预览中不可见），已阻止写入；如需改密钥请逐台手动编辑"
+        );
         v["changed"] = json!(false);
         return v;
     }
@@ -2239,11 +2579,7 @@ async fn enhanced_forward_preview(
     let now = now_ts();
     let expires = now + PREVIEW_TTL_SECS;
     {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         conn.execute(
             "INSERT INTO enhanced_forward_previews(preview_id,created_ts,expires_ts,\
              method,device_ids,identities,payload_hash,consumed) \
@@ -2292,11 +2628,7 @@ fn consume_enhanced_forward_preview(
     ensure_tables(state)?;
     let conflict = |msg: &str| ApiError::new(StatusCode::CONFLICT, msg.to_string());
     let row = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         conn.query_row(
             "SELECT expires_ts,method,device_ids,identities,payload_hash,consumed \
              FROM enhanced_forward_previews WHERE preview_id=?1",
@@ -2345,11 +2677,7 @@ fn consume_enhanced_forward_preview(
     }
     // 原子消费：并发只有一个抢占成功
     let claimed = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         conn.execute(
             "UPDATE enhanced_forward_previews SET consumed=1 \
              WHERE preview_id=?1 AND consumed=0 AND expires_ts>=?2",
@@ -2700,7 +3028,7 @@ async fn backup_list(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResu
     let dev = backup_device(&state, id)?;
     let binding = snapshot_binding(&dev);
     let err = |_| ApiError::internal("读取配置版本失败");
-    let conn = state.db.0.lock().map_err(|_| ApiError::internal("数据库不可用"))?;
+    let conn = state.db.lock_conn();
     let mut stmt = conn.prepare(
         "SELECT id,ts,status,binding,CASE WHEN preview_id='manual' THEN 'manual'
          WHEN preview_id LIKE 'restore:%' THEN 'restore' ELSE 'write' END
@@ -2788,7 +3116,7 @@ async fn backup_action(
     let _guard = lock.lock().await;
     let dev = backup_device(&state,id)?;
     let (target,hash,binding): (String,String,String) = {
-        let conn = state.db.0.lock().map_err(|_| ApiError::internal("数据库不可用"))?;
+        let conn = state.db.lock_conn();
         conn.query_row("SELECT original_config,original_hash,binding FROM config_snapshots
             WHERE id=?1 AND device_id=?2", [sid,id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
             .map_err(|_| ApiError::not_found("找不到该设备的配置版本"))?

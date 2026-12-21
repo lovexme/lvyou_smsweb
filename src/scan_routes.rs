@@ -179,11 +179,7 @@ fn escape_like(q: &str) -> String {
 }
 
 fn db_lock(state: &AppState) -> ApiResult<MutexGuard<'_, rusqlite::Connection>> {
-    state
-        .db
-        .0
-        .lock()
-        .map_err(|_| ApiError::internal("服务器内部错误"))
+    Ok(state.db.lock_conn())
 }
 
 fn has_control(s: &str) -> bool {
@@ -459,9 +455,7 @@ fn get_job(state: &AppState, scan_id: &str) -> ApiResult<Option<ScanJob>> {
 
 /// worker 持久化任务快照（不触碰 cancel_requested 列）。
 fn persist_job(state: &AppState, job: &ScanJob) {
-    let Ok(conn) = state.db.0.lock() else {
-        return;
-    };
+    let conn = state.db.lock_conn();
     if ensure_scan_table(&conn).is_err() {
         return;
     }
@@ -818,11 +812,7 @@ fn peek_candidate_ids(
 ) -> Result<Vec<i64>, String> {
     let ip_s = found.ip.to_string();
     let arp_mac = arp.get(&ip_s).cloned();
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     let mut existing: Option<ExistingDevice> = None;
     if let Some(dev_id) = &found.dev_id {
         existing = find_existing(&conn, "devId=?1", dev_id)?;
@@ -865,11 +855,7 @@ fn save_found_locked(
     let arp_mac = arp.get(&ip_s).cloned();
     let mut clear_token_target: Option<crate::ctrl::DeviceTarget> = None;
     let result = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+        let conn = state.db.lock_conn();
         // 匹配顺序对齐原版 upsert：devId -> mac -> ip
         let mut existing: Option<ExistingDevice> = None;
         if let Some(dev_id) = &found.dev_id {
@@ -1193,7 +1179,7 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
         let finished_poll = finished.clone();
         let handle = tokio::spawn(async move {
             while !finished_poll.load(Ordering::SeqCst) {
-                if let Ok(conn) = state.db.0.lock() {
+                { let conn = state.db.lock_conn();
                     let _ = ensure_scan_table(&conn);
                     match conn
                         .query_row(
@@ -1292,7 +1278,7 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
     // Serialize the last possible cancellation with entering the save phase.
     // An accepted request must count even if the polling watcher hasn't seen it.
     let boundary = (|| -> rusqlite::Result<Option<bool>> {
-        let conn = state.db.0.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let conn = state.db.lock_conn();
         begin_saving(&conn, &job.scan_id)
     })();
     finished.store(true, Ordering::SeqCst);
@@ -1779,7 +1765,7 @@ async fn numbers(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<Resp
             |r| r.get(0),
         )
         .map_err(|_| ApiError::internal("服务器内部错误"))?;
-    let offset = (page - 1) * page_size;
+    let offset = (page - 1).saturating_mul(page_size);
     let mut stmt = conn
         .prepare(&format!(
             "{NUMS_CTE} SELECT deviceId,deviceName,ip,grp,number,operator,slot,alias, \

@@ -72,7 +72,7 @@
 //!   新发送先持久化台账，失败不下发。下发后的更新异常标记 finalize_failed。
 
 use crate::ctrl::{
-    digest_authorization, parse_digest_challenge, pct_encode, CallStatus, CtrlError,
+    digest_authorization, parse_digest_challenge, pct_encode, read_body, CallStatus, CtrlError,
 };
 use crate::device_routes::wifi_store_ssids;
 // v1.2 B 路：短信发送结果落 sms_sent（状态机见 inbox_routes 模块头）。
@@ -123,7 +123,6 @@ const SMS_AUTO_DEDUP_WINDOW_SECS: i64 = 5;
 const SMS_PENDING_LEASE_MIN_SECS: i64 = 120;
 /// WiFi preview 确认集有效期（秒）。
 const WIFI_PREVIEW_TTL_SECS: i64 = 600;
-const MAX_BODY: usize = 2 * 1024 * 1024;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -313,11 +312,7 @@ fn sha256_hex(data: &str) -> String {
 // ---------- 模块内幂等建表（不改 db.rs） ----------
 
 fn ensure_tables(state: &AppState) -> Result<(), String> {
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS comm_sms_requests (
              request_key TEXT PRIMARY KEY,
@@ -374,11 +369,7 @@ fn ensure_tables(state: &AppState) -> Result<(), String> {
 }
 
 fn db_exec(state: &AppState, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<usize, String> {
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     conn.execute(sql, params).map_err(|e| e.to_string())
 }
 
@@ -398,9 +389,7 @@ struct DeviceIdentity {
 }
 
 fn read_instance_id(state: &AppState, id: i64) -> String {
-    let Ok(conn) = state.db.0.lock() else {
-        return String::new();
-    };
+    let conn = state.db.lock_conn();
     // 列不存在（A 路未落地）时 query 报错 -> 空串，仅靠硬件标识核对。
     conn.query_row(
         "SELECT COALESCE(instance_id,'') FROM devices WHERE id=?1",
@@ -493,11 +482,14 @@ fn verify_identities(state: &AppState, stored: &[DeviceIdentity]) -> Result<(), 
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
+        // 禁止降级为 reqwest::Client::new()（会重新启用重定向并继承环境代理，破坏 SSRF/凭据边界）；
+        // 构造失败时直接 fail-fast 报错，与 ctrl::CtrlClient::new 保持一致。
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .connect_timeout(Duration::from_secs(3))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .expect("构造 HTTP 客户端失败")
     })
 }
 
@@ -542,17 +534,8 @@ async fn digest_req(
         })?;
         let status = resp.status().as_u16();
         if status != 401 {
-            let bytes = resp.bytes().await.map_err(|e| {
-                if e.is_timeout() {
-                    CtrlError::Timeout
-                } else {
-                    CtrlError::UnknownOutcome("读取设备应答失败".into())
-                }
-            })?;
-            if bytes.len() > MAX_BODY {
-                return Err(CtrlError::Malformed("设备应答体超上限".into()));
-            }
-            return Ok((status, String::from_utf8_lossy(&bytes).into_owned()));
+            let text = read_body(resp).await?;
+            return Ok((status, text));
         }
         let headers: Vec<String> = resp
             .headers()
@@ -560,7 +543,8 @@ async fn digest_req(
             .iter()
             .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
             .collect();
-        let _ = resp.bytes().await;
+        // 401 应答体同样走流式有界读取，丢弃内容但受 2MiB 上限保护，防恶意大包 OOM
+        let _ = read_body(resp).await;
         let challenge = headers
             .iter()
             .find_map(|h| parse_digest_challenge(h))
@@ -843,11 +827,7 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
     // 无请求号路径同样先查同指纹的处理中/已处理记录（含带请求号的记录）。
     let now = now_ts();
     let lease = sms_pending_lease_secs(state);
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     // 租约过期 pending -> unknown（保留行作恢复依据与审计痕迹；
     // 响应体写明 unknown 语义，恢复重发时以新结果覆盖同 key 行）。
     let swept = conn
@@ -1150,9 +1130,7 @@ fn sms_sent_insert_dispatched(
 /// 状态推进到 sent/delivered/failed，本更新不回退（推送证据更强）。
 fn sms_sent_finish(state: &AppState, request_key: &str, status: &str, detail: &str) -> bool {
     // 推送回执优先。只有核实记录已被推进，才允许 UPDATE 命中 0 行。
-    let Ok(conn) = state.db.0.lock() else {
-        return false;
-    };
+    let conn = state.db.lock_conn();
     match conn.execute(
         "UPDATE sms_sent SET status=?2, detail=?3, updated_ts=?4
          WHERE request_key=?1 AND status IN ('dispatched','unknown')",
@@ -1315,11 +1293,7 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
         let key = client_request_id
             .as_deref()
             .ok_or_else(|| ApiError::bad_request("查询结果需要原请求号"))?;
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("读取发送记录失败"))?;
+        let conn = state.db.lock_conn();
         // A service restart can leave a dispatched ledger row behind.
         // Use the same lease as sms_claim without waiting for another send
         // or writing to the ledger; a later receipt can still settle it.
@@ -2017,11 +1991,7 @@ async fn wifi_batch(
     };
     ensure_tables(&state).map_err(|_| ApiError::internal("服务器内部错误"))?;
     let stored: Option<(String, String, String, i64, i64, String)> = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         match conn.query_row(
             "SELECT device_ids_json,ssid,pwd_hash,used,expires_ts,identities_json
              FROM comm_wifi_previews WHERE preview_id=?1",

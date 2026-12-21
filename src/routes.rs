@@ -81,7 +81,8 @@ fn clear_auth_cookies(state: &AppState, resp: &mut Response) {
 /// 鉴权 + CSRF 中间件（对应原版 token_auth_mw）。
 /// 公开：非 /api/* 路径（SPA fallback/静态）、/api/login、/api/health、
 /// /api/logout（刻意偏离：原版过期后 logout 被中间件挡住清不了 cookie，
-/// 这里允许登出始终清 cookie）、OPTIONS。
+/// 这里允许过期/无效会话清 cookie；有效 cookie 会话的 CSRF 校验在
+/// logout handler 内完成）、OPTIONS。
 pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     mut req: Request,
@@ -362,17 +363,42 @@ pub async fn logout(
     headers: HeaderMap,
     ctx: Option<Extension<RequestAuditContext>>,
 ) -> ApiResult<Response> {
-    let (token, _) = extract_token(&state, &headers);
+    let (token, via_cookie) = extract_token(&state, &headers);
     // 审计 user：删会话前查会话用户名；无/过期会话记 ui_user 语义外
     // 的 "-"（原版 logout 审计 user 默认 "-"，auth.py:148）。
     let mut audit_user = "-".to_string();
     if !token.is_empty() {
-        if let Ok(Some((username, _))) = state.db.get_session(&auth::token_hash(&token)) {
-            if !username.is_empty() {
-                audit_user = username;
+        let token_hash = auth::token_hash(&token);
+        match state.db.get_session(&token_hash) {
+            Err(_) => return Err(ApiError::internal("服务器内部错误")),
+            Ok(Some((username, exp))) => {
+                // /api/logout 保持在中间件白名单以便过期/无效会话也能清 cookie，
+                // 但 cookie 鉴权且对应未过期有效会话时仍须校验 X-CSRF-Token
+                // （docs/contract.md F-14），防跨站请求伪造强制登出。
+                if via_cookie && exp > now_ts() {
+                    let provided = headers
+                        .get("x-csrf-token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .trim();
+                    let secret = state
+                        .csrf_secret
+                        .read()
+                        .map_err(|_| ApiError::internal("服务器内部错误"))?
+                        .clone();
+                    if !auth::csrf_matches(&secret, &token, provided) {
+                        return Err(ApiError::forbidden("CSRF token 缺失或不匹配"));
+                    }
+                }
+                if !username.is_empty() {
+                    audit_user = username;
+                }
+            }
+            Ok(None) => {
+                // 会话不存在：保持原逻辑，允许清 cookie
             }
         }
-        let _ = state.db.delete_session(&auth::token_hash(&token));
+        let _ = state.db.delete_session(&token_hash);
     }
     let client_ip = ctx.map(|Extension(c)| c.client_ip).unwrap_or_default();
     platform::record_audit_as(&state, &audit_user, "logout", None, &client_ip, "result=ok");

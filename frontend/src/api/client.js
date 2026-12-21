@@ -23,7 +23,13 @@ export function clearToken() {
 function _readCookie(name) {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const m = document.cookie.match(new RegExp('(?:^|; )' + escaped + '=([^;]*)'))
-  return m ? decodeURIComponent(m[1]) : ''
+  if (!m) return ''
+  try {
+    return decodeURIComponent(m[1])
+  } catch {
+    // cookie 值含非法 % 序列时不得抛 URIError 阻断全部写请求，回退原始值
+    return m[1]
+  }
 }
 
 const _CSRF_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])

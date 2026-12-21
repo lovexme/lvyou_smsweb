@@ -783,10 +783,21 @@ impl Db {
         Ok(Db(Mutex::new(conn)))
     }
 
+    /// 获取单连接 SQLite 互斥锁；若前一次持锁线程意外 panic 导致锁毒化，
+    /// 则清除毒化标记并尽力执行 `ROLLBACK` 清理可能残留的未提交事务后恢复访问，
+    /// 避免整站永久 500。取舍说明：本库为单连接 SQLite，锁内不维护跨请求易损
+    /// 内存状态，数据一致性由 SQLite 事务回滚保障（未处于事务中时 ROLLBACK 报错忽略即可）。
+    pub fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(|e| {
+            self.0.clear_poison();
+            let conn = e.into_inner();
+            let _ = conn.execute_batch("ROLLBACK");
+            conn
+        })
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
-        self.0
-            .lock()
-            .map_err(|_| "数据库锁已毒化（内部错误）".to_string())
+        Ok(self.lock_conn())
     }
 
     pub fn health_check(&self) -> Result<(), String> {
@@ -1072,7 +1083,7 @@ impl Db {
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
             )
             .map_err(|e| e.to_string())?;
-        let offset = (page.max(1) - 1) * page_size.max(1);
+        let offset = (page.max(1) - 1).saturating_mul(page_size.max(1));
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {DEVICE_COLS} FROM devices{where_sql} \

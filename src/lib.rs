@@ -73,7 +73,7 @@ impl AppState {
     pub fn new(config: Config) -> Result<Arc<Self>, String> {
         let db = Db::open(&config.db_path)?;
         {
-            let conn = db.0.lock().map_err(|_| "数据库锁异常")?;
+            let conn = db.lock_conn();
             operations::init(&conn).map_err(|e| e.to_string())?;
         }
         let password_hash = match db.get_setting(auth::SETTING_PASSWORD_HASH)? {

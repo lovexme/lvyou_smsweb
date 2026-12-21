@@ -1,6 +1,6 @@
 {
   "name": "board-manager-ui",
-  "version": "5.5.8",
+  "version": "5.5.9",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.34.10",

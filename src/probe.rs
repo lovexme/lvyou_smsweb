@@ -326,9 +326,7 @@ fn policy_json(state: &AppState, saved: Option<i64>, devices: i64) -> Json<Value
 fn device_count(state: &AppState) -> ApiResult<i64> {
     state
         .db
-        .0
-        .lock()
-        .map_err(|_| ApiError::internal("读取设备数量失败"))?
+        .lock_conn()
         .query_row("SELECT COUNT(*) FROM devices", [], |r| r.get(0))
         .map_err(|_| ApiError::internal("读取设备数量失败"))
 }
@@ -493,9 +491,7 @@ mod tests {
         assert_eq!(summary.refreshed + summary.failed, 0);
         state
             .db
-            .0
-            .lock()
-            .unwrap()
+            .lock_conn()
             .execute_batch("ALTER TABLE devices RENAME TO fixture_devices")
             .unwrap();
         let (summary, pending) = run_round(state.clone()).await;
@@ -503,9 +499,7 @@ mod tests {
         assert!(pending.is_empty());
         state
             .db
-            .0
-            .lock()
-            .unwrap()
+            .lock_conn()
             .execute_batch("ALTER TABLE fixture_devices RENAME TO devices")
             .unwrap();
         let response = policy_json(&state, None, 0).0;

@@ -81,8 +81,8 @@
 //!    1s 超时与回溯上限是否误伤合法用例。
 
 use std::fmt;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// pattern 长度上限（字符数，对齐原版 10000）。
 pub const MAX_PATTERN_CHARS: usize = 10_000;
@@ -101,6 +101,67 @@ const BACKTRACK_LIMIT: usize = 1_000_000;
 /// 编译产物大小上限（字节，近似）。防 10000 字符 pattern 编译出巨型自动机；
 /// fancy 的 delegate 上限按子正则个数倍增，实际总量可能数倍于此。
 const COMPILED_SIZE_LIMIT: usize = 4 * 1024 * 1024;
+/// 单次替换中累计展开操作总预算（字节）。防空匹配（如 `(?:)`）配超长
+/// 零展开替换模板（如大量 `\0`）时输出长度不增长、绕过 [`MAX_OUTPUT_BYTES`]
+/// 而在循环内反复扫描替换模板打满 CPU。
+const MAX_EXPAND_BYTES_TOTAL: usize = 64 * 1024 * 1024;
+/// 回溯引擎独立执行线程的最大并发数。超时后旧线程可能尚未立即退出，
+/// 限制并发数防止线程堆积耗尽 CPU 与系统线程资源。
+const MAX_CONCURRENT_FANCY_THREADS: usize = 4;
+
+static ACTIVE_FANCY_THREADS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// 回溯引擎线程并发计数守卫：在执行线程内部持有，确保线程真正退出（含 panic
+/// 或 spawn 失败）后才归还名额，避免超时未退出的线程绕过并发上限。
+/// 满额时在调用方超时预算内有界等待空位，避免正常并发（如批量预览/写入）被零等待误杀。
+struct FancyThreadGuard;
+
+impl FancyThreadGuard {
+    fn try_acquire(timeout: Duration) -> Option<Self> {
+        let (lock, cvar) = &ACTIVE_FANCY_THREADS;
+        let deadline = Instant::now() + timeout;
+        let mut active = lock.lock().unwrap_or_else(|e| {
+            lock.clear_poison();
+            e.into_inner()
+        });
+        while *active >= MAX_CONCURRENT_FANCY_THREADS {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return None;
+            };
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next_active, wait_res) =
+                cvar.wait_timeout(active, remaining).unwrap_or_else(|e| {
+                    lock.clear_poison();
+                    e.into_inner()
+                });
+            active = next_active;
+            if *active < MAX_CONCURRENT_FANCY_THREADS {
+                break;
+            }
+            if wait_res.timed_out() {
+                return None;
+            }
+        }
+        *active += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for FancyThreadGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &ACTIVE_FANCY_THREADS;
+        {
+            let mut active = lock.lock().unwrap_or_else(|e| {
+                lock.clear_poison();
+                e.into_inner()
+            });
+            *active = active.saturating_sub(1);
+        }
+        cvar.notify_one();
+    }
+}
 
 /// 垫片错误。文案为中文人话，可直接作为单台 `error` 展示；
 /// `detail` 中可能含引擎英文原文，供排查。
@@ -796,16 +857,27 @@ fn count_matches_with_timeout(
     match &compiled.engine {
         Engine::Linear(re) => Ok(re.find_iter(text).count()),
         Engine::Backtracking(re) => {
+            let deadline = Instant::now() + timeout;
+            // 满额时在超时预算内有界等待空位；等不到再返回 Timeout（与超时/回溯超限同属执行资源保护，非语法不支持）。
+            let guard = FancyThreadGuard::try_acquire(timeout)
+                .ok_or(RegexShimError::Timeout { limit: timeout })?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(RegexShimError::Timeout { limit: timeout })?;
             let re = re.clone();
             let owned_text = text.to_owned();
-            let (tx, rx) = mpsc::channel::<Result<usize, fancy_regex::Error>>();
+            let (tx, rx) = mpsc::channel::<Result<usize, FancyExecError>>();
             std::thread::Builder::new()
                 .name("regex-shim-fancy".to_owned())
                 .spawn(move || {
-                    let result = (|| -> Result<usize, fancy_regex::Error> {
+                    let _guard = guard;
+                    let result = (|| -> Result<usize, FancyExecError> {
                         let mut count = 0usize;
                         for m in re.find_iter(&owned_text) {
-                            let _ = m?;
+                            if Instant::now() > deadline {
+                                return Err(FancyExecError::Timeout);
+                            }
+                            let _ = m.map_err(FancyExecError::Fancy)?;
                             count += 1;
                         }
                         Ok(count)
@@ -815,9 +887,15 @@ fn count_matches_with_timeout(
                 .map_err(|e| RegexShimError::Unsupported {
                     detail: format!("无法启动正则执行线程：{e}"),
                 })?;
-            match rx.recv_timeout(timeout) {
+            match rx.recv_timeout(remaining) {
                 Ok(Ok(count)) => Ok(count),
-                Ok(Err(err)) => Err(map_fancy_error(err, timeout)),
+                Ok(Err(FancyExecError::Timeout)) => {
+                    Err(RegexShimError::Timeout { limit: timeout })
+                }
+                Ok(Err(FancyExecError::OutputTooLong { limit, actual })) => {
+                    Err(RegexShimError::OutputTooLong { limit, actual })
+                }
+                Ok(Err(FancyExecError::Fancy(err))) => Err(map_fancy_error(err, timeout)),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     Err(RegexShimError::Timeout { limit: timeout })
                 }
@@ -869,6 +947,7 @@ pub fn replace_all_with_timeout(
 enum FancyExecError {
     Fancy(fancy_regex::Error),
     OutputTooLong { limit: usize, actual: usize },
+    Timeout,
 }
 
 fn map_fancy_error(err: fancy_regex::Error, timeout: Duration) -> RegexShimError {
@@ -927,14 +1006,20 @@ fn replace_all_linear_bounded(
     let mut new = String::with_capacity(text.len().min(max_output_bytes));
     let mut last_match = 0usize;
     let mut hits = 0usize;
+    let mut expand_bytes_total = 0usize;
     if !rust_replacement.contains('$') {
         for m in re.find_iter(text) {
             hits += 1;
             let prefix = &text[last_match..m.start()];
-            let projected = new
-                .len()
-                .saturating_add(prefix.len())
-                .saturating_add(rust_replacement.len());
+            let step_bytes = prefix.len().saturating_add(rust_replacement.len());
+            expand_bytes_total = expand_bytes_total.saturating_add(step_bytes);
+            if expand_bytes_total > MAX_EXPAND_BYTES_TOTAL {
+                return Err(RegexShimError::OutputTooLong {
+                    limit: MAX_EXPAND_BYTES_TOTAL,
+                    actual: expand_bytes_total,
+                });
+            }
+            let projected = new.len().saturating_add(step_bytes);
             if projected > max_output_bytes {
                 return Err(RegexShimError::OutputTooLong {
                     limit: max_output_bytes,
@@ -950,6 +1035,15 @@ fn replace_all_linear_bounded(
             hits += 1;
             let m = cap.get(0).unwrap();
             let prefix = &text[last_match..m.start()];
+            // 至少按模板长度计入展开预算，防空匹配 + 零展开超长模板（如大量 \0）
+            // 输出不增长、绕过 max_output_bytes 而在循环中反复扫描模板打满 CPU。
+            let min_step = prefix.len().saturating_add(rust_replacement.len());
+            if expand_bytes_total.saturating_add(min_step) > MAX_EXPAND_BYTES_TOTAL {
+                return Err(RegexShimError::OutputTooLong {
+                    limit: MAX_EXPAND_BYTES_TOTAL,
+                    actual: expand_bytes_total.saturating_add(min_step),
+                });
+            }
             let exp_len = estimate_expanded_len(rust_replacement, |key| {
                 if key.bytes().all(|b| b.is_ascii_digit()) {
                     key.parse::<usize>()
@@ -961,6 +1055,16 @@ fn replace_all_linear_bounded(
                     cap.name(key).map(|g| g.as_str().len()).unwrap_or(0)
                 }
             });
+            let step_bytes = prefix
+                .len()
+                .saturating_add(exp_len.max(rust_replacement.len()));
+            expand_bytes_total = expand_bytes_total.saturating_add(step_bytes);
+            if expand_bytes_total > MAX_EXPAND_BYTES_TOTAL {
+                return Err(RegexShimError::OutputTooLong {
+                    limit: MAX_EXPAND_BYTES_TOTAL,
+                    actual: expand_bytes_total,
+                });
+            }
             let projected = new
                 .len()
                 .saturating_add(prefix.len())
@@ -999,19 +1103,29 @@ fn replace_all_backtracking_bounded(
     text: &str,
     rust_replacement: &str,
     max_output_bytes: usize,
+    deadline: Instant,
 ) -> Result<(String, usize), FancyExecError> {
     let mut new = String::with_capacity(text.len().min(max_output_bytes));
     let mut last_match = 0usize;
     let mut hits = 0usize;
+    let mut expand_bytes_total = 0usize;
     if !rust_replacement.contains('$') {
         for m in re.find_iter(text) {
+            if Instant::now() > deadline {
+                return Err(FancyExecError::Timeout);
+            }
             let m = m.map_err(FancyExecError::Fancy)?;
             hits += 1;
             let prefix = &text[last_match..m.start()];
-            let projected = new
-                .len()
-                .saturating_add(prefix.len())
-                .saturating_add(rust_replacement.len());
+            let step_bytes = prefix.len().saturating_add(rust_replacement.len());
+            expand_bytes_total = expand_bytes_total.saturating_add(step_bytes);
+            if expand_bytes_total > MAX_EXPAND_BYTES_TOTAL {
+                return Err(FancyExecError::OutputTooLong {
+                    limit: MAX_EXPAND_BYTES_TOTAL,
+                    actual: expand_bytes_total,
+                });
+            }
+            let projected = new.len().saturating_add(step_bytes);
             if projected > max_output_bytes {
                 return Err(FancyExecError::OutputTooLong {
                     limit: max_output_bytes,
@@ -1024,10 +1138,20 @@ fn replace_all_backtracking_bounded(
         }
     } else {
         for cap in re.captures_iter(text) {
+            if Instant::now() > deadline {
+                return Err(FancyExecError::Timeout);
+            }
             let cap = cap.map_err(FancyExecError::Fancy)?;
             hits += 1;
             let m = cap.get(0).unwrap();
             let prefix = &text[last_match..m.start()];
+            let min_step = prefix.len().saturating_add(rust_replacement.len());
+            if expand_bytes_total.saturating_add(min_step) > MAX_EXPAND_BYTES_TOTAL {
+                return Err(FancyExecError::OutputTooLong {
+                    limit: MAX_EXPAND_BYTES_TOTAL,
+                    actual: expand_bytes_total.saturating_add(min_step),
+                });
+            }
             let exp_len = estimate_expanded_len(rust_replacement, |key| {
                 if key.bytes().all(|b| b.is_ascii_digit()) {
                     key.parse::<usize>()
@@ -1039,6 +1163,16 @@ fn replace_all_backtracking_bounded(
                     cap.name(key).map(|g| g.as_str().len()).unwrap_or(0)
                 }
             });
+            let step_bytes = prefix
+                .len()
+                .saturating_add(exp_len.max(rust_replacement.len()));
+            expand_bytes_total = expand_bytes_total.saturating_add(step_bytes);
+            if expand_bytes_total > MAX_EXPAND_BYTES_TOTAL {
+                return Err(FancyExecError::OutputTooLong {
+                    limit: MAX_EXPAND_BYTES_TOTAL,
+                    actual: expand_bytes_total,
+                });
+            }
             let projected = new
                 .len()
                 .saturating_add(prefix.len())
@@ -1103,17 +1237,26 @@ pub fn replace_all_with_hits_and_timeout(
             replace_all_linear_bounded(re, text, rust_replacement.as_str(), MAX_OUTPUT_BYTES)
         }
         Engine::Backtracking(re) => {
+            let deadline = Instant::now() + timeout;
+            // 满额时在超时预算内有界等待空位；等不到再返回 Timeout（与超时/回溯超限同属执行资源保护，非语法不支持）。
+            let guard = FancyThreadGuard::try_acquire(timeout)
+                .ok_or(RegexShimError::Timeout { limit: timeout })?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(RegexShimError::Timeout { limit: timeout })?;
             let re = re.clone();
             let owned_text = text.to_owned();
             let (tx, rx) = mpsc::channel::<Result<(String, usize), FancyExecError>>();
             std::thread::Builder::new()
                 .name("regex-shim-fancy".to_owned())
                 .spawn(move || {
+                    let _guard = guard;
                     let result = replace_all_backtracking_bounded(
                         &re,
                         &owned_text,
                         rust_replacement.as_str(),
                         MAX_OUTPUT_BYTES,
+                        deadline,
                     );
                     // 接收端已超时放弃时 send 失败属正常，忽略。
                     let _ = tx.send(result);
@@ -1121,8 +1264,11 @@ pub fn replace_all_with_hits_and_timeout(
                 .map_err(|e| RegexShimError::Unsupported {
                     detail: format!("无法启动正则执行线程：{e}"),
                 })?;
-            match rx.recv_timeout(timeout) {
+            match rx.recv_timeout(remaining) {
                 Ok(Ok(pair)) => Ok(pair),
+                Ok(Err(FancyExecError::Timeout)) => {
+                    Err(RegexShimError::Timeout { limit: timeout })
+                }
                 Ok(Err(FancyExecError::OutputTooLong { limit, actual })) => {
                     Err(RegexShimError::OutputTooLong { limit, actual })
                 }

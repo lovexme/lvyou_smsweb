@@ -104,12 +104,10 @@ fn uptime_seconds() -> u64 {
 
 // ---------- 审计 ----------
 
-fn lock_db(state: &AppState) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
-    state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())
+/// 统一经由 [`crate::db::Db::lock_conn`] 获取单连接 SQLite 互斥锁
+/// （含毒化清除与残留事务回滚恢复，避免整站永久 500）。
+fn lock_db(state: &AppState) -> std::sync::MutexGuard<'_, Connection> {
+    state.db.lock_conn()
 }
 
 /// audit_log 幂等迁移：补 user 列（阶段1建表无此列）+ action 索引。
@@ -208,7 +206,7 @@ fn insert_audit(
     client_ip: &str,
     detail: &str,
 ) -> Result<(), String> {
-    let conn = lock_db(state)?;
+    let conn = lock_db(state);
     ensure_audit_schema(&conn)?;
     let detail = truncate_chars(&redact_sensitive_text(detail), 512);
     conn.execute(
@@ -252,43 +250,38 @@ pub fn rate_check_and_add(
     if limit <= 0 {
         return Ok(false);
     }
-    let conn = lock_db(state)?;
+    let mut conn = lock_db(state);
     let cutoff = now_ts() - period_secs;
-    conn.execute_batch("BEGIN IMMEDIATE")
+    // 使用 rusqlite RAII 事务（BEGIN IMMEDIATE）：任何错误路径（含
+    // tx.commit() 失败）均在 Transaction Drop 时自动 ROLLBACK，避免
+    // 全局单连接残留未关闭事务。
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let result = (|| -> Result<bool, String> {
-        conn.execute(
-            "DELETE FROM rate_events WHERE scope=?1 AND ts<?2",
-            params![scope, cutoff],
+    tx.execute(
+        "DELETE FROM rate_events WHERE scope=?1 AND ts<?2",
+        params![scope, cutoff],
+    )
+    .map_err(|e| e.to_string())?;
+    let count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM rate_events WHERE scope=?1 AND rkey=?2",
+            params![scope, key],
+            |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM rate_events WHERE scope=?1 AND rkey=?2",
-                params![scope, key],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if count >= limit {
-            return Ok(false);
-        }
-        conn.execute(
+    let allowed = if count >= limit {
+        false
+    } else {
+        tx.execute(
             "INSERT INTO rate_events(scope,rkey,ts) VALUES(?1,?2,?3)",
             params![scope, key, now_ts()],
         )
         .map_err(|e| e.to_string())?;
-        Ok(true)
-    })();
-    match result {
-        Ok(allowed) => {
-            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
-            Ok(allowed)
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
+        true
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(allowed)
 }
 
 /// 释放一次限流计数（删该 scope/key 最新一行，单条 SQL 原子）。
@@ -297,7 +290,7 @@ pub fn rate_check_and_add(
 /// 注意：删的是最新行而非物理上的预留行；并发交错时净计数仍
 /// 正确（每次成功 -1、每次失败保留 1），仅窗口边界时刻微移。
 pub fn rate_release_one(state: &AppState, scope: &str, key: &str) -> Result<bool, String> {
-    let conn = lock_db(state)?;
+    let conn = lock_db(state);
     let n = conn
         .execute(
             "DELETE FROM rate_events WHERE id = \
@@ -396,7 +389,7 @@ async fn list_audit(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<R
         None => parse_i64("deviceId")?,
     };
 
-    let conn = lock_db(&state).map_err(|_| ApiError::internal("服务器内部错误"))?;
+    let conn = lock_db(&state);
     ensure_audit_schema(&conn).map_err(|_| ApiError::internal("服务器内部错误"))?;
 
     let mut where_sql = String::from(" WHERE 1=1");
@@ -420,7 +413,7 @@ async fn list_audit(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<R
             |r| r.get(0),
         )
         .map_err(|_| ApiError::internal("服务器内部错误"))?;
-    let offset = (page - 1) * page_size;
+    let offset = (page - 1).saturating_mul(page_size);
     // user 空串（存量直写行）以 ui_user 回填展示，见模块头策略。
     let mut stmt = conn
         .prepare(&format!(
@@ -503,7 +496,7 @@ async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Resp
     }
 
     let counts = (|| -> Result<(i64, i64, i64), String> {
-        let conn = lock_db(&state)?;
+        let conn = lock_db(&state);
         ensure_audit_schema(&conn)?;
         let cutoff = now_ts()
             - if state.config.heartbeat_window_secs > 0 {

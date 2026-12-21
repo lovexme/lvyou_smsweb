@@ -212,9 +212,10 @@ pub fn start(state: Arc<AppState>) {
             timer.tick().await;
             let st = state.clone();
             let result = tokio::task::spawn_blocking(move || {
-                st.db.0.lock().ok().is_some_and(|db| {
+                {
+                    let db = st.db.lock_conn();
                     sample(&db, now_ts(), st.config.heartbeat_window_secs).is_ok()
-                })
+                }
             })
             .await;
             if !matches!(result, Ok(true)) {
@@ -300,7 +301,7 @@ pub async fn overview(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let err = || ApiError::internal("运维数据读取失败");
     tokio::task::spawn_blocking(move || {
-        let db = st.db.0.lock().map_err(|_| err())?;
+        let db = st.db.lock_conn();
         if query.status_only {
             return status_only(&db, now_ts(), st.config.heartbeat_window_secs)
                 .map(Json)
