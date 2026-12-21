@@ -242,11 +242,7 @@ fn device_write_lock(device_id: i64) -> Arc<tokio::sync::Mutex<()>> {
 // ---------- 模块内建表（幂等） ----------
 
 fn ensure_tables(state: &AppState) -> ApiResult<()> {
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| ApiError::internal("服务器内部错误"))?;
+    let conn = state.db.lock_conn();
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS config_previews (
              preview_id TEXT PRIMARY KEY,
@@ -1365,11 +1361,7 @@ fn store_preview(
         Transform::Preset { preset } => ("", "", "", preset.as_str()),
     };
     let now = now_ts();
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| ApiError::internal("服务器内部错误"))?;
+    let conn = state.db.lock_conn();
     conn.execute(
         "INSERT INTO config_previews(preview_id,created_ts,expires_ts,kind,device_ids,\
          pattern,replacement,flags,preset,binding_hash,items,consumed) \
@@ -1410,11 +1402,7 @@ fn consume_preview(
     ensure_tables(state)?;
     let conflict = |msg: &str| ApiError::new(StatusCode::CONFLICT, msg.to_string());
     let row = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         conn.query_row(
             "SELECT expires_ts,kind,device_ids,pattern,replacement,flags,preset,items,consumed \
              FROM config_previews WHERE preview_id=?1",
@@ -1492,11 +1480,7 @@ fn consume_preview(
     // 单条带未消费+未过期条件的 UPDATE 原子抢占，查受影响行数——
     // 并发消费同一预览只有一个成功（单胜者）。
     let claimed = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         conn.execute(
             "UPDATE config_previews SET consumed=1 \
              WHERE preview_id=?1 AND consumed=0 AND expires_ts>=?2",
@@ -2595,11 +2579,7 @@ async fn enhanced_forward_preview(
     let now = now_ts();
     let expires = now + PREVIEW_TTL_SECS;
     {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         conn.execute(
             "INSERT INTO enhanced_forward_previews(preview_id,created_ts,expires_ts,\
              method,device_ids,identities,payload_hash,consumed) \
@@ -2648,11 +2628,7 @@ fn consume_enhanced_forward_preview(
     ensure_tables(state)?;
     let conflict = |msg: &str| ApiError::new(StatusCode::CONFLICT, msg.to_string());
     let row = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         conn.query_row(
             "SELECT expires_ts,method,device_ids,identities,payload_hash,consumed \
              FROM enhanced_forward_previews WHERE preview_id=?1",
@@ -2701,11 +2677,7 @@ fn consume_enhanced_forward_preview(
     }
     // 原子消费：并发只有一个抢占成功
     let claimed = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         conn.execute(
             "UPDATE enhanced_forward_previews SET consumed=1 \
              WHERE preview_id=?1 AND consumed=0 AND expires_ts>=?2",

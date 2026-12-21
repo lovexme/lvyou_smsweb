@@ -109,11 +109,7 @@ pub fn router() -> Router<Arc<AppState>> {
 // ---------- 建表兜底（冻结字段；A 路已建则 no-op） ----------
 
 pub fn ensure_tables(state: &AppState) -> Result<(), String> {
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     ensure_tables_conn(&conn)
 }
 
@@ -211,11 +207,7 @@ pub fn record_sent(
 ) -> Result<(), String> {
     ensure_tables(state)?;
     let now = now_ts();
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     let written = conn.execute(
         "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts,instance_id,dev_id_text)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,
@@ -1134,11 +1126,7 @@ pub fn cleanup_read_inbox(state: &AppState, days: i64) -> Result<usize, String> 
     ensure_tables(state)?;
     let now = now_ts();
     let cutoff = now - days.saturating_mul(86_400);
-    let mut db = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let mut db = state.db.lock_conn();
     let conn = db.transaction().map_err(|e| e.to_string())?;
     let deleted = crate::db::Db::expire_read(&conn, cutoff, now).map_err(|e| e.to_string())?;
     conn.execute(

@@ -179,11 +179,7 @@ fn escape_like(q: &str) -> String {
 }
 
 fn db_lock(state: &AppState) -> ApiResult<MutexGuard<'_, rusqlite::Connection>> {
-    state
-        .db
-        .0
-        .lock()
-        .map_err(|_| ApiError::internal("服务器内部错误"))
+    Ok(state.db.lock_conn())
 }
 
 fn has_control(s: &str) -> bool {
@@ -816,11 +812,7 @@ fn peek_candidate_ids(
 ) -> Result<Vec<i64>, String> {
     let ip_s = found.ip.to_string();
     let arp_mac = arp.get(&ip_s).cloned();
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     let mut existing: Option<ExistingDevice> = None;
     if let Some(dev_id) = &found.dev_id {
         existing = find_existing(&conn, "devId=?1", dev_id)?;
@@ -863,11 +855,7 @@ fn save_found_locked(
     let arp_mac = arp.get(&ip_s).cloned();
     let mut clear_token_target: Option<crate::ctrl::DeviceTarget> = None;
     let result = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+        let conn = state.db.lock_conn();
         // 匹配顺序对齐原版 upsert：devId -> mac -> ip
         let mut existing: Option<ExistingDevice> = None;
         if let Some(dev_id) = &found.dev_id {

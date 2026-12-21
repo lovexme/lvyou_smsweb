@@ -217,3 +217,51 @@ async fn db_poison_recovery_restores_health_rate_limit_and_http_health() {
         Ok(true)
     );
 }
+
+#[tokio::test]
+async fn db_poison_recovery_covers_inbox_and_events_routes() {
+    // 第三轮交叉验证阻断 A：ensure_tables 等入口此前绕开 lock_conn，
+    // 毒化后 /api/inbox、/api/events 仍会 500。补端到端断言防回归。
+    let state = make_state();
+    let app = build_app(state.clone());
+
+    // 先登录拿 cookie，后续用 cookie 调路由（auth_middleware 也走 Db::lock）
+    let (status, headers, raw) = send(
+        &app,
+        req(
+            Method::POST,
+            "/api/login",
+            Some(format!(r#"{{"username":"admin","password":"{UI_PASS}"}}"#)),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login body={raw}");
+    let cookie = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("board_mgr_auth="))
+        .expect("auth cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 毒化：持锁 panic
+    let st = state.clone();
+    let _ = std::thread::spawn(move || {
+        let _g = st.db.lock_conn();
+        panic!("poison for route-level recovery test");
+    })
+    .join();
+    assert!(state.db.0.is_poisoned(), "mutex should be poisoned");
+
+    // 毒化后直接走各模块路由（原实现会 500）
+    for uri in ["/api/inbox?page=1", "/api/events?page=1", "/api/numbers?page=1"] {
+        let (st_code, _, body) = send(&app, req(Method::GET, uri, None, Some(&cookie), None)).await;
+        assert_eq!(st_code, StatusCode::OK, "{uri} after poison body={body}");
+    }
+    assert!(!state.db.0.is_poisoned(), "路由恢复后应已清除毒化标志");
+}

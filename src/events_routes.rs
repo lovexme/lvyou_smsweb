@@ -639,11 +639,7 @@ fn apply_ack_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(), Strin
 /// A路落 push_events 后调用：按 msg_type 聚合通话/关联应答/脱敏按键。
 /// 683-696、202-209、301 及其余类型只落事件中心，此处无操作。
 pub fn apply_call_push(state: &AppState, ev: &crate::push::PushEvent) -> Result<(), String> {
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     apply_call_push_conn(&tx, ev)?;
     tx.commit().map_err(|e| e.to_string())
@@ -721,11 +717,7 @@ async fn list_events(
             .as_ref()
             .map(|Extension(c)| !c.username.is_empty())
             .unwrap_or(false);
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| ApiError::internal("服务器内部错误"))?;
+    let conn = state.db.lock_conn();
     ensure_tables_conn(&conn).map_err(|_| ApiError::internal("服务器内部错误"))?;
     let cols = push_columns(&conn);
     let e = |logical: &str, cast: &str| col_expr(&cols, logical, cast);
@@ -889,11 +881,7 @@ async fn list_calls(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
     let (page, page_size) = paging(&q);
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| ApiError::internal("服务器内部错误"))?;
+    let conn = state.db.lock_conn();
     ensure_tables_conn(&conn).map_err(|_| ApiError::internal("服务器内部错误"))?;
 
     let mut where_sql = String::from(" WHERE 1=1");

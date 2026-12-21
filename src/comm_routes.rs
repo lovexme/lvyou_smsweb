@@ -312,11 +312,7 @@ fn sha256_hex(data: &str) -> String {
 // ---------- 模块内幂等建表（不改 db.rs） ----------
 
 fn ensure_tables(state: &AppState) -> Result<(), String> {
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS comm_sms_requests (
              request_key TEXT PRIMARY KEY,
@@ -373,11 +369,7 @@ fn ensure_tables(state: &AppState) -> Result<(), String> {
 }
 
 fn db_exec(state: &AppState, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<usize, String> {
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     conn.execute(sql, params).map_err(|e| e.to_string())
 }
 
@@ -835,11 +827,7 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
     // 无请求号路径同样先查同指纹的处理中/已处理记录（含带请求号的记录）。
     let now = now_ts();
     let lease = sms_pending_lease_secs(state);
-    let conn = state
-        .db
-        .0
-        .lock()
-        .map_err(|_| "数据库锁已毒化（内部错误）".to_string())?;
+    let conn = state.db.lock_conn();
     // 租约过期 pending -> unknown（保留行作恢复依据与审计痕迹；
     // 响应体写明 unknown 语义，恢复重发时以新结果覆盖同 key 行）。
     let swept = conn
@@ -1305,11 +1293,7 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
         let key = client_request_id
             .as_deref()
             .ok_or_else(|| ApiError::bad_request("查询结果需要原请求号"))?;
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("读取发送记录失败"))?;
+        let conn = state.db.lock_conn();
         // A service restart can leave a dispatched ledger row behind.
         // Use the same lease as sms_claim without waiting for another send
         // or writing to the ledger; a later receipt can still settle it.
@@ -2007,11 +1991,7 @@ async fn wifi_batch(
     };
     ensure_tables(&state).map_err(|_| ApiError::internal("服务器内部错误"))?;
     let stored: Option<(String, String, String, i64, i64, String)> = {
-        let conn = state
-            .db
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let conn = state.db.lock_conn();
         match conn.query_row(
             "SELECT device_ids_json,ssid,pwd_hash,used,expires_ts,identities_json
              FROM comm_wifi_previews WHERE preview_id=?1",
