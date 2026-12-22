@@ -24,6 +24,20 @@ check_app() {
   return 1
 }
 
+check_native_installer() (
+  set -euo pipefail
+  local root
+  [[ $(id -u) != 0 ]] || {
+    echo 'Native installer smoke must run as an unprivileged runner user' >&2
+    return 1
+  }
+  root=$(mktemp -d)
+  trap 'rm -rf -- "$root"' EXIT
+  docker cp "$name:/usr/local/bin/lvyou-smsweb-rust" "$root/lvyou-smsweb-rust"
+  chmod 0755 "$root/lvyou-smsweb-rust"
+  timeout 180 bash tests/native-install-smoke.sh "$root/lvyou-smsweb-rust" "$version"
+)
+
 for arch in amd64 arm64; do
   echo "Testing linux/$arch"
   name="lvyou-test-$arch-$$"
@@ -44,6 +58,10 @@ for arch in amd64 arm64; do
   docker run -d "${args[@]}" -e BMREQUIREDB=1 "$image"
   check_app
   [[ $(docker inspect -f '{{.RestartCount}}' "$name") == 0 ]]
+  if [[ "$arch" == amd64 ]]; then
+    echo 'Checking native installer with the release image binary'
+    check_native_installer
+  fi
   # A new, empty volume must never be initialized in upgrade-only mode.
   docker rm -f "$name"
   if timeout 90 docker run "${args[@]}" -e BMREQUIREDB=1 \

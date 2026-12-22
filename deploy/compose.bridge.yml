@@ -1,10 +1,10 @@
 # Linux NAS 的 Bridge 新装模板。建议填写板子所在的 BMSCANCIDR。
 # 宿主端口由 LVYOU_HOST_PORT 设置，容器内监听 8000。请限制面板可访问的网络。
-# 5.6.3 全新空库可预设 BMUIPASS 强密码；否则默认直接打开管理台向导设置。
+# 5.6.4 全新空库可预设 BMUIPASS 强密码；否则默认直接打开管理台向导设置。
 # 旧部署升级应沿用原来的卷与配置，见 deploy/README.md。
 services:
   lvyou-smsweb:
-    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.6.3}"
+    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.6.4}"
     container_name: lvyou-smsweb
     # 验证通过后如需开机自启，设 LVYOU_RESTART=unless-stopped 并重建容器。
     restart: "${LVYOU_RESTART:-on-failure:3}"

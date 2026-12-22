@@ -1,4 +1,4 @@
-# 绿邮管理台部署指南 · v5.6.3
+# 绿邮管理台部署指南 · v5.6.4
 
 > 全新安装且未预设密码时，使用 NAS 地址或域名/反代即可打开[首次设置](#首次设置)向导，无需 SSH 或读设置码。升级请保留原数据卷和数据库路径，使用原账号登录。如果升级后出现首次设置页面，先停服检查挂载。
 
@@ -26,10 +26,10 @@
 
 适合在 Linux NAS、1Panel 等平台**全新安装**，支持哪些架构以镜像清单为准。发布目标为 Linux AMD64 和 ARM64。只选下面一种方式。升级请跳过新建卷，先看[升级与回退](#升级与回退)。
 
-1. **直接拉取镜像**。填写 `lovexme/lvyou-smsweb:5.6.3` 或 `ghcr.io/lovexme/lvyou_smsweb:5.6.3`，推荐选择 Host，按需设置上表环境变量。创建独立持久卷并挂到上表目录。若用宿主机文件夹，确保容器 UID/GID 1000:1000 对该目录有读写和进入权限。保留默认入口与运行用户，初次关闭自动重启。若面板未显式选卷，镜像可能得到匿名卷；重建、更新或复制容器前先确认原卷名称及数据，不要用新匿名卷替换。优先使用自己命名的卷。绑定 NAS 目录时检查父目录可进入、目录可写及 UID/GID 或 NAS ACL；不要改为 root 或向所有人开放权限。
+1. **直接拉取镜像**。填写 `lovexme/lvyou-smsweb:5.6.4` 或 `ghcr.io/lovexme/lvyou_smsweb:5.6.4`，推荐选择 Host，按需设置上表环境变量。创建独立持久卷并挂到上表目录。若用宿主机文件夹，确保容器 UID/GID 1000:1000 对该目录有读写和进入权限。保留默认入口与运行用户，初次关闭自动重启。若面板未显式选卷，镜像可能得到匿名卷；重建、更新或复制容器前先确认原卷名称及数据，不要用新匿名卷替换。优先使用自己命名的卷。绑定 NAS 目录时检查父目录可进入、目录可写及 UID/GID 或 NAS ACL；不要改为 root 或向所有人开放权限。
 2. **纯镜像编排**。将 [Host 模板](compose.panel.yml) 或 [Bridge 模板](compose.bridge.yml) 粘贴至面板编排页面。全新安装时，项目环境变量 `BMUIPASS` 可留空。模板已将 `BMHEARTBEATWINDOWSECS` 与 `BMPROBEINTERVALSECS` 从面板项目变量传入容器。这份文件不依赖源码或 `env_file`，默认自动创建或复用 `lvyou-panel-data`。新装前确认该卷名未被其他实例占用。附加应用变量需在服务的 `environment` 中显式声明。面板若不支持项目变量插值，请改用直接拉取方式。
 
-安装完成后，用浏览器访问 `http://<服务器内网IP>:8000/api/health`。Bridge 模板默认改用 `18080`，其余情况填实际访问端口。确认 `version` 为 `5.6.3`、`db` 为 `ok`，再去首页设置密码或登录。重建并保留卷后，复核原数据仍在。
+安装完成后，用浏览器访问 `http://<服务器内网IP>:8000/api/health`。Bridge 模板默认改用 `18080`，其余情况填实际访问端口。确认 `version` 为 `5.6.4`、`db` 为 `ok`，再去首页设置密码或登录。重建并保留卷后，复核原数据仍在。
 
 两份 Compose 模板默认 `on-failure:3`，异常退出最多重试三次，Docker 服务重启后不会自动拉起。确认运行正常且需要开机启动时，设置 `LVYOU_RESTART=unless-stopped`，重建容器。面板直接创建的容器则修改面板的重启策略。
 
@@ -93,7 +93,7 @@ Linux 新装推荐 [Host 模板](compose.panel.yml)。Host 使用宿主机端口
 
 ## 升级与回退
 
-5.6.3 在迁移原有数据库前，将经过校验的 SQLite 副本写到 `<BMDB>.backups/upgrade-5.6.3-*.sqlite`。副本包含已提交的 WAL 数据。请给卷留出至少一份数据库副本和临时空间。该副本与定时备份分开保留，迁出并校验后由管理员决定何时清理。同一版本正常重启不会重复复制。备份失败时检查目录写权限、可用空间和日志，勿删除原库或跳过校验。
+5.6.4 在迁移原有数据库前，将经过校验的 SQLite 副本写到 `<BMDB>.backups/upgrade-5.6.4-*.sqlite`。副本包含已提交的 WAL 数据。请给卷留出至少一份数据库副本和临时空间。该副本与定时备份分开保留，迁出并校验后由管理员决定何时清理。同一版本正常重启不会重复复制。备份失败时检查目录写权限、可用空间和日志，勿删除原库或跳过校验。
 
 已有数据库在 NAS 的共享 ACL 下若可以读写、但服务用户无法把文件权限收紧至 0600，服务会记录涉及的具体文件和实际权限后继续。请由管理员核对数据库及 WAL/SHM 的 ACL，或在停服备份后改用私有命名卷；不要改成 root 或放宽目录权限。新建空库要求可设为 0600，数据库路径需直接指向卷内普通文件，不支持符号链接。
 
@@ -109,7 +109,7 @@ docker inspect --format '{{range .Mounts}}{{println .Type .Name .Source .Destina
 
 4. 使用源码版 Compose 时，如挂载类型是 `volume`，在保留的 `deploy/.env` 中填写 `LVYOU_DATA_VOLUME=原卷名`。用 `docker volume inspect 原卷名` 核实。5.5 将已有卷作为外部卷使用，找不到卷时停止启动。升级不要创建新卷。若为 `bind`，沿用原有的宿主目录挂载，替换 Compose 的服务挂载并移除文件底部的外部卷声明。保留原有的自定义数据库路径。
 5. 停止旧服务。使用原 Compose 项目名重建容器。若从直接运行切换到 Compose，可先重命名已停止的同名旧容器以免冲突。按下文 Docker 章节只执行构建或拉取和启动步骤，跳过新装初始化。不要执行带 `-v` 的清理操作。
-6. 检查健康接口返回 `5.6.3`，刷新网页后再操作设备。旧版删除请求缺少设备实例标识时会被拒绝。核对设备、收件箱和配置历史，详见[升级注意事项](../docs/upgrade-5.5.md)。若出现空库，立即停止服务并检查挂载及数据库路径。回退前另存升级后的数据库，恢复旧镜像、原配置和升级前独立数据库副本。升级后的新增数据不在旧副本中。
+6. 检查健康接口返回 `5.6.4`，刷新网页后再操作设备。旧版删除请求缺少设备实例标识时会被拒绝。核对设备、收件箱和配置历史，详见[升级注意事项](../docs/upgrade-5.5.md)。若出现空库，立即停止服务并检查挂载及数据库路径。回退前另存升级后的数据库，恢复旧镜像、原配置和升级前独立数据库副本。升级后的新增数据不在旧副本中。
 
 面板原地更新时沿用原部署的卷名、路径和环境。若从外部卷切换到面板模板，务必先核实卷名，取消底部 `external: true` 的注释并设置 `LVYOU_DATA_VOLUME` 为原卷名，防止拼错名称时自动创建空卷。一次只运行一个写入该库的实例。
 
@@ -143,17 +143,17 @@ test -e deploy/.env || (umask 077 && cp deploy/env.example deploy/.env)
 docker volume create lvyou-data  # 如已改 LVYOU_DATA_VOLUME，用对应新卷名
 ```
 
-**从源码构建**需要能够下载依赖。先在 `deploy/.env` 设置 `LVYOU_IMAGE=lvyou-smsweb:5.6.3-local`，避免覆盖本地拉取的正式镜像标签。新装可留空 `BMUIPASS`，启动后按[首次设置](#首次设置)完成初始化。
+**从源码构建**需要能够下载依赖。先在 `deploy/.env` 设置 `LVYOU_IMAGE=lvyou-smsweb:5.6.4-local`，避免覆盖本地拉取的正式镜像标签。新装可留空 `BMUIPASS`，启动后按[首次设置](#首次设置)完成初始化。
 
 ```sh
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
 ```
 
-**预编译镜像**请先确认 5.6.3 包含目标平台。如已设置本地构建的 `LVYOU_IMAGE`，请先切换到相应仓库的标签。默认地址为 `lovexme/lvyou-smsweb:5.6.3`。如用 GHCR，在 `deploy/.env` 设置 `LVYOU_IMAGE=ghcr.io/lovexme/lvyou_smsweb:5.6.3` 并同步替换以下第一条命令中的镜像地址。拉取失败时不要继续运行旧镜像。
+**预编译镜像**请先确认 5.6.4 包含目标平台。如已设置本地构建的 `LVYOU_IMAGE`，请先切换到相应仓库的标签。默认地址为 `lovexme/lvyou-smsweb:5.6.4`。如用 GHCR，在 `deploy/.env` 设置 `LVYOU_IMAGE=ghcr.io/lovexme/lvyou_smsweb:5.6.4` 并同步替换以下第一条命令中的镜像地址。拉取失败时不要继续运行旧镜像。
 
 ```sh
-docker buildx imagetools inspect lovexme/lvyou-smsweb:5.6.3
+docker buildx imagetools inspect lovexme/lvyou-smsweb:5.6.4
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml pull && \
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --no-build
 ```
@@ -183,12 +183,7 @@ curl -fsS http://127.0.0.1:8000/api/health
 （0700 lvyou，含 data.db）。install.sh 只装文件并打印后续命令，不建
 用户、不装包、不启用服务。全新空库未预设 `BMUIPASS` 时见[首次设置](#首次设置)。
 预设为 `admin` 或已知占位值时拒绝初始化，unit 的 StartLimit 会限制重试。
-前端用二进制内嵌 UI：unit 不设 `BMSTATIC`（v5.2.1 P1-16，旧 unit
-无条件指向不存在的 `share/static` 会让首页变占位页而 health 仍
-200）。仅 `install.sh --static DIR` 热替换时才由 env 文件写入
-`BMSTATIC` 覆盖；升级后请确认已装 unit 无 `Environment=BMSTATIC=`
-行（重跑 install.sh 生成新 unit 并重新 install 到
-`/etc/systemd/system/`）。
+默认使用二进制内嵌前端，unit 不设置 `BMSTATIC`。指定 `install.sh --static DIR` 会安装外部前端文件；首次生成配置时会一并设置 `BMSTATIC`，但已有配置文件不会被修改。要在已有安装上启用外部前端，请手动设置 `BMSTATIC` 为实际静态目录；要恢复内嵌版本，请删除或清空已生效的覆盖项，并确认 unit 和 drop-ins 没有另行设置。更新程序时应同步更新外部前端，否则新后端仍可能显示旧页面。
 
 改密：BMUIPASS 只在首次初始化时生效；之后在 UI 改密
 （`POST /api/change-password`），改 env 不改已初始化口令。
@@ -196,22 +191,64 @@ curl -fsS http://127.0.0.1:8000/api/health
 
 ## systemd 升级与回滚
 
+以下命令适用于默认布局。安装前先在本机查看实际载入的 unit、drop-ins 和启动路径：
+
 ```sh
+systemctl show lvyou-smsweb -p FragmentPath -p DropInPaths -p ExecStart
+sudo systemctl cat lvyou-smsweb
+```
+
+检查生效的 `EnvironmentFile`、`BMDB` 和 `BMSTATIC`，不要分享可能包含凭据的 unit 内容。若使用自定义 unit、前缀、环境文件或数据路径，请按实际布局升级；不要直接用默认模板覆盖。保留所有 drop-ins，并在升级前安全备份旧程序、unit、drop-ins、环境文件和数据库。
+
+先暂停写入并备份，再停止服务。以下为默认布局的升级示例：
+
+```sh
+sudo systemctl stop lvyou-smsweb
 sudo deploy/install.sh --binary /path/to/new/lvyou-smsweb-rust
-sudo systemctl restart lvyou-smsweb
+# 只对确认使用官方默认 unit、且已备份该文件的部署执行下一行：
+sudo install -m 0644 /opt/lvyou-smsweb/systemd/lvyou-smsweb.service /etc/systemd/system/lvyou-smsweb.service
+sudo systemctl daemon-reload
+sudo systemctl start lvyou-smsweb
 curl -fsS http://127.0.0.1:8000/api/health
 ```
 
-原地升级保留 env 与 data/ 不动，旧二进制备份为
-`bin/lvyou-smsweb-rust.prev.<时间戳>`。回滚：
-`cp -p <备份> /opt/lvyou-smsweb/bin/lvyou-smsweb-rust && systemctl restart lvyou-smsweb`
-（前提 DB schema 向后兼容；升级前建议另做 DB 备份，见下）。
-重复运行 install.sh 幂等：二进制相同跳过替换，env 已存在不覆盖。
+`install.sh` 只在前缀内生成 unit，不会替换 systemd 实际载入的 unit 或 drop-ins。自定义部署应先把新模板适用的改动合入自己的 unit，再执行 `daemon-reload`。升级后再次检查 unit 路径、预期版本、旧账号、设备和历史数据；自定义端口替换示例中的 `8000`。重复安装相同二进制会跳过替换；已有 env 内容不会覆盖。
 
-备份 DB（在线，WAL 安全）：`sqlite3 /var/lib/lvyou-smsweb/data.db ".backup /path/data-YYYYMMDD.db"`，
-备份文件含口令哈希与设备凭据，按 0600 保管。
+**在线数据库备份（包含已提交的 WAL 数据）：**使用 SQLite 的 `.backup`，不要只复制运行中的主库。以下示例会创建权限受限的独立目录和新备份文件。把 `/独立磁盘/已有私有目录` 与数据库路径换成实际值，先准备目标目录，并确保执行者有权限访问两处：
+
+```sh
+(
+  umask 077
+  backup_dir=$(mktemp -d '/独立磁盘/已有私有目录/lvyou.XXXXXXXX') || exit
+  backup_db="$backup_dir/data.sqlite"
+  sqlite3 /var/lib/lvyou-smsweb/data.db ".backup '$backup_db'" || exit
+  test "$(sqlite3 -readonly "$backup_db" 'PRAGMA integrity_check;')" = ok || exit
+  printf '已校验备份：%s\n' "$backup_db"
+)
+```
+
+备份含口令哈希和设备凭据，按私有文件保管。首次升级自动生成的保护快照在原盘，不能替代离盘备份；在切换前核对恢复副本能读取，切换期间发生的新增记录不会进入旧备份。
+
+**回滚：**先停服并另存升级后的数据库。选用相互匹配的旧程序、旧 unit/drop-ins、旧配置和升级前数据库副本。除非已经验证旧版兼容当前数据库，否则不要只换二进制。恢复库应放入独立数据目录并配好原服务用户的权限，不要混用旧 WAL/SHM。默认布局可借助同目录临时文件原子换回二进制：
+
+```sh
+sudo systemctl stop lvyou-smsweb
+sudo sh -eu -c '
+  dest=/opt/lvyou-smsweb/bin/lvyou-smsweb-rust
+  tmp=$(mktemp "$dest.rollback.XXXXXXXX")
+  cleanup() { rm -f "$tmp"; }
+  trap cleanup EXIT
+  install -m 0755 "$1" "$tmp"
+  mv -f "$tmp" "$dest"
+' sh /path/to/verified-old-binary
+# 恢复或切换配套数据库和配置，以及旧 unit/drop-ins 后：
+sudo systemctl daemon-reload
+sudo systemctl start lvyou-smsweb
+```
 
 ## 卸载
+
+以下命令仅适用于官方默认布局。先核对生效 unit、`BMDB`、环境文件与备份实际位置。自定义前缀可能把配置和数据放在程序目录内；不要直接递归删除自定义前缀或仍承载数据的目录。先备份数据库和配置，再决定仅删除哪些程序文件。
 
 保留数据（只停服务、删程序，env 与 DB 留待重装接管）：
 
@@ -223,7 +260,7 @@ sudo rm -rf /opt/lvyou-smsweb
 # 保留：/etc/lvyou-smsweb/env、/var/lib/lvyou-smsweb/
 ```
 
-彻底删除（含明文口令 env、DB、备份，一并清掉不留残留）：
+彻底删除默认布局下的配置、数据库及本地备份（不可撤销）。需另行核实外部备份和自定义路径，不要盲删；只有确认 `lvyou` 用户未被其他服务使用时才删除该用户：
 
 ```sh
 sudo systemctl disable --now lvyou-smsweb

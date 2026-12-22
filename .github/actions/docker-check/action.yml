@@ -56,6 +56,6 @@ runs:
         platforms: linux/amd64,linux/arm64
         outputs: type=cacheonly
         cache-from: type=gha
-    - name: Verify container startup and persistence
+    - name: Verify container startup, persistence and native installer
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/smoke.sh" "${{ steps.release.outputs.version }}"
