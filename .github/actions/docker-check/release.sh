@@ -17,8 +17,19 @@ old=tomllib.load(sys.stdin.buffer)["package"]["version"]
 new=sys.argv[1]
 if old != new and tuple(map(int,old.split("."))) < tuple(map(int,new.split("."))):
     print("bump")
+elif old == new:
+    print("same")
 ' "$version" > "$RUNNER_TEMP/lvyou-bump"
-  if ! grep -qx bump "$RUNNER_TEMP/lvyou-bump"; then exit 0; fi
+  if ! grep -qx bump "$RUNNER_TEMP/lvyou-bump"; then
+    # A failed pre-publish run may leave a bumped version with no release tag.
+    # Only an explicit trailer in this exact same-version main commit retries
+    # that version. The non-force tag push and SHA verification below still
+    # prevent replacing an existing release.
+    grep -qx same "$RUNNER_TEMP/lvyou-bump" || exit 0
+    trailers=$(git show -s --format=%B "$GITHUB_SHA" | git interpret-trailers --parse)
+    [[ $(grep -c '^Release-Requested:' <<< "$trailers" || true) == 1 ]] &&
+      grep -Fxq "Release-Requested: $version" <<< "$trailers" || exit 0
+  fi
   # Neither writer can move a tag. The other registry may have just created it.
   if ! git push origin "$GITHUB_SHA:$tag"; then
     echo "Checking if the other publisher created $tag"

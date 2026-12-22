@@ -44,6 +44,8 @@ runs:
         docker compose --env-file .env -f docker-compose.yml config --quiet
         docker compose --env-file .env -f compose.panel.yml config --quiet
         docker compose --env-file .env -f compose.bridge.yml config --quiet
+        LVYOU_HOST_IP=127.0.0.1 docker compose --env-file .env -f compose.bridge.yml config --quiet
+        LVYOU_HOST_IP='[::1]' docker compose --env-file .env -f compose.bridge.yml config --quiet
 
     # Warm the same Buildx builder used for local loads and the final push.
     - name: Build both platforms without publishing

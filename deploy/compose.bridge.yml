@@ -9,10 +9,9 @@ services:
     # 验证通过后如需开机自启，设 LVYOU_RESTART=unless-stopped 并重建容器。
     restart: "${LVYOU_RESTART:-on-failure:3}"
     ports:
-      - target: 8000
-        published: "${LVYOU_HOST_PORT:-18080}"
-        host_ip: "${LVYOU_HOST_IP:-}"
-        protocol: tcp
+      # Without an explicit binding, keep Docker's normal IPv4/IPv6 publication.
+      # A short mapping avoids an invalid empty host_ip on newer Compose.
+      - "${LVYOU_HOST_IP:+${LVYOU_HOST_IP}:}${LVYOU_HOST_PORT:-18080}:8000"
     environment:
       # 仅供设置页展示。切换网络模式时请同步更新或移除。
       BMNETWORKMODE: "bridge"
