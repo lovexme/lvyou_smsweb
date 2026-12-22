@@ -49,12 +49,13 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { startVisiblePoll } from '../utils/inbox54'
 
 import { api } from '../api/client'
 import { registerSessionReset } from '../utils/sessionReset'
+import { headerUnread, refreshHeaderUnread, setHeaderUnread } from '../utils/headerUnread'
 
 const navigation = [
   { to: '/dashboard', label: '设备', icon: 'devices' },
@@ -67,6 +68,7 @@ const navigation = [
 
 const props = defineProps({
   unreadTotal: { type: Number, default: null },
+  providesUnread: { type: Boolean, default: false },
   loading: { type: Boolean, default: false },
   scanning: { type: Boolean, default: false },
   cancelling: { type: Boolean, default: false },
@@ -84,45 +86,29 @@ const themeLabel = computed(() => props.isDark ? '切换到浅色模式' : '切�
 const cancelLabel = computed(() =>
   props.scanStatus?.status === 'saving' ? '正在保存' : props.cancelling ? '取消中' : '取消扫描'
 )
-const badgeCount = ref(null)
-const unreadCount = computed(() => props.unreadTotal ?? badgeCount.value)
+const unreadCount = computed(() => props.unreadTotal ?? headerUnread.value)
+watch(() => props.unreadTotal, setHeaderUnread, { immediate: true })
 const unreadBadge = computed(() => {
   const n = unreadCount.value
   if (!Number.isFinite(n) || n <= 0) return ''
   return n > 99 ? '99+' : String(n)
 })
 
-let unreadSeq = 0
-let busy = false
-async function loadUnread() {
-  if (props.unreadTotal != null || busy) return
-  busy = true
-  const seq = ++unreadSeq
-  try {
+function loadUnread() {
+  if (props.providesUnread || props.unreadTotal != null) return
+  return refreshHeaderUnread(async () => {
     const resp = await api.get('/api/inbox', { params: { page_size: 1 }, timeout: 15000 })
-    if (seq !== unreadSeq) return
-    const n = Number(resp && resp.data && resp.data.unread_count)
-    badgeCount.value = Number.isFinite(n) && n >= 0 ? n : null
-  } catch {
-    // 角标失败静默：收件箱未就绪/网络异常都不打扰当前页，
-    // 也不保留旧角标冒充最新未读数。
-    if (seq === unreadSeq) badgeCount.value = null
-  } finally {
-    busy = false
-  }
+    return resp?.data?.unread_count
+  })
 }
 
 let stopPoll
-function clearBadge() {
-  stopPoll?.()
-  unreadSeq++
-  badgeCount.value = null
-}
-const unregister = registerSessionReset(clearBadge)
-onUnmounted(() => { clearBadge(); unregister() })
+function stopUnread() { stopPoll?.() }
+const unregister = registerSessionReset(stopUnread)
+onUnmounted(() => { stopUnread(); unregister() })
 
 onMounted(() => {
-  if (props.unreadTotal != null) return
+  if (props.providesUnread || props.unreadTotal != null) return
   loadUnread()
   stopPoll = startVisiblePoll(loadUnread, 30000)
 })

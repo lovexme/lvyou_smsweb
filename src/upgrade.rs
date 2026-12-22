@@ -87,7 +87,7 @@ fn prepare(conn: &mut Connection, config: &Config, require: bool) -> ResultBox<(
             )?;
             tx.execute(
                 "INSERT INTO settings(key,value) VALUES(?1,?2)",
-                [setup::KEY, if config.setup_code_required { "pending" } else { setup::LAN }],
+                [setup::KEY, if config.setup_code_required { "pending" } else if config.setup_lan_only { setup::LAN } else { setup::OPEN }],
             )?;
             tx.commit()?;
         } else {

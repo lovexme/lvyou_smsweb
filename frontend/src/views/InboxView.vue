@@ -3,6 +3,7 @@
     <AppHeader
       :loading="loading"
       :unread-total="unreadCount"
+      provides-unread
       :is-dark="isDark"
       :show-scan="false"
       @refresh="reload(page)"
@@ -55,7 +56,7 @@
         <button
           v-if="tab === 'inbox'"
           class="toolbar-btn"
-          :disabled="loading || marking || unreadCount === 0"
+          :disabled="loading || marking || !(unreadCount > 0)"
           @click="updateRead(null)"
         >
           全部已读
@@ -186,7 +187,7 @@ const pages = ref(0)
 const keyword = ref('')
 const unreadOnly = ref(false)
 const statusFilter = ref('')
-const unreadCount = ref(0)
+const unreadCount = ref(null)
 const unmatchedCount = ref(0)
 const unmatchedEvents = ref([])
 const retentionDays = ref(90)
@@ -305,7 +306,7 @@ const _unregisterSessionReset = registerSessionReset(() => {
   keyword.value = ''
   unreadOnly.value = false
   statusFilter.value = ''
-  unreadCount.value = 0
+  unreadCount.value = null
   unmatchedCount.value = 0
   unmatchedEvents.value = []
   retentionDays.value = 90

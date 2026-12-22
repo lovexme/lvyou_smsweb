@@ -527,10 +527,11 @@ async fn lan_post(app: &Router, path: &str, data: Value, remote: &str, host: &st
 }
 
 #[tokio::test]
-async fn fresh_default_direct_lan_wizard_requires_no_code_and_rejects_nonlocal_or_cross_origin() {
+async fn explicit_lan_wizard_requires_no_code_and_rejects_nonlocal_or_cross_origin() {
     let volume = Volume::new();
     let mut cfg = volume.config();
     cfg.setup_code_required = false;
+    cfg.setup_lan_only = true;
     let app = build_app(upgrade::start(cfg.clone()).unwrap());
     assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], false);
     assert!(!volume.code_file().exists());
@@ -579,4 +580,56 @@ async fn old_pending_code_mode_never_silently_downgrades_on_upgrade() {
     assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], true);
     assert!(volume.code_file().exists());
     assert_eq!(lan_post(&app, COMPLETE, json!({"password": PASS}), "192.168.10.2:12345", "192.168.10.3:18080", Some("http://192.168.10.3:18080"), false).await.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn fresh_open_wizard_accepts_domain_https_and_proxy_then_closes() {
+    let volume = Volume::new();
+    let mut cfg = volume.config();
+    cfg.setup_code_required = false;
+    let app = build_app(upgrade::start(cfg.clone()).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], false);
+    assert!(!volume.code_file().exists());
+    let remote = "203.0.113.9:12345";
+    let host = "nas.example.test";
+    for origin in [None, Some("null"), Some("https://other.example.test"), Some("https://nas.example.test/path")] {
+        assert_eq!(lan_post(&app, INSPECT, json!({}), remote, host, origin, true).await.status, StatusCode::FORBIDDEN);
+    }
+    let origin = Some("https://nas.example.test");
+    lan_post(&app, INSPECT, json!({}), remote, host, origin, true).await.ok();
+    lan_post(&app, COMPLETE, json!({"password": PASS}), remote, host, origin, true).await.ok();
+    assert_eq!(lan_post(&app, COMPLETE, json!({"password": "Other-long-password"}), remote, host, origin, true).await.status, StatusCode::CONFLICT);
+    drop(app);
+    let reopened = build_app(upgrade::start(cfg).unwrap());
+    assert_eq!(request(&reopened, STATUS, Value::Null).await.body["required"], false);
+    assert_eq!(login(&reopened, PASS).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn old_pending_lan_mode_stays_protected_when_default_changes() {
+    let volume = Volume::new();
+    let mut cfg = volume.config();
+    cfg.setup_code_required = false;
+    cfg.setup_lan_only = true;
+    drop(build_app(upgrade::start(cfg.clone()).unwrap()));
+    cfg.setup_lan_only = false;
+    let app = build_app(upgrade::start(cfg).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], false);
+    assert_eq!(lan_post(&app, INSPECT, json!({}), "203.0.113.9:12345", "nas.example.test", Some("https://nas.example.test"), true).await.status, StatusCode::FORBIDDEN);
+    lan_post(&app, INSPECT, json!({}), "192.168.10.2:12345", "192.168.10.3:18080", Some("http://192.168.10.3:18080"), false).await.ok();
+}
+
+#[tokio::test]
+async fn fresh_open_pending_can_be_tightened_to_code_without_later_downgrade() {
+    let volume = Volume::new();
+    let mut cfg = volume.config();
+    cfg.setup_code_required = false;
+    drop(build_app(upgrade::start(cfg.clone()).unwrap()));
+    cfg.setup_code_required = true;
+    drop(build_app(upgrade::start(cfg.clone()).unwrap()));
+    assert!(volume.code_file().exists());
+    cfg.setup_code_required = false;
+    let app = build_app(upgrade::start(cfg).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], true);
+    assert_eq!(lan_post(&app, INSPECT, json!({}), "203.0.113.9:12345", "nas.example.test", Some("https://nas.example.test"), true).await.status, StatusCode::FORBIDDEN);
 }

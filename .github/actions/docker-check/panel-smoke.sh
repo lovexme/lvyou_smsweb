@@ -70,6 +70,13 @@ verify_setup() {
   "${http[@]}" "$origin/api/setup/status" |
     jq -e '.ok and .required == true and .code_required == false'
   docker exec "$project" test ! -e "$code_file"
+  # A browser on a domain/HTTPS reverse proxy can use the same first-run wizard.
+  # Exercise forwarded public authority and a rewritten upstream Host; use
+  # reserved fixture names only, with no public endpoint contacted.
+  "${http[@]}" -H 'Host: nas.example.test' -H 'Origin: https://nas.example.test' \
+    -H 'X-Forwarded-Proto: https' -H 'Content-Type: application/json' --data-binary '{}' "$origin/api/setup/inspect" | jq -e '.ok'
+  "${http[@]}" -H 'Host: backend:8000' \
+    -H 'Sec-Fetch-Site: same-origin' -H 'Content-Type: application/json' --data-binary '{}' "$origin/api/setup/inspect" | jq -e '.ok'
   denied=$(curl --noproxy '*' -sS --max-time 30 -o /dev/null -w '%{http_code}' -H 'Origin: http://localhost' -H 'Content-Type: application/json' --data-binary '{}' "$origin/api/setup/inspect")
   [[ "$denied" == 403 ]]
   "${http[@]}" "${setup_json[@]}" --data-binary '{}' "$origin/api/setup/inspect" |

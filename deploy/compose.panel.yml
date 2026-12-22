@@ -1,10 +1,10 @@
 # 仅用于 Linux 面板新装。
 # 不需要源码或 env_file。宿主端口由 SERVER_PORT 设置，无需添加端口映射。
-# 5.6.1 全新空库可预设 BMUIPASS 强密码；否则默认在可信内网直连向导中设置。
+# 5.6.2 全新空库可预设 BMUIPASS 强密码；否则默认直接打开管理台向导设置。
 # 旧部署升级应沿用原来的卷与配置，见 deploy/README.md。
 services:
   lvyou-smsweb:
-    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.6.1}"
+    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.6.2}"
     container_name: lvyou-smsweb
     # 验证通过后如需开机自启，设 LVYOU_RESTART=unless-stopped 并重建容器。
     restart: "${LVYOU_RESTART:-on-failure:3}"
@@ -25,7 +25,7 @@ services:
       BMPROBEINTERVALSECS:
       # 仅全新空库未预设密码时进入向导。已有登录密码只能通过网页修改。
       BMUIPASS:
-      # 可选：code 才需要读取 <BMDB>.setup-code；未设置时在可信内网直连向导。
+      # 可选：lan 限内网直连，code 才需要读取 <BMDB>.setup-code；未设置时直接网页向导（未初始化时可被抢占）。
       BMSETUPMODE:
     volumes:
       - lvyou-data:/var/lib/lvyou-smsweb

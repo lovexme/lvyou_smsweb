@@ -1,6 +1,7 @@
 <script setup>
 import { ref, watch, defineAsyncComponent, shallowRef, h } from 'vue'
 import { useAuthStore } from '../stores'
+import { useRouter } from 'vue-router'
 import { getSetupStatus } from '../api/setup'
 import { setupRequiresCode } from '../utils/setup'
 import LoginView from './LoginView.vue'
@@ -28,6 +29,7 @@ function setupComponent() {
 const setupView = shallowRef(setupComponent())
 function retrySetupLoad() { setupView.value = setupComponent() }
 const auth = useAuthStore()
+const router = useRouter()
 const setup = ref(null)
 const checking = ref(false)
 const unavailable = ref(false)
@@ -35,6 +37,13 @@ const attempts = ref(0)
 
 // 只有服务明确确认新装，才展示初始化界面。旧版、离线恢复和已有账户可正常登录。
 watch([() => auth.status, attempts], async ([status], _, onCleanup) => {
+  // SetupView restores the freshly issued session before routing. Keep the
+  // wizard mounted during that transition, rather than flashing the login
+  // form and cancelling the child's in-flight completion on unmount.
+  if (status === 'authed' && setup.value) {
+    await router.replace('/dashboard')
+    return
+  }
   setup.value = null
   checking.value = false
   unavailable.value = false

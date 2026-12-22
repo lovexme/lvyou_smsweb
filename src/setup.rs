@@ -1,4 +1,4 @@
-//! 仅全新空库允许可信内网直接初始化，亦支持一次性设置码。旧库缺失密码仍拒绝启动。
+//! 仅全新空库允许免码初始化，亦支持内网直连或一次性设置码。旧库缺失密码仍拒绝启动。
 //! 在 SQLite 写事务内核销设置码、保存密码和建立会话，避免并发覆盖或半完成。
 use crate::{
     auth,
@@ -26,6 +26,7 @@ use std::{
 
 pub(crate) const KEY: &str = "lvyou_setup_code_hash";
 pub(crate) const LAN: &str = "pending-lan";
+pub(crate) const OPEN: &str = "pending-open";
 
 pub(crate) fn needs_code(config: &Config) -> bool {
     config.ui_pass.is_empty() && !config.insecure_default_password
@@ -44,7 +45,7 @@ pub(crate) fn pending(conn: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     let marked: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1 AND (value='pending' OR value='pending-lan' OR length(value)=64))
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1 AND (value='pending' OR value='pending-lan' OR value='pending-open' OR length(value)=64))
           AND NOT EXISTS(SELECT 1 FROM settings WHERE key=?2)",
         [KEY, auth::SETTING_PASSWORD_HASH],
         |r| r.get(0),
@@ -128,11 +129,17 @@ pub(crate) fn credentials(config: &Config, db: &Db) -> Result<(String, String), 
         .map_err(|e| e.to_string())
     };
     let pending = pending(&tx).map_err(|e| e.to_string())?;
-    let lan = pending && !config.setup_code_required && read(KEY)?.as_deref() == Some(LAN);
+    let marker = read(KEY)?;
+    // Never widen a previously protected pending setup on restart. Explicit lan
+    // tightens a fresh open wizard; a signed code never becomes code-less.
+    let lan = pending && !config.setup_code_required && (marker.as_deref() == Some(LAN) || (config.setup_lan_only && marker.as_deref() == Some(OPEN)));
+    let open = pending && !config.setup_code_required && !config.setup_lan_only && marker.as_deref() == Some(OPEN);
     let hash = match read(auth::SETTING_PASSWORD_HASH)? {
         Some(h) if !h.is_empty() => h,
         None if pending && needs_code(config) && !config.require_existing_db => {
-            if !lan {
+            if lan {
+                save(KEY, LAN)?;
+            } else if !open {
                 save(KEY, &issue_code(&config.db_path)?)?;
             }
             String::new()
@@ -168,7 +175,10 @@ pub(crate) fn credentials(config: &Config, db: &Db) -> Result<(String, String), 
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
-    if hash.is_empty() && lan {
+    if hash.is_empty() && open {
+        eprintln!("首次启动：请打开管理台设置管理员密码。设置完成前，任何能访问该面板的人均可先完成初始化；请立即设置，勿分享未初始化地址。");
+        remove_code(&config.db_path);
+    } else if hash.is_empty() && lan {
         eprintln!("首次启动：请在可信内网直接访问 NAS 内网 IP 和监听端口完成设置。初始化前不要公开映射面板。");
         remove_code(&config.db_path);
     } else if hash.is_empty() {
@@ -185,7 +195,7 @@ pub(crate) fn credentials(config: &Config, db: &Db) -> Result<(String, String), 
 pub(crate) async fn status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let required = state.setup_required.load(Ordering::Acquire);
     // DB error must fail secure (the UI will not assume LAN access).
-    let code_required = required && state.db.get_setting(KEY).ok().flatten().as_deref() != Some(LAN);
+    let code_required = required && !matches!(state.db.get_setting(KEY).ok().flatten().as_deref(), Some(LAN | OPEN));
     Json(json!({"ok":true,"required":required,"code_required":code_required,"version":routes::VERSION}))
 }
 
@@ -328,6 +338,64 @@ fn direct_lan_setup(addr: SocketAddr, local: Option<SocketAddr>, headers: &Heade
     direct_lan_setup_with(addr, local, headers, current_on_link_v6)
 }
 
+// A first-run claim is deliberately available to whoever reaches an empty,
+// uninitialized instance. This guard prevents cross-site browser submissions;
+// it is not identity proof. HTTP/HTTPS reverse proxies may rewrite Host.
+fn open_setup_origin(headers: &HeaderMap) -> bool {
+    let single = |name: &'static str| -> Option<&str> {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        if values.next().is_some() { return None; }
+        Some(value)
+    };
+    // Cross-site browsers cannot set or forge Fetch Metadata. Some browsers
+    // omit Origin for a same-origin JSON POST, so explicit same-origin metadata
+    // alone is valid when Origin is absent (never when malformed/duplicated).
+    let same_origin = if headers.contains_key("sec-fetch-site") {
+        if single("sec-fetch-site") != Some("same-origin") { return false; }
+        true
+    } else { false };
+    let explicit_origin = headers.contains_key("origin");
+    let source = if explicit_origin {
+        let Some(origin) = single("origin") else { return false; };
+        origin
+    } else {
+        if same_origin { return true; }
+        // Non-secure HTTP browsers may omit Fetch Metadata and Origin. A
+        // single Referer can still establish the page's public authority.
+        let Some(referer) = single("referer") else { return false; };
+        referer
+    };
+    let Ok(uri) = source.parse::<axum::http::Uri>() else { return false; };
+    let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else { return false; };
+    if !matches!(scheme, "http" | "https") || authority.as_str().contains('@')
+        || authority.host().is_empty() || (explicit_origin && source != format!("{scheme}://{authority}")) {
+        return false;
+    }
+    // Fetch Metadata is browser-controlled; a modern browser performing the
+    // same-origin JSON request remains same-origin even when upstream Host is
+    // rewritten. Reject explicitly cross-origin metadata, including same-site.
+    if same_origin { return true; }
+    // Older clients: require the public authority to be preserved or forwarded.
+    // Forwarding fields are NOT used to establish client identity or trust.
+    let matches_authority = |h: &str| h.parse::<axum::http::uri::Authority>().ok()
+        .is_some_and(|host| host.as_str().eq_ignore_ascii_case(authority.as_str()));
+    if ["host", "x-forwarded-host"].iter().any(|&name| single(name).is_some_and(matches_authority)) {
+        return true;
+    }
+    // Support the standardized single-hop Forwarded host parameter. Reject
+    // chains/ambiguous hosts rather than guessing which public authority wins.
+    let Some(forwarded) = single("forwarded").filter(|v| !v.contains(',')) else { return false; };
+    let mut hosts = forwarded.split(';').filter_map(|entry| {
+        let (name, value) = entry.trim().split_once('=')?;
+        name.trim().eq_ignore_ascii_case("host").then_some(value.trim())
+    });
+    let Some(host) = hosts.next() else { return false; };
+    if hosts.next().is_some() { return false; }
+    let host = host.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(host);
+    matches_authority(host)
+}
+
 fn verify(state: &AppState, addr: SocketAddr, local: Option<SocketAddr>, headers: &HeaderMap, code: &str) -> ApiResult<String> {
     if !state.setup_required.load(Ordering::Acquire) {
         return Err(finished());
@@ -335,7 +403,7 @@ fn verify(state: &AppState, addr: SocketAddr, local: Option<SocketAddr>, headers
     let ip = addr.ip().to_string();
     if !platform::rate_check_and_add(state, "setup_ip", &ip, 5, 60).map_err(unavailable)? {
         return Err(ApiError::too_many_requests(
-            "设置码尝试过于频繁，请稍后重试",
+            "首次设置尝试过于频繁，请稍后重试",
         ));
     }
     let expected = state
@@ -343,6 +411,13 @@ fn verify(state: &AppState, addr: SocketAddr, local: Option<SocketAddr>, headers
         .get_setting(KEY)
         .map_err(unavailable)?
         .ok_or_else(finished)?;
+    if expected == OPEN {
+        if !open_setup_origin(headers) {
+            return Err(ApiError::forbidden("首次设置请求来源异常，请直接打开管理台页面后重新设置。"));
+        }
+        let _ = platform::rate_release_one(state, "setup_ip", &ip);
+        return Ok(OPEN.to_owned());
+    }
     if expected == LAN {
         if !direct_lan_setup(addr, local, headers) {
             return Err(ApiError::forbidden("请从可信内网用 NAS 的 IPv4 或同链路 IPv6 地址及端口直接打开管理台完成首次设置（不经反代；IPv6 容器须能确认该网段）。"));
@@ -521,5 +596,50 @@ mod lan_ipv6_tests {
         headers.remove("x-forwarded-for");
         headers.insert("origin","http://example.test".parse().unwrap());
         assert!(!direct_lan_setup_with(peer,local,&headers,check));
+    }
+}
+
+#[cfg(test)]
+mod open_origin_tests {
+    use super::*;
+    fn headers(origin: &str, host: &str, site: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("origin", origin.parse().unwrap());
+        h.insert("host", host.parse().unwrap());
+        if let Some(site) = site { h.insert("sec-fetch-site", site.parse().unwrap()); }
+        h
+    }
+    #[test]
+    fn same_origin_proxy_host_rewrite_and_legacy_host_preserving() {
+        let mut h = headers("https://nas.example.test", "backend:8000", Some("same-origin"));
+        assert!(open_setup_origin(&h));
+        h.remove("origin");
+        assert!(open_setup_origin(&h));
+        h.insert("origin", "https://nas.example.test".parse().unwrap());
+        h.remove("sec-fetch-site");
+        assert!(!open_setup_origin(&h));
+        h.insert("x-forwarded-host", "nas.example.test".parse().unwrap());
+        assert!(open_setup_origin(&h));
+        h.remove("x-forwarded-host");
+        h.insert("forwarded", "for=192.0.2.1;host=nas.example.test;proto=https".parse().unwrap());
+        assert!(open_setup_origin(&h));
+        assert!(open_setup_origin(&headers("http://[::1]:18080", "[::1]:18080", None)));
+        h.remove("origin");
+        h.insert("referer", "http://nas.example.test/static/login".parse().unwrap());
+        assert!(open_setup_origin(&h));
+        h.insert("referer", "http://foreign.example.test/".parse().unwrap());
+        assert!(!open_setup_origin(&h));
+    }
+    #[test]
+    fn malformed_or_cross_site_browser_request_denied() {
+        for site in ["same-site", "cross-site", "none"] {
+            assert!(!open_setup_origin(&headers("https://nas.example.test", "nas.example.test", Some(site))));
+        }
+        for origin in ["null", "file://nas.example.test", "https://nas.example.test/path", "https://a@nas.example.test", "https://nas.example.test/"] {
+            assert!(!open_setup_origin(&headers(origin, "nas.example.test", Some("same-origin"))));
+        }
+        let mut h = headers("https://nas.example.test", "nas.example.test", Some("same-origin"));
+        h.append("origin", "https://other.example.test".parse().unwrap());
+        assert!(!open_setup_origin(&h));
     }
 }

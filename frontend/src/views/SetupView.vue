@@ -1,6 +1,5 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores'
 import { useNoticeStore } from '../stores/notice'
 import { useTheme } from '../composables/useTheme'
@@ -16,7 +15,6 @@ const props = defineProps({ version: { type: String, default: '' }, codeRequired
 const emit = defineEmits(['closed', 'recheck'])
 const auth = useAuthStore()
 const notice = useNoticeStore()
-const router = useRouter()
 const { isDark, toggleTheme } = useTheme()
 const themeTitle = computed(() => isDark.value ? '切换到浅色模式' : '切换到深色模式')
 const deployment = ref(null)
@@ -36,7 +34,7 @@ const confirmField = ref(null)
 const formTitle = ref(null)
 const warning = ref(null)
 const lanDenied = ref(false)
-const lanHint = '请在可信内网直连 NAS 的 IPv4 地址或同链路 IPv6 地址（http://[IPv6]:端口）。不要通过公网域名或反向代理首设。'
+const setupHint = '请使用当前管理台地址重新打开设置页面后重试。'
 // 仅当前页面持有，不写入路由、Pinia 或浏览器存储。
 let verifiedCode = ''
 let active = true
@@ -94,7 +92,7 @@ async function inspect(value) {
       reset()
       if (!props.codeRequired) {
         lanDenied.value = true
-        message.value = lanHint
+        message.value = errText(e, setupHint)
         return
       }
     }
@@ -136,7 +134,7 @@ async function finish() {
       if (status === 403) {
         reset()
         lanDenied.value = !props.codeRequired
-        message.value = props.codeRequired ? '设置码已失效，请读取最新的设置码并重新验证。' : lanHint
+        message.value = props.codeRequired ? '设置码已失效，请读取最新的设置码并重新验证。' : errText(e, setupHint)
         return
       }
       // 响应丢失时先确认服务状态，不自动重发密码或覆盖另一窗口刚完成的设置。
@@ -159,7 +157,8 @@ async function finish() {
     if (!active) return
     if (!signedIn) return leaveForLogin('初始化已完成，请使用管理员密码登录。')
     notice.set('管理员账户已就绪', 'ok')
-    await router.replace('/dashboard')
+    // EntryView owns the post-authentication navigation. Avoid issuing a
+    // competing router.replace while its lazy dashboard route is resolving.
   } finally {
     action.value = ''
   }
@@ -192,7 +191,7 @@ async function finish() {
             <div class="mark"><AppIcon name="lock" :size="22"/></div>
             <div>
               <h2 id="setup-auto-title">首次设置</h2>
-              <p>在可信内网设置管理员密码后即可使用绿邮。</p>
+              <p>设置管理员密码后即可使用绿邮。</p>
             </div>
           </div>
           <p v-if="busy" role="status"><span class="spinner spinner-sm" aria-hidden="true"></span> 正在检查部署环境…</p>
@@ -209,7 +208,7 @@ async function finish() {
             <div>
               <h2 id="account-title" ref="formTitle" tabindex="-1">设置管理员密码</h2>
               <p>完成设置后自动进入设备管理。</p>
-              <p v-if="!codeRequired" class="note">请在可信内网立即完成设置；设置前不要对外开放或共享面板。</p>
+              <p v-if="!codeRequired" class="note">请立即完成设置。初始化前，任何能访问面板的人都可能先设置管理员密码。</p>
             </div>
           </div>
           <form id="setup-form" novalidate @submit.prevent="finish">

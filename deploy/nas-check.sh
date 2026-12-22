@@ -54,7 +54,7 @@ END {
  if (readerr) {print "未能获取日志，请在面板查看。"; exit}
  if(upgrade) print "• 配置或升级保护，核对 BMCONFIG/项目变量、旧数据卷、数据库文件和升级备份"
  if(p) print "• 面板初始化密码或配置提示"
- if(setup) print "• 日志中有首次设置提示。新装默认从可信内网直连向导；启用 BMSETUPMODE=code 才需从数据卷取码。升级出现首设时请先停服核对原卷。"
+ if(setup) print "• 日志中有首次设置提示。新装默认直接网页向导（含域名/反代）；启用 BMSETUPMODE=code 才需从数据卷取码。升级出现首设时请先停服核对原卷。"
  if(port) print "• 端口配置或占用"
  if(db) print "• 数据库路径、只读挂载或权限"
  if(locked) print "• 数据库被占用，检查并行运行的旧实例"

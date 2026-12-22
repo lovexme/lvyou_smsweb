@@ -5,6 +5,7 @@ import { useAuthStore } from '../stores'
 import { storeToRefs } from 'pinia'
 import { useTheme } from '../composables/useTheme'
 import { useOperationsStore } from '../stores/operations'
+import AppIcon from '../components/AppIcon.vue'
 import AppHeader from '../components/AppHeader.vue'
 import BackupPanel from '../components/BackupPanel.vue'
 import DatabasePanel from '../components/DatabasePanel.vue'
@@ -14,6 +15,7 @@ const { isDark, toggleTheme } = useTheme()
 const auth = useAuthStore()
 const route = useRoute(), router = useRouter()
 const tabs = { overview: '运行概览', alerts: '设备告警', tasks: '批量任务', backups: '配置备份', database:'数据库备份', timeline:'设备时间线' }
+const tabIcons = { overview: 'chart', alerts: 'bell', tasks: 'tasks', backups: 'archive', database: 'database', timeline: 'clock' }
 const tab = computed(() => Object.hasOwn(tabs, route.query.tab) ? route.query.tab : 'overview')
 const ops = useOperationsStore()
 const { busy, report, error, notice, notify, notifyHelp, prompting } = storeToRefs(ops)
@@ -51,10 +53,20 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
   <div class="page-shell">
     <AppHeader :show-scan="false" :loading="busy" :is-dark="isDark" @refresh="load"
       @open-settings="router.push('/settings')" @toggle-theme="toggleTheme" @logout="logout" />
-    <nav class="tab-bar ops-tabs" aria-label="运维">
+    <nav class="ops-tabs" aria-label="运维子导航">
       <router-link v-for="(name,key) in tabs" :key="key" :to="{path:'/operations',query:{tab:key}}"
-        class="tab-btn" :class="{active:key===tab}">
-        {{ name }}<span class="dot" v-if="key==='alerts' && report?.warnings.length"> {{ report.warnings.length }}</span>
+        custom v-slot="{ href, navigate }">
+        <a :href="href" class="ops-tab" :class="{active:key===tab}"
+          :aria-current="key===tab ? 'page' : undefined"
+          :aria-label="key==='alerts' && report?.warnings.length ? `${name}，${report.warnings.length} 台设备告警` : undefined"
+          @click="navigate">
+          <AppIcon :name="tabIcons[key]" :size="18" />
+          <span class="ops-tab-label">{{ name }}</span>
+          <span v-if="key==='alerts' && report?.warnings.length" class="ops-tab-badge"
+            aria-hidden="true">
+            {{ report.warnings.length > 99 ? '99+' : report.warnings.length }}
+          </span>
+        </a>
       </router-link>
     </nav>
     <div v-if="notice" class="ops-row" role="status">
@@ -143,7 +155,24 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
 <style scoped>
 .trend{display:flex;gap:4px}.trend .ops-track{flex:1;max-width:44px;height:96px;margin:10px 0}
 
-.ops-tabs{display:flex;flex-wrap:wrap;gap:4px}.ops-tabs .tab-btn{flex:1 1 auto;text-decoration:none;text-align:center;padding:11px 8px}
+.ops-tabs { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:8px; margin-bottom:18px; }
+.ops-tab {
+  min-width:0; min-height:44px; padding:8px; display:flex; align-items:center; justify-content:center; gap:6px;
+  border:1px solid var(--border-light); border-radius:var(--radius-md); background:var(--bg-card);
+  color:var(--text-secondary); font-size:14px; line-height:1.4; font-weight:600; text-decoration:none;
+}
+.ops-tab svg { flex:none; }
+.ops-tab-label { overflow-wrap:anywhere; text-align:center; }
+.ops-tab:hover { border-color:var(--primary); color:var(--text-primary); }
+.ops-tab.active { border-color:var(--primary); background:var(--primary-glow); color:var(--text-primary); box-shadow:var(--shadow-sm); }
+.ops-tab:focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
+.ops-tab-badge {
+  flex:none; min-width:18px; padding:0 4px; border-radius:999px; background:var(--warning-glow);
+  color:var(--text-primary); border:1px solid var(--warning); text-align:center; font-size:11px; line-height:16px;
+  font-variant-numeric:tabular-nums;
+}
+@media(max-width:1024px) { .ops-tabs { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+@media(max-width:560px) { .ops-tabs { grid-template-columns:repeat(2,minmax(0,1fr)); } .ops-tab { font-size:13px; } }
 .ops-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:18px 0}
 .ops-grid>* , .ops-card{display:block;background:var(--bg-card);border:1px solid var(--border-light);border-radius:var(--radius-lg);padding:20px;text-decoration:none;color:var(--text-primary)}
 .ops-grid a:hover{border-color:var(--primary)}.ops-grid strong{display:block;margin-top:8px;font-size:25px;font-variant-numeric:tabular-nums}
@@ -156,5 +185,5 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
 .ops-bars>div{display:flex;flex-direction:column;justify-content:flex-end;min-width:0}
 .ops-track{background:var(--bg-input);margin:8px auto;height:146px;border-radius:6px;width:68%;display:flex;align-items:flex-end;overflow:hidden}
 .ops-track i{display:block;width:100%;background:var(--primary);border-radius:5px 5px 0 0}
-@media(max-width:760px){.ops-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.ops-grid>*,.ops-card{padding:12px}.ops-bars{gap:2px;font-size:11px}.ops-tabs .tab-btn{font-size:13px;padding:10px 5px}.ops-grid span{font-size:12px}}
+@media(max-width:760px){.ops-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.ops-grid>*,.ops-card{padding:12px}.ops-bars{gap:2px;font-size:11px}.ops-grid span{font-size:12px}}
 </style>
