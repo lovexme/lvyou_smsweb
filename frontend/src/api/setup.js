@@ -1,4 +1,5 @@
 import { api, ensureOk } from './client'
+import { setupPayload } from '../utils/setup'
 
 export async function getSetupStatus() {
   const { data } = await api.get('/api/setup/status', { timeout: 6000 })
@@ -7,7 +8,7 @@ export async function getSetupStatus() {
 }
 
 export async function inspectSetup(code) {
-  const { data } = await api.post('/api/setup/inspect', { code }, { timeout: 15000 })
+  const { data } = await api.post('/api/setup/inspect', setupPayload(code), { timeout: 15000 })
   ensureOk(data, '身份验证失败')
   if (data?.ok !== true || !data.username || data.deployment?.ok !== true) {
     throw new Error('未能读取部署信息')
@@ -16,7 +17,7 @@ export async function inspectSetup(code) {
 }
 
 export async function completeSetup(code, password) {
-  const { data } = await api.post('/api/setup/complete', { code, password })
+  const { data } = await api.post('/api/setup/complete', setupPayload(code, password))
   if (data?.ok !== true) throw new Error('无法确认设置结果')
   return data
 }

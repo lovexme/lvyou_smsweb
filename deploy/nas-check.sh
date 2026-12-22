@@ -38,12 +38,12 @@ echo "最近 200 行日志的关键词分类，仅供定位，未输出日志原
 ( docker logs --tail 200 "$id" 2>&1 || printf '\n__LVYOU_LOG_READ_FAILED__\n' ) |
 awk '
 /^__LVYOU_LOG_READ_FAILED__$/ {readerr=1}
-/BMREQUIREDB|升级前检查失败|升级保护|无法识别绿邮数据表|保护备份/ {upgrade=1}
+/BMCONFIG|BMREQUIREDB|升级前检查失败|升级保护|无法识别绿邮数据表|保护备份/ {upgrade=1}
 /BMUIPASS|初始口令|默认口令/ {p=1}
-/一次性设置码/ {setup=1}
+/首次启动.*(首次设置|向导)|一次性设置码|BMSETUPMODE/ {setup=1}
 /无法写入设置码文件|清理设置码文件失败/ {db=1}
 /address already in use|Address already in use|占用|SERVER_PORT|端口.*整数/ {port=1}
-/unable to open database file|readonly database|Permission denied|数据库目录|仅可读|无法读写|目录权限|Read-only file system/ {db=1}
+/unable to open database file|readonly database|Permission denied|数据库目录|仅可读|无法读写|目录权限|Read-only file system|无法收紧数据库文件|数据库文件必须是普通文件|数据库及其辅助文件必须是普通文件/ {db=1}
 /database is locked|database table is locked|SQLITE_BUSY/ {locked=1}
 /No space left on device|database or disk is full/ {full=1}
 /no such column|duplicate column name|no such table|migration failed/ {schema=1}
@@ -52,9 +52,9 @@ awk '
 /配置错误|启动失败|Application startup failed|Error loading ASGI/ {start=1}
 END {
  if (readerr) {print "未能获取日志，请在面板查看。"; exit}
- if(upgrade) print "• 升级保护，核对旧数据卷、数据库文件和升级备份"
+ if(upgrade) print "• 配置或升级保护，核对 BMCONFIG/项目变量、旧数据卷、数据库文件和升级备份"
  if(p) print "• 面板初始化密码或配置提示"
- if(setup) print "• 日志中有首次设置提示。新装请从数据卷取码，升级后若出现首次设置页面，请先停服核对原卷。"
+ if(setup) print "• 日志中有首次设置提示。新装默认从可信内网直连向导；启用 BMSETUPMODE=code 才需从数据卷取码。升级出现首设时请先停服核对原卷。"
  if(port) print "• 端口配置或占用"
  if(db) print "• 数据库路径、只读挂载或权限"
  if(locked) print "• 数据库被占用，检查并行运行的旧实例"

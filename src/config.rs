@@ -23,6 +23,8 @@ pub struct Config {
     pub ui_pass: String,
     pub db_path: PathBuf,
     pub require_existing_db: bool,
+    /// 高安全首次安装可选择原有设置码模式，默认可信内网直接引导。
+    pub setup_code_required: bool,
     pub scan_cidr: String,
     /// BMSTATIC 外部静态目录覆盖；None=用二进制内嵌前端（阶段3）。
     pub static_dir: Option<PathBuf>,
@@ -245,6 +247,11 @@ impl Config {
         if !matches!(cookie_samesite.as_str(), "lax" | "strict" | "none") {
             cookie_samesite = "lax".to_string();
         }
+        let setup_code_required = match get("BMSETUPMODE").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "" | "lan" => false,
+            "code" => true,
+            _ => return Err(ConfigError("BMSETUPMODE 只支持 lan 或 code".into())),
+        };
         let cfg = Config {
             ui_user,
             ui_pass,
@@ -252,6 +259,7 @@ impl Config {
                 &get("BMREQUIREDB").unwrap_or_default(),
             )
             .map_err(ConfigError)?,
+            setup_code_required,
             scan_cidr: get("BMSCANCIDR").unwrap_or_default(),
             db_path: PathBuf::from(
                 get("BMDB").unwrap_or_else(|| "/opt/board-manager/data/data.db".to_string()),
@@ -383,11 +391,35 @@ impl Config {
                     .to_string(),
             ));
         }
-        if self.ui_pass == "admin" {
+        if self.ui_pass.trim() == "admin" {
             return Err(ConfigError(
                 "拒绝启动：BMUIPASS 为默认口令 'admin'（admin/admin）。请设置非默认强口令后重试；仅本地开发可设 BMINSECURE_DEFAULT_PASSWORD=1 放行。"
                     .to_string(),
             ));
+        }
+        if self.ui_pass.trim().is_empty() || self.ui_pass.chars().count() < 8 {
+            return Err(ConfigError("拒绝启动：初始 BMUIPASS 至少需要 8 个字符，且不能全为空白。".into()));
+        }
+        Ok(())
+    }
+
+    /// 环境变量优先，但不能静默关闭配置文件已启用的旧库保护。
+    fn overlay_env(
+        map: &mut HashMap<String, String>,
+        env: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<(), ConfigError> {
+        for (k, v) in env {
+            if k == "BMREQUIREDB" {
+                let protected = map.get(&k).is_some_and(|old| {
+                    crate::upgrade::require_db(old).unwrap_or(false)
+                });
+                if protected && !crate::upgrade::require_db(&v).map_err(ConfigError)? {
+                    return Err(ConfigError(
+                        "BMCONFIG 已启用 BMREQUIREDB，环境变量不能静默关闭升级保护；请核对原卷和两处配置".into(),
+                    ));
+                }
+            }
+            map.insert(k, v);
         }
         Ok(())
     }
@@ -402,9 +434,7 @@ impl Config {
                 map = parse_config_text(&text);
             }
         }
-        for (k, v) in std::env::vars() {
-            map.insert(k, v);
-        }
+        Self::overlay_env(&mut map, std::env::vars())?;
         Self::from_map(&map)
     }
 }
@@ -412,6 +442,37 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_modes_default_to_lan_and_validate_explicit_code_mode() {
+        let mut map = HashMap::new();
+        assert!(!Config::from_map(&map).unwrap().setup_code_required);
+        map.insert("BMSETUPMODE".into(), "code".into());
+        assert!(Config::from_map(&map).unwrap().setup_code_required);
+        map.insert("BMSETUPMODE".into(), "unknown".into());
+        assert!(Config::from_map(&map).is_err());
+    }
+
+    #[test]
+    fn explicit_env_cannot_weaken_file_upgrade_guard() {
+        let mut map = parse_config_text("BMREQUIREDB=yes");
+        assert!(Config::overlay_env(&mut map, [("BMREQUIREDB".into(), "0".into())]).is_err());
+        Config::overlay_env(&mut map, [("BMREQUIREDB".into(), "1".into())]).unwrap();
+        assert!(Config::from_map(&map).unwrap().require_existing_db);
+    }
+
+    #[test]
+    fn initial_environment_password_matches_setup_minimum() {
+        for (pass, valid) in [
+            ("1", false),
+            ("        ", false),
+            ("  admin  ", false),
+            ("八字强口令测试用", true),
+        ] {
+            let map = HashMap::from([("BMUIPASS".into(), pass.into())]);
+            assert_eq!(Config::from_map(&map).unwrap().validate_initial_password().is_ok(), valid);
+        }
+    }
 
     #[test]
     fn nas_settings_work_in_config_file_and_reject_typos_in_guard() {

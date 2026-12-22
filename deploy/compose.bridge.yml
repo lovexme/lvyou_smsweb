@@ -1,29 +1,36 @@
 # Linux NAS 的 Bridge 新装模板。建议填写板子所在的 BMSCANCIDR。
 # 宿主端口由 LVYOU_HOST_PORT 设置，容器内监听 8000。请限制面板可访问的网络。
-# 5.6.0 全新空库可预设 BMUIPASS 强密码，或留空后从数据卷读取 data.db.setup-code。
+# 5.6.1 全新空库可预设 BMUIPASS 强密码；否则默认在可信内网直连向导中设置。
 # 旧部署升级应沿用原来的卷与配置，见 deploy/README.md。
 services:
   lvyou-smsweb:
-    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.6.0}"
+    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.6.1}"
     container_name: lvyou-smsweb
     # 验证通过后如需开机自启，设 LVYOU_RESTART=unless-stopped 并重建容器。
     restart: "${LVYOU_RESTART:-on-failure:3}"
     ports:
-      - "${LVYOU_HOST_PORT:-18080}:8000"
+      - target: 8000
+        published: "${LVYOU_HOST_PORT:-18080}"
+        host_ip: "${LVYOU_HOST_IP:-}"
+        protocol: tcp
     environment:
       # 仅供设置页展示。切换网络模式时请同步更新或移除。
       BMNETWORKMODE: "bridge"
       # 可指定板子的私有 IPv4 网段。多网卡时也可在页面选择。
-      BMSCANCIDR: "${BMSCANCIDR:-}"
+      BMSCANCIDR:
       # 仅已初始化的 Rust 面板升级时设为 1，拒绝在错挂的空卷上新建库。
-      BMREQUIREDB: "${BMREQUIREDB:-0}"
+      BMREQUIREDB:
       SERVER_PORT: "8000"
+      BMCONFIG:
+      BMDB: "${BMDB:-/var/lib/lvyou-smsweb/data.db}"
       BMUIUSER: "${BMUIUSER:-admin}"
       # 未设置时由程序取默认值；显式 0 关闭后台探活。
-      BMHEARTBEATWINDOWSECS: "${BMHEARTBEATWINDOWSECS:-}"
-      BMPROBEINTERVALSECS: "${BMPROBEINTERVALSECS:-}"
-      # 仅全新空库未预设密码时生成 <BMDB>.setup-code。已有登录密码只能通过网页修改。
-      BMUIPASS: "${BMUIPASS:-}"
+      BMHEARTBEATWINDOWSECS:
+      BMPROBEINTERVALSECS:
+      # 仅全新空库未预设密码时进入向导。已有登录密码只能通过网页修改。
+      BMUIPASS:
+      # 可选：code 才需要读取 <BMDB>.setup-code；未设置时在可信内网直连向导。
+      BMSETUPMODE:
     volumes:
       - lvyou-data:/var/lib/lvyou-smsweb
     read_only: true

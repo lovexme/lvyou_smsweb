@@ -25,3 +25,14 @@ export function portExample(deployment, raw) {
   if (deployment.container && mode !== 'host') settings.push({ title: 'Bridge 端口映射（宿主机 → 容器）', value: Number(value) + ':' + deployment.port })
   return settings
 }
+
+
+// Legacy servers omit code_required and still require a code.
+export function setupRequiresCode(status) { return status?.code_required !== false }
+
+export function setupPayload(code, password) {
+  return {
+    ...(typeof code === 'string' && code.length ? { code } : {}),
+    ...(password === undefined ? {} : { password })
+  }
+}

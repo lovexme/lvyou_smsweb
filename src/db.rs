@@ -654,6 +654,50 @@ fn check_db_directory(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("无法删除临时文件 {}: {e}。{DB_WRITE_HINT}", probe.display()))
 }
 
+#[cfg(unix)]
+fn restrict_db_permissions(path: &Path, require_private: bool) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let file = Path::new(&name);
+        let context = |e| format!("无法收紧数据库文件 {} 的权限: {e}。{DB_WRITE_HINT}", file.display());
+        let meta = match std::fs::symlink_metadata(file) {
+            Ok(meta) => meta,
+            Err(e) if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(context(e)),
+        };
+        if !meta.is_file() {
+            return Err(format!("数据库及其辅助文件必须是普通文件: {}。{DB_WRITE_HINT}", file.display()));
+        }
+        if meta.permissions().mode() & 0o7777 != 0o600 {
+            let handle = std::fs::File::open(file).map_err(context)?;
+            let opened = handle.metadata().map_err(context)?;
+            if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+                return Err(format!("数据库文件在权限检查期间发生变化: {}。{DB_WRITE_HINT}", file.display()));
+            }
+            let changed = handle.set_permissions(std::fs::Permissions::from_mode(0o600));
+            let current = std::fs::symlink_metadata(file).map_err(context)?;
+            if !current.is_file() || (current.dev(), current.ino()) != (opened.dev(), opened.ino()) {
+                return Err(format!("数据库文件在权限检查期间发生变化: {}。{DB_WRITE_HINT}", file.display()));
+            }
+            if current.permissions().mode() & 0o7777 != 0o600 {
+                let reason = changed.err().map(|e| e.to_string())
+                    .unwrap_or_else(|| "挂载未应用权限变更".to_owned());
+                let diagnostic = format!(
+                    "无法收紧数据库文件 {} 的权限（当前 {:04o}）: {reason}。{DB_WRITE_HINT}",
+                    file.display(), current.permissions().mode() & 0o7777,
+                );
+                if require_private {
+                    return Err(diagnostic);
+                }
+                eprintln!("警告：{diagnostic}。保留已有数据库访问权限；请由管理员核对 NAS ACL");
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::open_checked(path, false, |_| Ok(()))
@@ -672,6 +716,13 @@ impl Db {
         {
             return Err(format!("BMREQUIREDB=1，未找到旧数据库。{DB_WRITE_HINT}"));
         }
+        #[cfg(unix)]
+        let require_private = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => meta.len() == 0,
+            Ok(_) => return Err(format!("数据库文件必须是普通文件，不支持符号链接: {}。{DB_WRITE_HINT}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => return Err(format!("无法检查数据库文件: {e}。{DB_WRITE_HINT}")),
+        };
         check_db_directory(path)?;
         if path.is_dir() {
             return Err(format!(
@@ -708,12 +759,9 @@ impl Db {
         {
             return Err(format!("数据库 {} 仅可读。{DB_WRITE_HINT}", path.display()));
         }
-        before_migration(&mut conn)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
+        restrict_db_permissions(path, require_private)?;
+        before_migration(&mut conn)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA busy_timeout=5000;
@@ -790,21 +838,7 @@ impl Db {
         // DB 含口令哈希/设备凭据/配置快照，收紧为 0600（原版未收紧，P1）。
         // -wal/-shm 运行期含同等敏感页，一并收紧（D路审查实测曾为 0640）。
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for suffix in ["", "-wal", "-shm"] {
-                let f = if suffix.is_empty() {
-                    path.to_path_buf()
-                } else {
-                    let mut os = path.as_os_str().to_owned();
-                    os.push(suffix);
-                    std::path::PathBuf::from(os)
-                };
-                if f.exists() {
-                    let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600));
-                }
-            }
-        }
+        restrict_db_permissions(path, require_private)?;
         Ok(Db(Mutex::new(conn)))
     }
 

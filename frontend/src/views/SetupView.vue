@@ -12,8 +12,8 @@ import SetupAccess from '../components/SetupAccess.vue'
 import SetupPort from '../components/SetupPort.vue'
 import SetupDiagnostics from '../components/SetupDiagnostics.vue'
 
-defineProps({ version: { type: String, default: '' } })
-const emit = defineEmits(['closed'])
+const props = defineProps({ version: { type: String, default: '' }, codeRequired: { type: Boolean, default: true } })
+const emit = defineEmits(['closed', 'recheck'])
 const auth = useAuthStore()
 const notice = useNoticeStore()
 const router = useRouter()
@@ -26,6 +26,7 @@ const confirm = ref('')
 const reveal = ref(false)
 const revealConfirm = ref(false)
 const message = ref('')
+const diagnosticWarning = ref('')
 const action = ref('')
 const busy = computed(() => !!action.value)
 const blocked = computed(() => deployment.value?.checks?.dbWritable === false)
@@ -34,6 +35,8 @@ const passwordField = ref(null)
 const confirmField = ref(null)
 const formTitle = ref(null)
 const warning = ref(null)
+const lanDenied = ref(false)
+const lanHint = '请在可信内网直连 NAS 的 IPv4 地址或同链路 IPv6 地址（http://[IPv6]:端口）。不要通过公网域名或反向代理首设。'
 // 仅当前页面持有，不写入路由、Pinia 或浏览器存储。
 let verifiedCode = ''
 let active = true
@@ -47,6 +50,7 @@ function reset() {
   clearCredentials()
   account.value = ''
   deployment.value = null
+  diagnosticWarning.value = ''
   message.value = ''
   window.scrollTo(0, 0)
 }
@@ -58,18 +62,23 @@ function leaveForLogin(text) {
 }
 
 onBeforeUnmount(() => { active = false; clearCredentials() })
-onMounted(() => window.scrollTo(0, 0))
+onMounted(() => {
+  window.scrollTo(0, 0)
+  if (!props.codeRequired) inspect()
+})
 
 async function inspect(value) {
   if (busy.value) return
   const refresh = !!deployment.value
   action.value = refresh ? 'refresh' : 'verify'
   message.value = ''
+  lanDenied.value = false
   try {
     const result = await inspectSetup(value)
     if (!active) return
-    verifiedCode = value
+    verifiedCode = value ?? ''
     deployment.value = result.deployment
+    diagnosticWarning.value = ''
     account.value = result.username
     if (!refresh) {
       await nextTick()
@@ -81,20 +90,30 @@ async function inspect(value) {
   } catch (e) {
     if (!active) return
     if (e.response?.status === 409) return leaveForLogin('此服务已完成初始化，请使用管理员账户登录。')
-    if (e.response?.status === 403) reset()
+    if (e.response?.status === 403) {
+      reset()
+      if (!props.codeRequired) {
+        lanDenied.value = true
+        message.value = lanHint
+        return
+      }
+    }
     message.value = errText(e, refresh ? '重新检测失败，仍显示上一次结果。' : '暂时无法验证，请检查服务连接后重试。')
-    if (refresh && deployment.value) notice.set(message.value, 'warn')
+    if (refresh && deployment.value) {
+      diagnosticWarning.value = '重新检测失败，当前显示上一次检测结果。' + (message.value ? ' ' + message.value : '')
+      message.value = ''
+    }
   } finally {
     action.value = ''
   }
 }
 
 function refreshDiagnostics() {
-  if (verifiedCode) return inspect(verifiedCode)
+  if (!props.codeRequired || verifiedCode) return inspect(verifiedCode)
 }
 
 async function finish() {
-  if (busy.value || blocked.value || !verifiedCode) return
+  if (busy.value || blocked.value || !deployment.value || (props.codeRequired && !verifiedCode)) return
   if (feedback.value.error) {
     message.value = feedback.value.error
     passwordField.value?.focus()
@@ -116,7 +135,8 @@ async function finish() {
       const status = e.response?.status
       if (status === 403) {
         reset()
-        message.value = '设置码已失效，请读取最新的设置码并重新验证。'
+        lanDenied.value = !props.codeRequired
+        message.value = props.codeRequired ? '设置码已失效，请读取最新的设置码并重新验证。' : lanHint
         return
       }
       // 响应丢失时先确认服务状态，不自动重发密码或覆盖另一窗口刚完成的设置。
@@ -155,7 +175,7 @@ async function finish() {
           <h1>绿邮控制台</h1>
           <span v-if="version" class="release">v{{ version }}</span>
         </div>
-        <ol class="steps" aria-label="首次设置">
+        <ol v-if="codeRequired" class="steps" aria-label="首次设置">
           <li :class="{ verified: deployment }" :aria-current="!deployment ? 'step' : undefined">
             <span><AppIcon v-if="deployment" name="check" :size="15"/><template v-else>1</template></span>验证权限
           </li>
@@ -166,7 +186,21 @@ async function finish() {
         </button>
       </header>
       <main v-if="!deployment">
-        <SetupAccess :busy="busy" :error="message" @verify="inspect" @dismiss="message = ''" />
+        <SetupAccess v-if="codeRequired" :busy="busy" :error="message" @verify="inspect" @dismiss="message = ''" />
+        <section v-else class="account-card" aria-labelledby="setup-auto-title" :aria-busy="busy">
+          <div class="account-head">
+            <div class="mark"><AppIcon name="lock" :size="22"/></div>
+            <div>
+              <h2 id="setup-auto-title">首次设置</h2>
+              <p>在可信内网设置管理员密码后即可使用绿邮。</p>
+            </div>
+          </div>
+          <p v-if="busy" role="status"><span class="spinner spinner-sm" aria-hidden="true"></span> 正在检查部署环境…</p>
+          <template v-else>
+            <p v-if="message" class="error alert" role="alert">{{ message }}</p>
+            <button class="primary-action" type="button" @click="emit('recheck')">{{ lanDenied ? '检查访问状态' : '重新检查' }}</button>
+          </template>
+        </section>
       </main>
       <main v-else class="workbench">
         <section class="account-card" aria-labelledby="account-title">
@@ -175,6 +209,7 @@ async function finish() {
             <div>
               <h2 id="account-title" ref="formTitle" tabindex="-1">设置管理员密码</h2>
               <p>完成设置后自动进入设备管理。</p>
+              <p v-if="!codeRequired" class="note">请在可信内网立即完成设置；设置前不要对外开放或共享面板。</p>
             </div>
           </div>
           <form id="setup-form" novalidate @submit.prevent="finish">
@@ -222,6 +257,7 @@ async function finish() {
           </form>
           <SetupPort :deployment="deployment" />
         </section>
+        <p v-if="diagnosticWarning" class="error alert" role="status">{{ diagnosticWarning }}</p>
         <SetupDiagnostics :deployment="deployment" :version="version" :busy="busy" @refresh="refreshDiagnostics" />
       </main>
     </div>

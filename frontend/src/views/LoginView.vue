@@ -47,12 +47,11 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
-import { useAuthStore, useDevicesStore } from '../stores'
+import { useAuthStore } from '../stores'
 
 const router = useRouter()
 const route = useRoute()
 const authStore = useAuthStore()
-const devicesStore = useDevicesStore()
 const { status } = storeToRefs(authStore)
 
 const username = ref(authStore.uiUser || 'admin')
@@ -83,8 +82,7 @@ async function handleLogin() {
     const ok = await authStore.login(username.value, password.value)
     if (ok) {
       password.value = ''
-      await devicesStore.refresh()
-      router.push('/dashboard')
+      await router.push('/dashboard')
     }
   } finally {
     loading.value = false

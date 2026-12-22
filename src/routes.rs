@@ -113,6 +113,11 @@ pub async fn auth_middleware(
     // 回填会话用户名，公开路径为空串。handler 可经
     // Extension<RequestAuditContext> 取用，不改变现有 handler 签名
     // （不取用者无影响）。
+    // Keep the established peer-only contract for all business handlers and
+    // tests. The production server additionally attaches the local endpoint.
+    if let Some(ConnectInfo(endpoints)) = req.extensions().get::<ConnectInfo<crate::ConnectionEndpoints>>().copied() {
+        req.extensions_mut().insert(ConnectInfo(endpoints.peer));
+    }
     let connect_info = req.extensions().get::<ConnectInfo<SocketAddr>>().copied();
     req.extensions_mut()
         .insert(RequestAuditContext::from_connect_info(

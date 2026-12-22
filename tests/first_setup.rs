@@ -32,6 +32,7 @@ impl Volume {
                 self.0.join("panel.db").to_string_lossy().into_owned(),
             ),
             ("BMUIUSER".into(), USER.into()),
+            ("BMSETUPMODE".into(), "code".into()),
             ("SERVER_PORT".into(), "18080".into()),
         ]))
         .unwrap()
@@ -160,7 +161,7 @@ async fn pending_is_private_and_rotates_on_restart() {
     status.private();
     assert_eq!(
         status.body,
-        json!({"ok":true,"required":true,"version":env!("CARGO_PKG_VERSION")})
+        json!({"ok":true,"required":true,"code_required":true,"version":env!("CARGO_PKG_VERSION")})
     );
     for path in [
         "/api/me",
@@ -468,4 +469,114 @@ async fn configured_password_bypasses_setup_on_new_or_pending_install() {
         );
         assert_eq!(login(&app, PASS).await, StatusCode::OK);
     }
+}
+
+#[tokio::test]
+async fn startup_removes_stale_setup_code_and_keeps_completed_session() {
+    let volume = Volume::new();
+    let app = volume.start();
+    let pending_health = request(&app, "/api/health", Value::Null).await;
+    assert_eq!(pending_health.status, StatusCode::OK);
+    assert_eq!(pending_health.body["status"], "ok");
+    assert_eq!(pending_health.body["db"], "ok");
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["required"], true);
+    let code = volume.code();
+    let reply = complete(&app, &code, PASS).await;
+    reply.ok();
+    let token_cookie = reply.cookie("board_mgr_auth");
+    assert!(!volume.code_file().exists());
+    drop(app);
+
+    // Synthetic on-disk result of termination between SQLite COMMIT and unlink.
+    fs::write(volume.code_file(), format!("{code}\n")).unwrap();
+    let restarted = volume.start();
+    assert!(!volume.code_file().exists());
+    assert_eq!(
+        request(&restarted, STATUS, Value::Null).await.body["required"],
+        false
+    );
+    let ready_health = request(&restarted, "/api/health", Value::Null).await;
+    assert_eq!(ready_health.status, StatusCode::OK);
+    assert_eq!(ready_health.body["status"], pending_health.body["status"]);
+    assert_eq!(ready_health.body["db"], pending_health.body["db"]);
+    send(&restarted, "/api/me", Value::Null, &token_cookie, "").await.ok();
+    assert_eq!(complete(&restarted, &code, "unwanted-change").await.status, StatusCode::CONFLICT);
+
+    // Unexpected objects at the sidecar path must not be recursively removed
+    // or block access to the configured database.
+    drop(restarted);
+    fs::create_dir(volume.code_file()).unwrap();
+    let restarted = volume.start();
+    assert!(volume.code_file().is_dir());
+    send(&restarted, "/api/me", Value::Null, &token_cookie, "").await.ok();
+}
+
+// The direct wizard deliberately authorizes only first setup of a *new* volume
+// via a direct private connection and same-origin literal LAN address. It is
+// not an alternative to login, nor is it enabled on an earlier code-pending DB.
+async fn lan_post(app: &Router, path: &str, data: Value, remote: &str, host: &str, origin: Option<&str>, forward: bool) -> Reply {
+    let mut req = Request::builder().method("POST").uri(path)
+        .extension(ConnectInfo(remote.parse::<SocketAddr>().unwrap()))
+        .header(header::HOST, host).header(header::CONTENT_TYPE, "application/json");
+    if let Some(origin) = origin { req = req.header(header::ORIGIN, origin); }
+    if forward { req = req.header("x-forwarded-for", "203.0.113.1"); }
+    let resp = app.clone().oneshot(req.body(Body::from(data.to_string())).unwrap()).await.unwrap();
+    let (parts, body) = resp.into_parts();
+    let bytes = to_bytes(body, 1 << 20).await.unwrap();
+    Reply { status: parts.status, headers: parts.headers, body: serde_json::from_slice(&bytes).unwrap() }
+}
+
+#[tokio::test]
+async fn fresh_default_direct_lan_wizard_requires_no_code_and_rejects_nonlocal_or_cross_origin() {
+    let volume = Volume::new();
+    let mut cfg = volume.config();
+    cfg.setup_code_required = false;
+    let app = build_app(upgrade::start(cfg.clone()).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], false);
+    assert!(!volume.code_file().exists());
+    drop(app);
+    let mut guarded = cfg.clone();
+    guarded.require_existing_db = true;
+    assert!(upgrade::start(guarded).is_err());
+    let app = build_app(upgrade::start(cfg.clone()).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], false);
+    assert!(!volume.code_file().exists());
+    for (remote, host, origin, forward) in [
+        ("203.0.113.9:12345", "192.168.10.3:18080", Some("http://192.168.10.3:18080"), false),
+        ("192.168.10.2:12345", "example.com", Some("https://example.com"), false),
+        ("192.168.10.2:12345", "192.168.10.3:18080", Some("http://example.com"), false),
+        ("192.168.10.2:12345", "192.168.10.3:18080", Some("https://192.168.10.3:18080"), false),
+        ("192.168.10.2:12345", "192.168.10.3:18080", None, false),
+        ("192.168.10.2:12345", "192.168.10.3:18080", Some("http://192.168.10.3:18080"), true),
+    ] {
+        for path in [INSPECT, COMPLETE] {
+            let body = if path == COMPLETE { json!({"password": PASS}) } else { json!({}) };
+            assert_eq!(lan_post(&app, path, body, remote, host, origin, forward).await.status, StatusCode::FORBIDDEN);
+        }
+        // Rate limiter is per direct peer. Reset fixtures to avoid testing rate
+        // thresholds here (covered independently) and start from same pending DB.
+        rusqlite::Connection::open(&cfg.db_path).unwrap().execute("DELETE FROM rate_events WHERE scope='setup_ip'", []).unwrap();
+    }
+    let lan = "192.168.10.2:12345";
+    let host = "192.168.10.3:18080";
+    let origin = Some("http://192.168.10.3:18080");
+    lan_post(&app, INSPECT, json!({}), lan, host, origin, false).await.ok();
+    lan_post(&app, COMPLETE, json!({"password": PASS}), lan, host, origin, false).await.ok();
+    assert_eq!(lan_post(&app, COMPLETE, json!({"password": "Other-long-password"}), lan, host, origin, false).await.status, StatusCode::CONFLICT);
+    drop(app);
+    let reopened = build_app(upgrade::start(cfg).unwrap());
+    assert_eq!(request(&reopened, STATUS, Value::Null).await.body["required"], false);
+    assert_eq!(login(&reopened, PASS).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn old_pending_code_mode_never_silently_downgrades_on_upgrade() {
+    let volume = Volume::new();
+    drop(volume.start()); // code-mode pending from an earlier deployment
+    let mut config = volume.config();
+    config.setup_code_required = false;
+    let app = build_app(upgrade::start(config).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], true);
+    assert!(volume.code_file().exists());
+    assert_eq!(lan_post(&app, COMPLETE, json!({"password": PASS}), "192.168.10.2:12345", "192.168.10.3:18080", Some("http://192.168.10.3:18080"), false).await.status, StatusCode::FORBIDDEN);
 }

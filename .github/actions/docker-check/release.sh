@@ -32,8 +32,11 @@ git fetch --no-tags origin "$tag"
   exit 1
 }
 
+echo "verify_release=true" >> "$GITHUB_OUTPUT"
+
 # Do not replace a released image on retries. Fail closed on registry errors.
 if result=$(docker buildx imagetools inspect "$image:$version" 2>&1); then
+  bash "$(dirname "$0")/verify-release.sh" "$image" "$version" "$GITHUB_SHA"
   echo "Release $image:$version already exists. Preserving its digest." >> "$GITHUB_STEP_SUMMARY"
 elif grep -Eiq 'not found|manifest unknown|manifest_unknown' <<< "$result"; then
   echo 'publish=true' >> "$GITHUB_OUTPUT"

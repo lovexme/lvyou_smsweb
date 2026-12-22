@@ -181,6 +181,7 @@ import { useTheme } from '../composables/useTheme'
 import { useNotice } from '../composables/useNotice'
 import { api, ensureOk, errText, unwrap } from '../api/client'
 import { changePasswordApi } from '../api/endpoints'
+import { healthDescription } from '../utils/setupDiagnostics'
 import { healthApi } from '../api/endpoints'
 import { registerSessionReset } from '../utils/sessionReset'
 
@@ -271,18 +272,11 @@ async function loadDeployment(seq) {
 }
 
 async function loadHealth(seq) {
-  try {
-    const data = ensureOk(unwrap(await healthApi()), '健康检查失败')
-    if (seq !== diagnosticsSeq) return
-    versionText.value = data.version ? `v${data.version}` : '未知'
-    healthStatus.value = data.status === 'ok'
-      ? (data.db === 'ok' ? '在线（数据库可读）' : '在线')
-      : `${data.status || '异常'}${data.db ? `（数据库 ${data.db}）` : ''}`
-  } catch {
-    if (seq !== diagnosticsSeq) return
-    versionText.value = '未知（健康检查失败）'
-    healthStatus.value = ''
-  }
+  const response = await healthApi().catch(error => error?.response)
+  if (seq !== diagnosticsSeq) return
+  const result = healthDescription(response)
+  versionText.value = result?.version ?? '未知（健康检查失败）'
+  healthStatus.value = result?.status ?? '无法确认服务状态，请检查服务或代理连接'
 }
 
 // ---- 审计：GET /api/audit 分页简单列表 ----

@@ -57,4 +57,7 @@ for arch in amd64 arm64; do
   docker volume rm "$volume"
   trap - EXIT
   bash "$(dirname "$0")/panel-smoke.sh" "$arch" "$image" "$version"
+  if [[ "$arch" == amd64 ]]; then
+    bash "$(dirname "$0")/upgrade-smoke.sh" "$image" "$version"
+  fi
 done

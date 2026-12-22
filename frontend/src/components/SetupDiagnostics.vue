@@ -24,6 +24,7 @@ const automaticSource = computed(() =>
 const issues = computed(() => {
   const list = []
   if (checks.value.dbWritable === false) list.push('数据库写入检查未通过，请核对数据目录权限与剩余空间。')
+  if (checks.value.directoryWritable === false) list.push('数据目录的临时文件探测未通过，请核对目录权限及清理策略。')
   if (checks.value.mount === 'unconfirmed') list.push('未确认数据目录挂载。更新前请核对原数据卷并独立备份。')
   if (info.value.mismatch) list.push('网卡推测与声明不一致，请核对 NAS 上的容器网络设置。')
   if (network.value.warning) list.push(network.value.warning)
@@ -166,6 +167,7 @@ async function copySummary() {
       <div class="content">
         <ul class="rows">
           <li><b>数据库写入检查</b>{{ info.db }}</li>
+          <li><b>目录临时文件探测</b>{{ info.directory }}</li>
           <li>
             <b>数据目录</b>{{ info.mount }}
             <p v-if="checks.mount === 'detected'">更新前仍需核对原卷和备份。</p>

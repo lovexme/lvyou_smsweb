@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { passwordFeedback, portExample } from '../src/utils/setup.js'
+import { passwordFeedback, portExample, setupRequiresCode, setupPayload } from '../src/utils/setup.js'
 
 test('password feedback counts Unicode characters without trimming user data', () => {
   for (const s of ['', '        ', '短口令', '🔑'.repeat(7)]) assert.ok(passwordFeedback(s).error)
@@ -17,4 +17,17 @@ test('port configuration respects the actual listener and warns on ambiguous mod
   assert.equal(portExample({ ...bridge, networkMode: 'host' }, '18080').length, 2)
   assert.equal(portExample({ ...bridge, networkMode: 'host', network: {} }, '8080')[0].value, 'SERVER_PORT=8080')
   for (const port of ['0', '65536', '-1', '8e3', '', '80.0']) assert.equal(portExample(bridge, port), null)
+})
+
+test('entry uses direct setup only for explicit server policy, retaining legacy code flow', () => {
+  assert.equal(setupRequiresCode({ required: true, code_required: false }), false)
+  for (const status of [undefined, {}, { code_required: true }, { code_required: null }, { code_required: 'false' }]) {
+    assert.equal(setupRequiresCode(status), true)
+  }
+})
+test('direct setup omits code while code setup retains both code and original password', () => {
+  assert.deepEqual(setupPayload(undefined), {})
+  assert.deepEqual(setupPayload('', ' secret '), { password: ' secret ' })
+  assert.deepEqual(setupPayload('local-code'), { code: 'local-code' })
+  assert.deepEqual(setupPayload('local-code', ' secret '), { code: 'local-code', password: ' secret ' })
 })

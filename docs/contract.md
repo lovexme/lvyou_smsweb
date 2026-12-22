@@ -1,14 +1,16 @@
-# 5.6.0 首次设置
+# 5.6.1 首次设置
 
-全新空库未预设 `BMUIPASS` 时，服务在数据目录的 `<BMDB>.setup-code` 中保存一次性设置码。完成前重启会换码。已初始化的数据库沿用原密码。`BMREQUIREDB=1` 时拒绝空库和未完成设置的数据库。
+全新空库未预设 `BMUIPASS` 时，默认允许可信直连内网用浏览器设置管理员密码；可显式设置 `BMSETUPMODE=code`，通过数据目录的 `<BMDB>.setup-code` 读取一次性设置码。已签发设置码但尚未完成初始化的旧库继续带码，重启换码。已初始化的数据库沿用原密码。`BMREQUIREDB=1` 时拒绝空库和未完成设置的数据库。
+
+免码模式要求直接内网 HTTP 同源请求（字面 IP Host、Origin 验证、拒绝常见转发头）。全局 IPv6 须核对 TCP 本地目的地址/端口、本机有效接口及明确的同链路前缀和无冲突直连路由；不能确认则拒绝。网络检查不是身份认证，不应将待初始化的实例暴露到公网或不可信网络。
 
 | 接口 | 行为 |
 |---|---|
-| `GET /api/setup/status` | 公开返回 `ok`、`version` 和是否需要首次设置的 `required`。不返回设置码、账号或网络信息 |
-| `POST /api/setup/inspect` | JSON 提交 `code`，验证后返回 `username` 和 `deployment`。已登录用户仍通过 `GET /api/deployment` 查询 |
-| `POST /api/setup/complete` | JSON 提交 `code` 和 `password`。密码至少 8 个字符，拒绝全空白、默认密码和已知占位值。事务内核销设置码、保存密码哈希并建立会话。成功后按登录接口写入会话与 CSRF Cookie |
+| `GET /api/setup/status` | 公开返回 `ok`、`version`、`required` 和 `code_required`。不返回设置码、账号或网络信息。旧服务没有此字段时，新前端按原带码流程处理。 |
+| `POST /api/setup/inspect` | 免码模式 JSON `{}`，带码模式 JSON 提交 `code`，验证后返回 `username` 和 `deployment`。已登录用户仍通过 `GET /api/deployment` 查询。 |
+| `POST /api/setup/complete` | JSON 提交 `password`，带码模式另提交 `code`。密码至少 8 个字符，拒绝全空白、默认密码和已知占位值。事务内核销初始化标记、保存密码哈希并建立会话；成功后按登录接口写入会话与 CSRF Cookie。|
 
-设置期间，其余 API 仅开放健康检查。两个 POST 接口共享来源 IP 的错误尝试限制，每 60 秒最多 5 次。错误码或失效码返回 403，超过限制返回 429，已完成初始化返回 409。请求体上限为 16 KiB。首次设置响应禁用缓存。
+设置期间，其余 API 仅开放健康检查。两个 POST 接口共享来源 IP 的错误尝试限制，每 60 秒最多 5 次。非许可网络或错误/失效码返回 403，超过限制返回 429，已完成初始化返回 409。请求体上限为 16 KiB，首设响应禁用缓存。部署诊断中的 `checks.dbWritable` 表示能否开启写事务，`checks.directoryWritable` 表示目录探测，两者可为未知，不应替代实际数据库提交与独立备份。
 
 # 5.5.10 设备发现与部署诊断
 

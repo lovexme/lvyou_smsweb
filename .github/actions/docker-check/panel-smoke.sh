@@ -8,6 +8,8 @@ project="lvyou-panel-$arch-$$"
 workdir=$(mktemp -d)
 export SERVER_PORT=18080 BMUIUSER=panel-test LVYOU_IMAGE="$image"
 export BMHEARTBEATWINDOWSECS=1800 BMPROBEINTERVALSECS=0
+# Test the Compose default rather than an inherited operator override.
+unset BMSETUPMODE
 export BMSCANCIDR=192.168.31.0/24 BMREQUIREDB=0
 export LVYOU_DATA_VOLUME="$project-data" DOCKER_DEFAULT_PLATFORM="linux/$arch"
 BMUIPASS=$(openssl rand -hex 24)
@@ -29,7 +31,7 @@ services:
 YAML
 verify_panel() {
   "${compose[@]}" up --detach --no-build --pull never
-  [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$project") == host ]]
+  [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$project") == "${2:-host}" ]]
   # Ensure explicit operator values survive Compose interpolation; zero disables probing.
   [[ $(docker exec "$project" printenv BMHEARTBEATWINDOWSECS) == "$BMHEARTBEATWINDOWSECS" ]]
   [[ $(docker exec "$project" printenv BMPROBEINTERVALSECS) == "$BMPROBEINTERVALSECS" ]]
@@ -52,22 +54,42 @@ verify_panel() {
 }
 
 # Fresh bind mounts exercise web setup. Keep credentials off stdout and out of argv.
+verify_login() {
+  jq -Rnc --arg username "$BMUIUSER" '{username:$username,password:input}' < "$workdir/password" |
+    curl --noproxy '*' -fsS --max-time 60 -c "$workdir/cookies" -H 'Content-Type: application/json' --data-binary @- "http://127.0.0.1:$SERVER_PORT/api/login" |
+    jq -e --arg user "$BMUIUSER" '.ok and .username == $user'
+  curl --noproxy '*' -fsS --max-time 10 -b "$workdir/cookies" "http://127.0.0.1:$SERVER_PORT/api/me" |
+    jq -e --arg user "$BMUIUSER" '.username == $user'
+}
+
 verify_setup() {
-  local url="http://127.0.0.1:$SERVER_PORT/api/setup"
+  local origin="http://127.0.0.1:$SERVER_PORT" replay denied
   local code_file=/var/lib/lvyou-smsweb/data.db.setup-code
   local -a http=(curl --noproxy '*' -fsS --max-time 60)
-  "${http[@]}" "$url/status" | jq -e '.ok and .required == true'
-  docker exec "$project" test -s "$code_file"
-  docker exec "$project" cat "$code_file" |
-    jq -Rc '{code: .}' |
-    "${http[@]}" -H 'Content-Type: application/json' --data-binary @- "$url/inspect" |
-    jq -e --arg user "$BMUIUSER" '.ok and .username == $user and .deployment.checks.dbWritable == true'
-  { docker exec "$project" cat "$code_file"; openssl rand -hex 24; } |
-    jq -Rnc '{code: input, password: input}' |
-    "${http[@]}" -H 'Content-Type: application/json' --data-binary @- "$url/complete" |
-    jq -e --arg user "$BMUIUSER" '.ok and .username == $user'
-  "${http[@]}" "$url/status" | jq -e '.ok and .required == false'
+  local -a setup_json=(-H "Origin: $origin" -H 'Content-Type: application/json')
+  "${http[@]}" "$origin/api/setup/status" |
+    jq -e '.ok and .required == true and .code_required == false'
   docker exec "$project" test ! -e "$code_file"
+  denied=$(curl --noproxy '*' -sS --max-time 30 -o /dev/null -w '%{http_code}' -H 'Origin: http://localhost' -H 'Content-Type: application/json' --data-binary '{}' "$origin/api/setup/inspect")
+  [[ "$denied" == 403 ]]
+  "${http[@]}" "${setup_json[@]}" --data-binary '{}' "$origin/api/setup/inspect" |
+    jq -e --arg user "$BMUIUSER" '.ok and .username == $user and .deployment.checks.dbWritable == true'
+  openssl rand -hex 24 > "$workdir/password"
+  jq -Rc '{password: .}' < "$workdir/password" |
+    "${http[@]}" "${setup_json[@]}" --data-binary @- "$origin/api/setup/complete" |
+    jq -e --arg user "$BMUIUSER" '.ok and .username == $user'
+  "${http[@]}" "$origin/api/setup/status" | jq -e '.ok and .required == false'
+  docker exec "$project" test ! -e "$code_file"
+  replay=$(jq -Rc '{password: .}' < "$workdir/password" |
+    curl --noproxy '*' -sS --max-time 30 -o /dev/null -w '%{http_code}' \
+      "${setup_json[@]}" --data-binary @- "$origin/api/setup/complete")
+  [[ "$replay" == 409 ]]
+  verify_login
+  "${compose[@]}" stop
+  "${compose[@]}" rm --force
+  BMREQUIREDB=1 verify_panel "$@"
+  docker exec "$project" test ! -e "$code_file"
+  verify_login
 }
 
 verify_panel volume
@@ -81,5 +103,19 @@ cat >> "$workdir/panel.yml" <<YAML
 YAML
 BMUIPASS=
 verify_panel bind
-verify_setup
+verify_setup bind
 sudo test -s "$workdir/data/data.db"
+
+# Stock Bridge template, custom published port and passwordless first run.
+"${compose[@]}" down --timeout 3 --volumes
+export LVYOU_HOST_IP=127.0.0.1 LVYOU_HOST_PORT=18081
+SERVER_PORT=$LVYOU_HOST_PORT
+cat > "$workdir/bridge.yml" <<YAML
+services:
+  lvyou-smsweb:
+    container_name: $project
+    platform: linux/$arch
+YAML
+compose=(docker compose -p "$project" -f deploy/compose.bridge.yml -f "$workdir/bridge.yml")
+verify_panel volume "${project}_default"
+verify_setup volume "${project}_default"

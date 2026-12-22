@@ -223,6 +223,26 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64) -> ResultBox<bool> {
 // 定时、手工和升级备份共用一致性复制、校验和持久化逻辑。
 // 文件名由服务端生成，不能传入用户提供的路径。
 pub(crate) fn write_copy(db: &Path, name: &str, allow_legacy: bool) -> ResultBox<()> {
+    write_copy_with_part(db, name, &format!("{name}.part"), allow_legacy, false)
+}
+
+/// The caller must hold the source database's exclusive write reservation.
+pub(crate) fn write_upgrade_copy(
+    db: &Path,
+    name: &str,
+    part_name: &str,
+    allow_legacy: bool,
+) -> ResultBox<()> {
+    write_copy_with_part(db, name, part_name, allow_legacy, true)
+}
+
+fn write_copy_with_part(
+    db: &Path,
+    name: &str,
+    part_name: &str,
+    allow_legacy: bool,
+    remove_interrupted_part: bool,
+) -> ResultBox<()> {
     let dir = directory(db);
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -244,7 +264,15 @@ pub(crate) fn write_copy(db: &Path, name: &str, allow_legacy: bool) -> ResultBox
     if dest.try_exists()? {
         return Err("本秒已生成备份".into());
     }
-    let part = dir.join(format!("{name}.part"));
+    let part = dir.join(part_name);
+    if remove_interrupted_part {
+        match fs::symlink_metadata(&part) {
+            Ok(meta) if meta.is_file() => fs::remove_file(&part)?,
+            Ok(_) => return Err("升级备份临时路径不是普通文件".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     let mut opts = fs::OpenOptions::new();
     #[cfg(unix)]
     {

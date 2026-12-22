@@ -415,7 +415,10 @@ fn cleanup_scan_jobs(conn: &rusqlite::Connection) {
     );
     let _ = conn.execute(
         "UPDATE scan_jobs SET status='error', \
-         progress='扫描任务超时未完成（进程中断或超总时长上限）', finished_at=?1 \
+         progress=CASE WHEN status='saving' THEN printf(
+           '扫描保存超时：已发现 %d 台，已保存 %d 台；剩余设备未保存',
+           found, CASE WHEN json_valid(devices_json) THEN json_array_length(devices_json) ELSE 0 END)
+         ELSE '扫描任务超时未完成（进程中断或超总时长上限）' END, finished_at=?1 \
          WHERE status IN ('running','saving') AND created_at<?2",
         params![now, now - (MAX_SCAN_DURATION_SECS as i64 + 120)],
     );
@@ -796,13 +799,14 @@ fn is_default_cred(user: &str, passwd: &str) -> bool {
 /// 转发/删除同一注册表），锁内重新匹配；匹配行变化则重试。
 async fn save_found(
     state: &AppState,
+    scan_id: &str,
     found: &FoundDevice,
     port: u16,
     group: Option<&str>,
     user: &str,
     password: &str,
     arp: &HashMap<String, String>,
-) -> Result<(i64, String, bool), String> {
+) -> Result<(i64, String, bool), SaveFoundError> {
     for _ in 0..3 {
         let candidate_ids = peek_candidate_ids(state, found, arp)?;
         let mut guards = Vec::with_capacity(candidate_ids.len());
@@ -811,6 +815,7 @@ async fn save_found(
         }
         match save_found_locked(
             state,
+            scan_id,
             found,
             port,
             group,
@@ -821,13 +826,14 @@ async fn save_found(
         ) {
             Ok(r) => return Ok(r),
             Err(SaveFoundError::Retry) => continue,
-            Err(SaveFoundError::Msg(e)) => return Err(e),
+            Err(other) => return Err(other),
         }
     }
-    Err("扫描落库身份竞态重试超限，请重新扫描".to_string())
+    Err("扫描落库身份竞态重试超限，请重新扫描".to_string().into())
 }
 
 enum SaveFoundError {
+    JobEnded,
     /// 锁内匹配到的行不在已锁候选内（等待期间被删/替换），重试
     Retry,
     Msg(String),
@@ -879,6 +885,7 @@ fn peek_candidate_ids(
 
 fn save_found_locked(
     state: &AppState,
+    scan_id: &str,
     found: &FoundDevice,
     port: u16,
     group: Option<&str>,
@@ -891,7 +898,14 @@ fn save_found_locked(
     let arp_mac = arp.get(&ip_s).cloned();
     let mut clear_token_target: Option<crate::ctrl::DeviceTarget> = None;
     let result = {
-        let conn = state.db.lock_conn();
+        let mut db = state.db.lock_conn();
+        // The task can expire while this worker waits for a device write lock.
+        // Verify ownership within the SQLite write transaction, after that wait.
+        let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if !scan_is_saving(&conn, scan_id).map_err(|e| e.to_string())? {
+            return Err(SaveFoundError::JobEnded);
+        }
         // 匹配顺序对齐原版 upsert：devId -> mac -> ip
         let mut existing: Option<ExistingDevice> = None;
         if let Some(dev_id) = &found.dev_id {
@@ -1045,7 +1059,7 @@ fn save_found_locked(
 
         let now = now_ts();
         let st = &found.stat;
-        match &existing {
+        let saved: Result<_, SaveFoundError> = match &existing {
             Some(ex) => {
                 // 凭据不覆盖规则（见函数头）
                 let keep_existing_cred = !identity_reset
@@ -1168,7 +1182,13 @@ fn save_found_locked(
                 .map_err(|e| e.to_string())?;
                 Ok((conn.last_insert_rowid(), display_dev_id, placeholder))
             }
-        }
+        };
+        let saved = saved?;
+        record_saved_device(&conn, scan_id, &json!({
+            "id": saved.0, "ip": ip_s, "devId": saved.1, "devIdPlaceholder": saved.2,
+        })).map_err(|e| e.to_string())?;
+        conn.commit().map_err(|e| e.to_string())?;
+        Ok(saved)
     };
     if let Some(old_target) = clear_token_target {
         state.ctrl.clear_cached_token(&old_target);
@@ -1338,6 +1358,7 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
     for found in &found_list {
         match save_found(
             &state,
+            &job.scan_id,
             found,
             params.port,
             params.group.as_deref(),
@@ -1353,7 +1374,9 @@ async fn scan_worker(state: Arc<AppState>, mut job: ScanJob, params: ScanParams)
                 "devId": dev_id,
                 "devIdPlaceholder": placeholder,
             })),
-            Err(e) => {
+            Err(SaveFoundError::JobEnded) => return,
+            Err(SaveFoundError::Retry) => unreachable!("save_found consumes retry"),
+            Err(SaveFoundError::Msg(e)) => {
                 job.save_failed += 1;
                 eprintln!(
                     "scan save_found failed (scan_id={} ip={}): {}",
@@ -1631,9 +1654,27 @@ async fn scan_status(
     Ok(json_ok(job_to_json(&job)))
 }
 
+// The progress snapshot must be committed with the device row. If cleanup
+// wins before a later device, status still retains all prior committed results.
+fn record_saved_device(conn: &rusqlite::Connection, scan_id: &str, saved: &Value) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE scan_jobs SET devices_json=json_insert(devices_json,'$[#]',json(?2))          WHERE scan_id=?1 AND status='saving'",
+        params![scan_id, saved.to_string()],
+    )?;
+    Ok(())
+}
+
+fn scan_is_saving(conn: &rusqlite::Connection, scan_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM scan_jobs WHERE scan_id=?1 AND status='saving')",
+        params![scan_id],
+        |row| row.get(0),
+    )
+}
+
 fn begin_saving(conn: &rusqlite::Connection, scan_id: &str) -> rusqlite::Result<Option<bool>> {
     conn.query_row(
-        "UPDATE scan_jobs SET status='saving',progress='保存设备到数据库...' WHERE scan_id=?1 AND status='running' RETURNING cancel_requested",
+        "UPDATE scan_jobs SET status='saving',progress='保存设备到数据库...',devices_json='[]' WHERE scan_id=?1 AND status='running' RETURNING cancel_requested",
         params![scan_id],
         |row| row.get::<_, bool>(0),
     )
@@ -2219,5 +2260,31 @@ mod scan_job_tests {
         assert_eq!(begin_saving(&conn, "late").unwrap(), Some(false));
         assert!(request_scan_cancel(&conn, "late").unwrap().is_none());
         assert_eq!(begin_saving(&conn, "late").unwrap(), None);
+    }
+
+    #[test]
+    fn expired_saving_job_loses_ownership_before_next_device_write() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_scan_table(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO scan_jobs(scan_id,created_at) VALUES ('old', ?1), ('fresh', ?2)",
+            params![now_ts() - (MAX_SCAN_DURATION_SECS as i64 + 121), now_ts()],
+        ).unwrap();
+        assert_eq!(begin_saving(&conn, "old").unwrap(), Some(false));
+        assert_eq!(begin_saving(&conn, "fresh").unwrap(), Some(false));
+        assert!(scan_is_saving(&conn, "old").unwrap());
+        conn.execute("UPDATE scan_jobs SET found=2 WHERE scan_id='old'", []).unwrap();
+        record_saved_device(&conn, "old", &json!({"id": 7})).unwrap();
+        cleanup_scan_jobs(&conn);
+        let (found, devices, progress): (i64, String, String) = conn.query_row(
+            "SELECT found,devices_json,progress FROM scan_jobs WHERE scan_id='old'", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(found, 2);
+        assert_eq!(serde_json::from_str::<Value>(&devices).unwrap(), json!([{"id":7}]));
+        assert!(progress.contains("已发现 2 台，已保存 1 台"));
+        assert!(!scan_is_saving(&conn, "old").unwrap());
+        assert!(scan_is_saving(&conn, "fresh").unwrap());
+        assert!(!scan_is_saving(&conn, "missing").unwrap());
     }
 }

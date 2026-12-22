@@ -35,6 +35,21 @@ use config::Config;
 use db::Db;
 use std::sync::{Arc, RwLock};
 
+/// Peer and local destination provided by the actual accepted TCP socket.
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectionEndpoints {
+    pub peer: std::net::SocketAddr,
+    pub local: Option<std::net::SocketAddr>,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
+    for ConnectionEndpoints
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self { peer: *stream.remote_addr(), local: stream.io().local_addr().ok() }
+    }
+}
+
 pub struct AppState {
     pub config: Config,
     started: std::time::Instant,

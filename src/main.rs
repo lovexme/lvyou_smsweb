@@ -2,7 +2,7 @@
 //! IPv6 监听失败时降级为仅 IPv4 并告警（原版双进程任一退出全停）。
 
 use lvyou_smsweb_rust::config::Config;
-use lvyou_smsweb_rust::{build_app, upgrade};
+use lvyou_smsweb_rust::{build_app, upgrade, ConnectionEndpoints};
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -89,7 +89,7 @@ async fn main() -> ExitCode {
     let mut serve_v4 = tokio::spawn(async move {
         axum::serve(
             v4,
-            app_v4.into_make_service_with_connect_info::<SocketAddr>(),
+            app_v4.into_make_service_with_connect_info::<ConnectionEndpoints>(),
         )
         .with_graceful_shutdown(async move {
             let _ = rx_v4.wait_for(|&stopped| stopped).await;
@@ -117,7 +117,7 @@ async fn main() -> ExitCode {
             println!("listening on http://[::]:{port} (IPv6)");
             let mut rx_v6 = shutdown_rx;
             Some(tokio::spawn(async move {
-                axum::serve(v6, app.into_make_service_with_connect_info::<SocketAddr>())
+                axum::serve(v6, app.into_make_service_with_connect_info::<ConnectionEndpoints>())
                     .with_graceful_shutdown(async move {
                         let _ = rx_v6.wait_for(|&stopped| stopped).await;
                     })

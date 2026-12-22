@@ -5,7 +5,7 @@ import { h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { createServer } from 'vite'
 import vue from '@vitejs/plugin-vue'
-import { diagnosticSummary, describeDeployment } from '../src/utils/setupDiagnostics.js'
+import { diagnosticSummary, describeDeployment, healthDescription } from '../src/utils/setupDiagnostics.js'
 
 let server, Diagnostics
 before(async () => {
@@ -83,4 +83,33 @@ test('host mode displays verified range, storage state, labels and physical inte
   }
   assert.equal(html.match(/<details /g)?.length, 2)
   assert.doesNotMatch(html, /<details[^>]*open|网卡推测与声明不一致/)
+})
+
+test('structured application 503 is distinct from an upstream error', () => {
+  assert.deepEqual(healthDescription({ status: 503, data: { status: 'degraded', db: 'error', version: '5.6.0' } }), {
+    version: 'v5.6.0', status: '服务可达（数据库读取异常）'
+  })
+  assert.equal(healthDescription({ status: 503, data: '<html>Service Unavailable</html>' }), null)
+  assert.equal(healthDescription({ status: 503, data: { status: 'degraded', db: 'error' } }), null)
+  assert.equal(healthDescription({ status: 502, data: { status: 'degraded', db: 'error', version: '5.6.0' } }), null)
+  assert.equal(healthDescription({ status: 200, data: { status: 'ok', db: 'ok', version: '5.6.0' } }).status, '在线（数据库可读）')
+})
+
+test('directory probe warning stays distinct from SQLite failure, and summary labels configured scope', async () => {
+  const data = {
+    ...bridge,
+    network: {
+      ...bridge.network, automatic: '192.168.50.0/24',
+      choices: [{ cidr: '192.168.50.0/24', source: 'BMSCANCIDR' }]
+    },
+    checks: { ...bridge.checks, dbWritable: true, directoryWritable: false }
+  }
+  const html = await render(data)
+  assert.match(html, /数据目录的临时文件探测未通过/)
+  assert.match(html, /数据库写入检查<\/b>通过/)
+  assert.doesNotMatch(html, /请先修复存储问题/)
+  const summary = diagnosticSummary(data, '5.6.0')
+  assert.match(summary, /指定扫描范围已选定/)
+  assert.match(summary, /数据库写入检查 通过，目录文件探测 未通过/)
+  assert.doesNotMatch(summary, /192\.168\.50|自动扫描范围/)
 })

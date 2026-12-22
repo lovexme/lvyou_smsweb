@@ -31,7 +31,7 @@ runs:
         done
         echo "version=$version" >> "$GITHUB_OUTPUT"
 
-    - name: Validate both Compose definitions
+    - name: Validate all three Compose definitions
       shell: bash
       run: |
         set -euo pipefail

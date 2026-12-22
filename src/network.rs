@@ -270,6 +270,40 @@ fn directory_writable(dir: &Path) -> bool {
     fs::remove_file(probe).is_ok() && wrote
 }
 
+// BEGIN IMMEDIATE checks SQLite's write transaction capability independently
+// of the sibling-file test. Contention is not evidence of a read-only database.
+fn sqlite_writable(conn: &rusqlite::Connection) -> Option<bool> {
+    if conn.is_readonly(rusqlite::DatabaseName::Main).ok()? {
+        return Some(false);
+    }
+    if !conn.is_autocommit() {
+        return None;
+    }
+    let old_ms: u64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).ok()?;
+    conn.busy_timeout(std::time::Duration::from_millis(75)).ok()?;
+    let result = match rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate) {
+        Ok(tx) => tx.rollback().ok().map(|_| true),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(error.code, rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::PermissionDenied) =>
+        {
+            Some(false)
+        }
+        Err(_) => None,
+    };
+    conn.busy_timeout(std::time::Duration::from_millis(old_ms)).ok()?;
+    result
+}
+
+fn callback_hint(mode: &str, container: bool, port: u16) -> String {
+    if mode == "likely_host" || !container {
+        format!("如需设备回传，请核对板子能否访问 NAS 内网地址和监听端口 {port}。")
+    } else if mode == "likely_bridge" {
+        format!("容器监听端口为 {port}。桥接时，请在板子上填写可访问的 NAS 内网地址和宿主机映射端口。")
+    } else {
+        format!("容器监听端口为 {port}，尚未识别实际网络模式。设备回传应使用可访问的 NAS 内网地址；Host 使用监听端口，Bridge 使用宿主机映射端口。")
+    }
+}
+
 pub(crate) fn report(state: &AppState) -> Value {
     let net = discover(&state.config.scan_cidr);
     let db = &state.config.db_path;
@@ -285,23 +319,9 @@ pub(crate) fn report(state: &AppState) -> Value {
     } else {
         "unconfirmed"
     };
-    let writable = state
-        .db
-        .lock_conn()
-        .is_readonly(rusqlite::DatabaseName::Main)
-        == Ok(false);
+    let writable = sqlite_writable(&state.db.lock_conn());
     let require = state.config.require_existing_db;
-    let callback = if net.mode == "likely_host" || !container {
-        format!(
-            "如需设备回传，请核对板子能否访问 NAS 内网地址和监听端口 {}。",
-            state.config.port
-        )
-    } else {
-        format!(
-            "容器监听端口为 {}。桥接时，请在板子上填写可访问的 NAS 内网地址和宿主机映射端口。",
-            state.config.port
-        )
-    };
+    let callback = callback_hint(net.mode, container, state.config.port);
     json!({
         "ok": true,
         "port": state.config.port,
@@ -311,7 +331,8 @@ pub(crate) fn report(state: &AppState) -> Value {
         "uptime_seconds": state.started.elapsed().as_secs(),
         "network": net,
         "checks": {
-            "dbWritable": writable && dir.is_some_and(directory_writable),
+            "dbWritable": writable,
+            "directoryWritable": dir.map(directory_writable),
             "mount": mount,
             "requireExistingDb": require,
             "ipv6Listening": IPV6_LISTENING.get(),
@@ -398,5 +419,30 @@ mod tests {
         for p in ["/", "/data2", "/data/tmp/db", "/tmp"] {
             assert!(!has_directory_mount(Path::new(p), mounts));
         }
+    }
+    #[test]
+    fn vlan_is_a_manual_candidate_without_claiming_host_or_bridge() {
+        let vlan = nic("eth0.31", "vlan", "192.168.31.8", 24);
+        let undecided = analyze(&[vlan.clone()], true, "");
+        assert_eq!(undecided.mode, "unknown");
+        assert_eq!(undecided.choices[0].cidr, "192.168.31.0/24");
+        assert_eq!(undecided.automatic, None);
+        assert!(callback_hint(undecided.mode, true, 18080).contains("尚未识别"));
+        assert_eq!(
+            analyze(&[vlan], true, "192.168.31.25").automatic.as_deref(),
+            Some("192.168.31.25/32")
+        );
+    }
+
+    #[test]
+    fn sqlite_write_probe_does_not_create_or_commit_data() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(1234)).unwrap();
+        assert_eq!(sqlite_writable(&conn), Some(true));
+        let restored: u64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(restored, 1234);
+        assert!(conn.is_autocommit());
+        let tx = conn.transaction().unwrap();
+        assert_eq!(sqlite_writable(&tx), None);
     }
 }

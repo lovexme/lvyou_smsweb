@@ -107,6 +107,13 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Verify stable tag revision and platforms
+        if: steps.release.outputs.verify_release == 'true'
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          VERSION: ${{ steps.checks.outputs.version }}
+        run: bash .github/actions/docker-check/verify-release.sh "$IMAGE" "$VERSION" "$GITHUB_SHA"
+
       - name: Verify published architectures and record digest
         if: github.event_name != 'pull_request'
         env:

@@ -1,4 +1,4 @@
-//! 全新空库可通过数据卷中的一次性设置码初始化。旧库缺失密码时仍拒绝启动。
+//! 仅全新空库允许可信内网直接初始化，亦支持一次性设置码。旧库缺失密码仍拒绝启动。
 //! 在 SQLite 写事务内核销设置码、保存密码和建立会话，避免并发覆盖或半完成。
 use crate::{
     auth,
@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{
     extract::{rejection::JsonRejection, ConnectInfo, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Response,
     Json,
 };
@@ -19,12 +19,13 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::Write,
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
 };
 
 pub(crate) const KEY: &str = "lvyou_setup_code_hash";
+pub(crate) const LAN: &str = "pending-lan";
 
 pub(crate) fn needs_code(config: &Config) -> bool {
     config.ui_pass.is_empty() && !config.insecure_default_password
@@ -43,7 +44,7 @@ pub(crate) fn pending(conn: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     let marked: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1 AND (value='pending' OR length(value)=64))
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1 AND (value='pending' OR value='pending-lan' OR length(value)=64))
           AND NOT EXISTS(SELECT 1 FROM settings WHERE key=?2)",
         [KEY, auth::SETTING_PASSWORD_HASH],
         |r| r.get(0),
@@ -127,10 +128,13 @@ pub(crate) fn credentials(config: &Config, db: &Db) -> Result<(String, String), 
         .map_err(|e| e.to_string())
     };
     let pending = pending(&tx).map_err(|e| e.to_string())?;
+    let lan = pending && !config.setup_code_required && read(KEY)?.as_deref() == Some(LAN);
     let hash = match read(auth::SETTING_PASSWORD_HASH)? {
         Some(h) if !h.is_empty() => h,
         None if pending && needs_code(config) && !config.require_existing_db => {
-            save(KEY, &issue_code(&config.db_path)?)?;
+            if !lan {
+                save(KEY, &issue_code(&config.db_path)?)?;
+            }
             String::new()
         }
         _ => {
@@ -164,18 +168,25 @@ pub(crate) fn credentials(config: &Config, db: &Db) -> Result<(String, String), 
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
-    if hash.is_empty() {
+    if hash.is_empty() && lan {
+        eprintln!("首次启动：请在可信内网直接访问 NAS 内网 IP 和监听端口完成设置。初始化前不要公开映射面板。");
+        remove_code(&config.db_path);
+    } else if hash.is_empty() {
         eprintln!("首次启动：请从数据卷读取 {} 中的一次性设置码，到控制台设置管理员密码。未完成前重启会更换设置码。", code_path(&config.db_path).display());
-    } else if pending {
+    } else {
+        // A process can stop after the password transaction commits but
+        // before finish() removes the sidecar. Remove only the fixed app-owned
+        // path (not its contents or a symlink target); failure is non-fatal.
         remove_code(&config.db_path);
     }
     Ok((hash, secret))
 }
 
 pub(crate) async fn status(State(state): State<Arc<AppState>>) -> Json<Value> {
-    Json(
-        json!({"ok":true,"required":state.setup_required.load(Ordering::Acquire),"version":routes::VERSION}),
-    )
+    let required = state.setup_required.load(Ordering::Acquire);
+    // DB error must fail secure (the UI will not assume LAN access).
+    let code_required = required && state.db.get_setting(KEY).ok().flatten().as_deref() != Some(LAN);
+    Json(json!({"ok":true,"required":required,"code_required":code_required,"version":routes::VERSION}))
 }
 
 fn finished() -> ApiError {
@@ -189,17 +200,135 @@ fn unavailable<T>(_: T) -> ApiError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Inspect {
+    #[serde(default)]
     code: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Complete {
+    #[serde(default)]
     code: String,
     password: String,
 }
 
-fn verify(state: &AppState, addr: SocketAddr, code: &str) -> ApiResult<String> {
+// LAN mode is only for a newly allocated empty DB, never for resetting an
+// established administrator. Direct source and literal local Host are required;
+// forwarded addresses are not trusted. This is not a substitute for isolating
+// the installation network: another directly connected LAN user can still win.
+fn local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(),
+        IpAddr::V6(v) => v.to_ipv4_mapped().map(|v| local_ip(IpAddr::V4(v))).unwrap_or_else(|| {
+            v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local()
+        }),
+    }
+}
+
+// A globally routable IPv6 address can still be on the local LAN. Do not
+// equate GUA with WAN, but require evidence of a shared, directly routed
+// prefix on the actual interface holding the requested address. Linux Docker
+// Host sees the NAS interface; an unrelated egress/default route never counts.
+fn global_v6(v: Ipv6Addr) -> bool {
+    v.segments()[0] & 0xe000 == 0x2000
+}
+
+fn same_v6_prefix(a: u128, b: u128, len: u32) -> bool {
+    (64..=128).contains(&len) && (a >> (128 - len)) == (b >> (128 - len))
+}
+
+fn proc_hex_ip(value: &str) -> Option<u128> {
+    (value.len() == 32).then(|| u128::from_str_radix(value, 16).ok()).flatten()
+}
+
+fn on_link_global_v6(peer: Ipv6Addr, host: Ipv6Addr, addresses: &str, routes: &str) -> bool {
+    if !global_v6(peer) || !global_v6(host) || peer == host { return false; }
+    let peer = u128::from(peer);
+    let host = u128::from(host);
+    addresses.lines().any(|line| {
+        let v: Vec<&str> = line.split_whitespace().collect();
+        if v.len() != 6 || proc_hex_ip(v[0]) != Some(host) || v[3] != "00" { return false; }
+        let (Ok(prefix), Ok(flags)) = (u32::from_str_radix(v[2], 16), u32::from_str_radix(v[4], 16)) else { return false; };
+        // Tentative or DAD-failed addresses are not evidence of local access.
+        // DHCPv6 may assign /128 while RA installs an explicit on-link /64.
+        // In that case the connected route below must cover both IPs.
+        if flags & (0x40 | 0x08) != 0 || (prefix != 128 && !same_v6_prefix(peer, host, prefix)) { return false; }
+        routes.lines().any(|line| {
+            let r: Vec<&str> = line.split_whitespace().collect();
+            if r.len() != 10 || r[9] != v[5] || proc_hex_ip(r[4]) != Some(0) { return false; }
+            let (Some(target), Ok(len), Some(source), Ok(source_len), Ok(flags)) = (
+                proc_hex_ip(r[0]), u32::from_str_radix(r[1], 16), proc_hex_ip(r[2]),
+                u32::from_str_radix(r[3], 16), u32::from_str_radix(r[8], 16)
+            ) else { return false; };
+            // Only a directly connected, up, non-reject route. No default
+            // route, gateway, or source-specific route is used as evidence.
+            let direct = flags & 1 != 0 && flags & (0x2 | 0x200) == 0 && source == 0 && source_len == 0
+                && (prefix == 128 || len >= prefix) && len < 128
+                && same_v6_prefix(target, peer, len) && same_v6_prefix(target, host, len);
+            // A conflicting, equally/more-specific route is not trustworthy
+            // on-link evidence, even if a broader connected route also exists.
+            direct && !routes.lines().any(|other| {
+                let t: Vec<&str> = other.split_whitespace().collect();
+                if t.len() != 10 { return false; }
+                let (Some(dst), Ok(bits), Some(gateway), Ok(f)) = (
+                    proc_hex_ip(t[0]), u32::from_str_radix(t[1], 16), proc_hex_ip(t[4]), u32::from_str_radix(t[8], 16)
+                ) else { return false; };
+                bits >= len && same_v6_prefix(dst, peer, bits)
+                    && (f & (1 | 0x200) != 0)
+                    && (gateway != 0 || f & (0x2 | 0x200) != 0 || t[9] != v[5])
+            })
+        })
+    })
+}
+
+fn current_on_link_v6(peer: Ipv6Addr, host: Ipv6Addr) -> bool {
+    // Fail closed on non-Linux, absent procfs, or insufficient network evidence.
+    if !global_v6(peer) || !global_v6(host) { return false; }
+    match (fs::read_to_string("/proc/net/if_inet6"), fs::read_to_string("/proc/net/ipv6_route")) {
+        (Ok(a), Ok(r)) => on_link_global_v6(peer, host, &a, &r),
+        _ => false,
+    }
+}
+
+fn direct_lan_setup_with(
+    addr: SocketAddr, local: Option<SocketAddr>, headers: &HeaderMap,
+    on_link: impl FnOnce(Ipv6Addr, Ipv6Addr) -> bool,
+) -> bool {
+    if headers.keys().any(|k| {
+        let n = k.as_str();
+        n == "forwarded" || n.starts_with("x-forwarded-") || n == "x-real-ip"
+            || n == "cf-connecting-ip" || n == "true-client-ip"
+    }) {
+        return false;
+    }
+    let mut hosts = headers.get_all("host").iter();
+    let Some(host) = hosts.next().and_then(|v| v.to_str().ok()) else { return false; };
+    if hosts.next().is_some() { return false; }
+    let Ok(authority) = host.parse::<axum::http::uri::Authority>() else { return false; };
+    if authority.port().is_some() && authority.port_u16().is_none() { return false; }
+    let name = authority.host().trim_start_matches('[').trim_end_matches(']');
+    // A cross-origin browser cannot create a fresh admin behind the user's back.
+    // Origin is automatically supplied on a browser JSON POST; CLI callers must
+    // provide it explicitly. Refuse missing/null and malformed/parallel values.
+    let mut origins = headers.get_all("origin").iter();
+    let Some(origin) = origins.next().and_then(|v| v.to_str().ok()) else { return false; };
+    if origins.next().is_some() || origin != format!("http://{host}") { return false; }
+    if name.eq_ignore_ascii_case("localhost") { return addr.ip().is_loopback(); }
+    let Ok(host_ip) = name.parse::<IpAddr>() else { return false; };
+    if local_ip(addr.ip()) && local_ip(host_ip) { return true; }
+    match (addr.ip(), host_ip) {
+        (IpAddr::V6(peer), IpAddr::V6(host)) => {
+            local.is_some_and(|dest| dest.ip() == IpAddr::V6(host) && dest.port() == authority.port_u16().unwrap_or(80)) && on_link(peer, host)
+        },
+        _ => false,
+    }
+}
+
+fn direct_lan_setup(addr: SocketAddr, local: Option<SocketAddr>, headers: &HeaderMap) -> bool {
+    direct_lan_setup_with(addr, local, headers, current_on_link_v6)
+}
+
+fn verify(state: &AppState, addr: SocketAddr, local: Option<SocketAddr>, headers: &HeaderMap, code: &str) -> ApiResult<String> {
     if !state.setup_required.load(Ordering::Acquire) {
         return Err(finished());
     }
@@ -214,6 +343,13 @@ fn verify(state: &AppState, addr: SocketAddr, code: &str) -> ApiResult<String> {
         .get_setting(KEY)
         .map_err(unavailable)?
         .ok_or_else(finished)?;
+    if expected == LAN {
+        if !direct_lan_setup(addr, local, headers) {
+            return Err(ApiError::forbidden("请从可信内网用 NAS 的 IPv4 或同链路 IPv6 地址及端口直接打开管理台完成首次设置（不经反代；IPv6 容器须能确认该网段）。"));
+        }
+        let _ = platform::rate_release_one(state, "setup_ip", &ip);
+        return Ok(LAN.to_owned());
+    }
     let digest = auth::token_hash(code.trim());
     if !auth::ct_eq(&expected, &digest) {
         return Err(ApiError::forbidden(
@@ -238,10 +374,13 @@ fn invalid_body(error: JsonRejection) -> ApiError {
 pub(crate) async fn inspect(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    endpoints: Option<axum::Extension<ConnectInfo<crate::ConnectionEndpoints>>>,
+    headers: HeaderMap,
     payload: Result<Json<Inspect>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let Json(input) = payload.map_err(invalid_body)?;
-    verify(&state, addr, &input.code)?;
+    let local = endpoints.and_then(|axum::Extension(ConnectInfo(info))| info.local);
+    verify(&state, addr, local, &headers, &input.code)?;
     tokio::task::spawn_blocking(move || {
         let deployment = network::report(&state);
         if !state.setup_required.load(Ordering::Acquire) {
@@ -258,10 +397,13 @@ pub(crate) async fn inspect(
 pub(crate) async fn complete(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    endpoints: Option<axum::Extension<ConnectInfo<crate::ConnectionEndpoints>>>,
+    headers: HeaderMap,
     payload: Result<Json<Complete>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(input) = payload.map_err(invalid_body)?;
-    let digest = verify(&state, addr, &input.code)?;
+    let local = endpoints.and_then(|axum::Extension(ConnectInfo(info))| info.local);
+    let digest = verify(&state, addr, local, &headers, &input.code)?;
     if input.password.chars().count() < 8 || input.password.trim().is_empty() {
         return Err(ApiError::bad_request("密码至少 8 个字符，不能全为空格"));
     }
@@ -335,4 +477,49 @@ fn finish(state: &AppState, addr: SocketAddr, digest: &str, password: &str) -> A
         "result=ok",
     );
     Ok(routes::session_response(state, username, &token, &secret))
+}
+
+#[cfg(test)]
+mod lan_ipv6_tests {
+    use super::*;
+    const ADDRS: &str = "20010db8000100020000000000000010 02 40 00 80 eth0\n";
+    const ROUTE: &str = "20010db8000100020000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 eth0\n";
+    fn ip(s: &str) -> Ipv6Addr { s.parse().unwrap() }
+    #[test]
+    fn global_ipv6_requires_owned_address_and_on_link_route() {
+        let h = ip("2001:db8:1:2::10");
+        let p = ip("2001:db8:1:2::20");
+        assert!(on_link_global_v6(p, h, ADDRS, ROUTE));
+        assert!(!on_link_global_v6(ip("2001:db8:1:3::20"), h, ADDRS, ROUTE));
+        assert!(!on_link_global_v6(p, ip("2001:db8:1:2::12"), ADDRS, ROUTE));
+        assert!(!on_link_global_v6(p, h, ADDRS, ""));
+        assert!(!on_link_global_v6(p, h, ADDRS, &ROUTE.replace("eth0", "eth1")));
+        assert!(!on_link_global_v6(p, h, &ADDRS.replace("00 80", "00 40"), ROUTE));
+        assert!(!on_link_global_v6(p, h, &ADDRS.replace("02 40", "02 38"), ROUTE));
+        assert!(on_link_global_v6(p, h, &ADDRS.replace("02 40", "02 80"), ROUTE));
+        assert!(!on_link_global_v6(p, h, &ADDRS.replace("02 40", "02 80"), ""));
+        assert!(!on_link_global_v6(p, h, ADDRS, &ROUTE.replace("00000001 eth0", "00000003 eth0")));
+        let conflict = format!("{ROUTE}20010db8000100020000000000000020 80 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000010 00000001 00000000 00000003 eth0\n");
+        assert!(!on_link_global_v6(p, h, ADDRS, &conflict));
+    }
+    #[test]
+    fn same_link_ipv6_uses_origin_and_forwarding_guards() {
+        let peer: SocketAddr = "[2001:db8:1:2::20]:3456".parse().unwrap();
+        let host="[2001:db8:1:2::10]:18080";
+        let mut headers=HeaderMap::new();
+        headers.insert("host",host.parse().unwrap());
+        headers.insert("origin",format!("http://{host}").parse().unwrap());
+        let check=|p,h| on_link_global_v6(p,h,ADDRS,ROUTE);
+        let local = Some(host.parse::<SocketAddr>().unwrap());
+        assert!(direct_lan_setup_with(peer,local,&headers,check));
+        assert!(!direct_lan_setup_with(peer,None,&headers,check));
+        assert!(!direct_lan_setup_with(peer,Some("[2001:db8:1:2::10]:9999".parse().unwrap()),&headers,check));
+        assert!(!direct_lan_setup_with(peer,Some("[2001:db8:1:2::99]:18080".parse().unwrap()),&headers,check));
+        assert!(!direct_lan_setup_with("[2001:db8:1:3::20]:3456".parse().unwrap(),local,&headers,check));
+        headers.insert("x-forwarded-for","2001:db8:1:2::20".parse().unwrap());
+        assert!(!direct_lan_setup_with(peer,local,&headers,check));
+        headers.remove("x-forwarded-for");
+        headers.insert("origin","http://example.test".parse().unwrap());
+        assert!(!direct_lan_setup_with(peer,local,&headers,check));
+    }
 }

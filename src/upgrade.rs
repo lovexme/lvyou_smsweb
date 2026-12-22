@@ -86,8 +86,8 @@ fn prepare(conn: &mut Connection, config: &Config, require: bool) -> ResultBox<(
                 [],
             )?;
             tx.execute(
-                "INSERT INTO settings(key,value) VALUES(?1,'pending')",
-                [setup::KEY],
+                "INSERT INTO settings(key,value) VALUES(?1,?2)",
+                [setup::KEY, if config.setup_code_required { "pending" } else { setup::LAN }],
             )?;
             tx.commit()?;
         } else {
@@ -108,12 +108,29 @@ fn prepare(conn: &mut Connection, config: &Config, require: bool) -> ResultBox<(
     if recognized != 2 && !legacy {
         return Err("无法识别绿邮数据表，已停止自动迁移".into());
     }
-    let initialized = !legacy
-        && tx.query_row::<bool, _, _>(
-            "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1 AND length(value)>0)",
+    let stored_hash: Option<String> = if legacy {
+        None
+    } else {
+        tx.query_row(
+            "SELECT value FROM settings WHERE key=?1",
             [auth::SETTING_PASSWORD_HASH],
             |row| row.get(0),
-        )?;
+        ).optional()?
+    };
+    let initialized = stored_hash.as_deref().is_some_and(|hash| !hash.is_empty());
+    if let Some(hash) = stored_hash.as_deref().filter(|h| !h.is_empty()) {
+        use argon2::password_hash::PasswordHash;
+        let usable = PasswordHash::new(hash).ok().is_some_and(|parsed| {
+            matches!(parsed.algorithm.as_str(), "argon2id" | "argon2i" | "argon2d")
+                && matches!(parsed.version, None | Some(16 | 19))
+                && parsed.salt.is_some()
+                && parsed.hash.is_some()
+                && argon2::Params::try_from(&parsed).is_ok()
+        });
+        if !usable {
+            return Err("原面板登录口令哈希无效，已停止启动；请保留原库并核对升级前备份".into());
+        }
+    }
     if !initialized {
         if require {
             return Err("BMREQUIREDB=1，未找到原面板登录配置，已停止初始化".into());
@@ -152,7 +169,10 @@ fn prepare(conn: &mut Connection, config: &Config, require: bool) -> ResultBox<(
     }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let name = format!("{}{stamp}.sqlite", prefix());
-    snapshots::write_copy(&config.db_path, &name, legacy)?;
+    let part_name = format!("{}work.sqlite.part", prefix());
+    snapshots::write_upgrade_copy(&config.db_path, &name, &part_name, legacy).map_err(|e| {
+        format!("创建升级保护副本失败: {e}。如有未关联的完整升级副本，请先核验并移到独立磁盘腾出空间；程序不会自动删除完整副本")
+    })?;
     if legacy {
         // 先保存原样的旧库，再在同一事务中建立升级标记。
         tx.execute(
@@ -369,6 +389,40 @@ mod tests {
         drop(backup);
         drop(start_checked(config, true).unwrap());
         assert_eq!(f.copies(), copies);
+    }
+
+    #[test]
+    fn malformed_existing_hash_stops_before_backup_and_does_not_reset() {
+        let f = Fixture::new();
+        let cfg = f.config();
+        let state = AppState::new(cfg.clone()).unwrap();
+        state.db.set_setting(auth::SETTING_PASSWORD_HASH, "truncated-fixture").unwrap();
+        drop(state);
+        for require in [true, false] {
+            let error = start_checked(cfg.clone(), require).err().unwrap();
+            assert!(error.contains("口令哈希无效"));
+            assert!(!error.contains("truncated-fixture"));
+        }
+        assert!(!snapshots::directory(&cfg.db_path).exists());
+        let old = Db::open(&cfg.db_path).unwrap();
+        assert_eq!(old.get_setting(auth::SETTING_PASSWORD_HASH).unwrap().as_deref(), Some("truncated-fixture"));
+    }
+
+    #[test]
+    fn upgrade_restarts_interrupted_work_without_removing_complete_orphan() {
+        let f = Fixture::new();
+        let cfg = f.config();
+        drop(AppState::new(cfg.clone()).unwrap());
+        let archived = format!("{}1.sqlite", prefix());
+        snapshots::write_copy(&cfg.db_path, &archived, false).unwrap();
+        let dir = snapshots::directory(&cfg.db_path);
+        let old_copy = fs::read(dir.join(&archived)).unwrap();
+        let part = dir.join(format!("{}work.sqlite.part", prefix()));
+        fs::write(&part, b"interrupted synthetic copy").unwrap();
+        drop(start_checked(cfg, true).unwrap());
+        assert!(!part.exists());
+        assert_eq!(fs::read(dir.join(archived)).unwrap(), old_copy);
+        assert_eq!(f.copies().len(), 2);
     }
 
     #[test]
