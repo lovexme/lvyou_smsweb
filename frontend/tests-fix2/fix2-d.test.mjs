@@ -105,7 +105,7 @@ test('auth restore() ignores stale checkAuth results after login or logout', asy
     ensureOk: (d) => d,
     checkAuth: () => new Promise(resolve => { pendingResolve = resolve }),
     clearStoredAuth() {},
-    loginApi: async (u) => ({ ok: true, username: u }),
+    loginApi: async (password) => { assert.equal(password, 'secret'); return { ok: true, username: 'admin' } },
     logoutApi: async () => ({ ok: true }),
     useDevicesStore: () => ({ reset() {} }),
     useScanStore: () => ({ reset() {} }),
@@ -121,7 +121,7 @@ test('auth restore() ignores stale checkAuth results after login or logout', asy
   const store1 = ctx.useAuthStore()
   const p1 = store1.restore()
   const resolve1 = pendingResolve
-  assert.equal(await store1.login('admin', 'secret'), true)
+  assert.equal(await store1.login('secret'), true)
   assert.equal(store1.status.value, 'authed')
   resolve1({ ok: false, unauthorized: true })
   assert.equal(await p1, true)

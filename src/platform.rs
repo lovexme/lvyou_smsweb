@@ -19,7 +19,7 @@
 //!   见阶段2 D路报告「刻意偏离」）。
 //!
 //! 审计 user 取值策略：冻结签名无请求上下文参数。本系统为单共享账号
-//! （登录校验 username 必须等于 `config.ui_user`，见 routes::login），
+//! （仅密码登录由服务端取 `config.ui_user`，旧客户端显式 username 仍需匹配），
 //! 故 `record_audit` 记 `ui_user` 即真实操作者，非占位。登录失败/被限流
 //! 等「尝试者可能不是 ui_user」的事件走 `record_audit_as` 显式传尝试
 //! 用户名（对齐原版 `auth.py:100-118` 的 audit user 语义）。中间件另把

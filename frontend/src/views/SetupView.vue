@@ -18,7 +18,6 @@ const notice = useNoticeStore()
 const { isDark, toggleTheme } = useTheme()
 const themeTitle = computed(() => isDark.value ? '切换到浅色模式' : '切换到深色模式')
 const deployment = ref(null)
-const account = ref('')
 const password = ref('')
 const confirm = ref('')
 const reveal = ref(false)
@@ -47,7 +46,6 @@ function clearCredentials() {
 
 function reset() {
   clearCredentials()
-  account.value = ''
   deployment.value = null
   diagnosticWarning.value = ''
   message.value = ''
@@ -78,7 +76,6 @@ async function inspect(value) {
     verifiedCode = value ?? ''
     deployment.value = result.deployment
     diagnosticWarning.value = ''
-    account.value = result.username
     if (!refresh) {
       await nextTick()
       window.scrollTo(0, 0)
@@ -88,7 +85,7 @@ async function inspect(value) {
     }
   } catch (e) {
     if (!active) return
-    if (e.response?.status === 409) return leaveForLogin('此服务已完成初始化，请使用管理员账户登录。')
+    if (e.response?.status === 409) return leaveForLogin('此服务已完成初始化，请使用 UI 密码登录。')
     if (e.response?.status === 403) {
       reset()
       if (!props.codeRequired) {
@@ -152,12 +149,11 @@ async function finish() {
     }
     if (!active) return
     clearCredentials()
-    auth.uiUser = account.value
     // 只接收服务端写入的会话。浏览器不接受 Cookie 时退回常规登录。
     const signedIn = await auth.restore(true)
     if (!active) return
-    if (!signedIn) return leaveForLogin('初始化已完成，请使用管理员密码登录。')
-    notice.set('管理员账户已就绪', 'ok')
+    if (!signedIn) return leaveForLogin('初始化已完成，请使用 UI 密码登录。')
+    notice.set('UI 密码已设置', 'ok')
     // EntryView owns the post-authentication navigation. Avoid issuing a
     // competing router.replace while its lazy dashboard route is resolving.
   } finally {
@@ -192,7 +188,7 @@ async function finish() {
             <div class="mark"><AppIcon name="lock" :size="22"/></div>
             <div>
               <h2 id="setup-auto-title">首次设置</h2>
-              <p>设置管理员密码后即可使用绿邮。</p>
+              <p>设置 UI 密码后即可使用绿邮。</p>
               <p v-if="modeLabel" class="note">{{ modeLabel }}</p>
             </div>
           </div>
@@ -209,24 +205,20 @@ async function finish() {
           <div class="account-head">
             <div class="mark"><AppIcon name="lock" :size="22"/></div>
             <div>
-              <h2 id="account-title" ref="formTitle" tabindex="-1">设置管理员密码</h2>
+              <h2 id="account-title" ref="formTitle" tabindex="-1">设置 UI 密码</h2>
               <p>完成设置后自动进入设备管理。</p>
               <p v-if="modeLabel" class="note">{{ modeLabel }}</p>
-              <p v-if="!codeRequired && mode !== 'lan'" class="note">请立即完成设置。初始化前，任何能访问面板的人都可能先设置管理员密码。</p>
+              <p v-if="!codeRequired && mode !== 'lan'" class="note">请立即完成设置。初始化前，任何能访问面板的人都可能先设置 UI 密码。</p>
             </div>
           </div>
           <form id="setup-form" novalidate @submit.prevent="finish">
-            <div class="identity">
-              <label for="setup-account">管理员账户</label>
-              <input id="setup-account" type="text" readonly autocomplete="username" :value="account" :title="account"/>
-            </div>
             <div>
-              <label for="setup-password">管理员密码</label>
+              <label for="setup-password">UI 密码</label>
               <div class="secret-field">
                 <input id="setup-password" ref="passwordField" v-model="password" :type="reveal ? 'text' : 'password'"
                   :disabled="busy" placeholder="至少 8 个字符" autocomplete="new-password" required
                   aria-describedby="setup-rules" @input="message = ''" />
-                <button type="button" class="reveal" :aria-label="reveal ? '隐藏管理员密码' : '显示管理员密码'"
+                <button type="button" class="reveal" :aria-label="reveal ? '隐藏 UI 密码' : '显示 UI 密码'"
                   :disabled="busy" @click="reveal = !reveal"><AppIcon :name="reveal ? 'hidden' : 'detail'" :size="19"/></button>
               </div>
               <div class="strength" :data-level="feedback.strength" aria-live="polite">
@@ -239,7 +231,7 @@ async function finish() {
               <label for="setup-confirm">确认密码</label>
               <div class="secret-field">
                 <input id="setup-confirm" ref="confirmField" v-model="confirm" :type="revealConfirm ? 'text' : 'password'"
-                  :disabled="busy" required placeholder="再次输入管理员密码" autocomplete="new-password"
+                  :disabled="busy" required placeholder="再次输入 UI 密码" autocomplete="new-password"
                   aria-describedby="setup-match" @input="message = ''"/>
                 <button type="button" class="reveal" :aria-label="revealConfirm ? '隐藏确认密码' : '显示确认密码'"
                   :disabled="busy" @click="revealConfirm = !revealConfirm"><AppIcon :name="revealConfirm ? 'hidden' : 'detail'" :size="19"/></button>

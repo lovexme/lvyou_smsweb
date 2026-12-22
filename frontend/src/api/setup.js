@@ -10,7 +10,7 @@ export async function getSetupStatus() {
 export async function inspectSetup(code) {
   const { data } = await api.post('/api/setup/inspect', setupPayload(code), { timeout: 15000 })
   ensureOk(data, '身份验证失败')
-  if (data?.ok !== true || !data.username || data.deployment?.ok !== true) {
+  if (data?.ok !== true || data.deployment?.ok !== true) {
     throw new Error('未能读取部署信息')
   }
   return data

@@ -35,7 +35,7 @@ const checking = ref(false)
 const unavailable = ref(false)
 const attempts = ref(0)
 
-// 只有服务明确确认新装，才展示初始化界面。旧版、离线恢复和已有账户可正常登录。
+// 只有服务明确确认新装，才展示初始化界面。旧版、离线恢复和已有密码可正常登录。
 watch([() => auth.status, attempts], async ([status], _, onCleanup) => {
   // SetupView restores the freshly issued session before routing. Keep the
   // wizard mounted during that transition, rather than flashing the login
@@ -71,7 +71,7 @@ watch([() => auth.status, attempts], async ([status], _, onCleanup) => {
     <component v-else-if="setup" :is="setupView" :version="setup.version" :code-required="setupRequiresCode(setup)" :mode="setup.mode" @recheck="attempts++" @closed="setup = null" />
     <LoginView v-else>
       <div v-if="unavailable" class="setup-retry" role="status">
-        <span>暂时无法检查首次设置，已有账户可直接登录。</span>
+        <span>暂时无法检查首次设置，已有 UI 密码可直接登录。</span>
         <button type="button" @click="attempts++">重试</button>
       </div>
     </LoginView>

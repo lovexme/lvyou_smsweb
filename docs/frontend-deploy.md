@@ -1,5 +1,7 @@
 # 前端对等与部署（阶段 0 / D 路）
 
+> 现行单管理员密码模式：F4 的用户名输入方案已由仅密码登录取代，服务端自动使用原内部身份。旧 API 与原密码兼容；以下阶段 0 设计属历史记录。
+
 - 依据：原版仓库本地 `~/workspace/projects/lvyou_smsweb`（HEAD `8fb613d`，只读复核）+ 报告 `~/workspace/goals/lvyou-smsweb-optimization/files/lvyou_smsweb-multi-agent-review-rust-2026-12-14.md`。
 - 原则：**原版一致优先**。本文件不引用、不猜测任何 AI 文档内容，不发明新功能；新增功能只写准入方法（§5），清单留空待用户确认。
 - 验证程度：静态读码复核（下文行号为本轮实读）；构建体积引报告实测（`/tmp` 副本 npm 构建，近似值）；未连真实设备、未实跑 install/systemd/Docker。Rust 版体积为估算，已标注。

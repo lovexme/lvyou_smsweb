@@ -29,7 +29,7 @@ verify_health() {
   docker logs --tail 25 "$name"
   return 1
 }
-login() {
+login_legacy() {
   jq -Rnc --arg username "$BMUIUSER" '{username:$username,password:input}' < "$work/password" |
     curl -fsS --max-time 60 -c "$work/cookies" -H 'Content-Type: application/json' --data-binary @- "$url/api/login" |
     jq -e --arg username "$BMUIUSER" '.ok and .username == $username'
@@ -37,7 +37,7 @@ login() {
 docker pull --platform linux/amd64 "$baseline"
 BMUIPASS=$BMUIPASS docker run -d "${args[@]}" -v "$work/data:/var/lib/lvyou-smsweb" -e BMUIPASS "$baseline"
 verify_health 5.5.10
-login
+login_legacy
 docker stop -t 5 "$name"
 docker rm "$name"
 # Insert one local fixture after old-version initialization; no device is reachable or contacted.
@@ -52,7 +52,10 @@ PY
 docker run -d "${args[@]}" -v "$work/data:/var/lib/lvyou-smsweb" -e BMREQUIREDB=1 "$candidate"
 verify_health "$version"
 rm -f "$work/cookies"
-login
+jq -Rnc '{password:input}' < "$work/password" |
+  curl -fsS --max-time 60 -c "$work/cookies" -H 'Content-Type: application/json' --data-binary @- "$url/api/login" |
+  jq -e --arg username "$BMUIUSER" '.ok and .username == $username'
+login_legacy
 curl -fsS --max-time 10 -b "$work/cookies" "$url/api/devices" |
   jq -e '.items | any(.devId == "ci-upgrade-sentinel" and .ip == "192.0.2.1")'
 sudo find "$work/data/data.db.backups" -name "upgrade-$version-*.sqlite" -size +0c -print -quit | grep -q .

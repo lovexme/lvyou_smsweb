@@ -15,7 +15,7 @@ use tower::ServiceExt;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn test_app(password: &str) -> axum::Router {
+fn test_state(password: &str) -> std::sync::Arc<AppState> {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("lvyou-rust-test-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -30,8 +30,11 @@ fn test_app(password: &str) -> axum::Router {
     );
     map.insert("BMUIPASS".to_string(), password.to_string());
     let config = Config::from_map(&map).expect("config");
-    let state = AppState::new(config).expect("state");
-    build_app(state)
+    AppState::new(config).expect("state")
+}
+
+fn test_app(password: &str) -> axum::Router {
+    build_app(test_state(password))
 }
 
 fn req(method: Method, uri: &str, body: Option<String>) -> Request<Body> {
@@ -200,6 +203,32 @@ async fn login_success_failure_and_me_logout() {
 }
 
 #[tokio::test]
+async fn password_only_login_and_legacy_username_validation() {
+    let app = test_app("  strong-ui-pass!  ");
+    let payloads = [
+        (serde_json::json!({"password":"  strong-ui-pass!  "}), StatusCode::OK),
+        (serde_json::json!({"username":"admin","password":"  strong-ui-pass!  "}), StatusCode::OK),
+        (serde_json::json!({"password":"strong-ui-pass!"}), StatusCode::UNAUTHORIZED),
+        (serde_json::json!({"username":"not-admin","password":"  strong-ui-pass!  "}), StatusCode::UNAUTHORIZED),
+        (serde_json::json!({"username":"","password":"  strong-ui-pass!  "}), StatusCode::UNAUTHORIZED),
+        (serde_json::json!({"username":null,"password":"  strong-ui-pass!  "}), StatusCode::BAD_REQUEST),
+        (serde_json::json!({"password":null}), StatusCode::BAD_REQUEST),
+    ];
+    for (payload, expected) in payloads {
+        let (status, headers, body) = send(&app, req(Method::POST, "/api/login", Some(payload.to_string()))).await;
+        assert_eq!(status, expected, "body={body}");
+        if expected == StatusCode::OK {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["username"], "admin");
+            assert!(cookie_pair(&headers, "board_mgr_auth").is_some());
+            assert!(cookie_pair(&headers, "board_mgr_csrf").is_some());
+        } else {
+            assert!(cookie_pair(&headers, "board_mgr_auth").is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn csrf_rejected_without_header() {
     let app = test_app("Str0ng!pass");
     let (_, headers, _) = login(&app, "Str0ng!pass").await;
@@ -255,6 +284,99 @@ async fn change_password_takes_effect_and_revokes_sessions() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _, _) = login(&app, "N3w!password").await;
     assert_eq!(status, StatusCode::OK);
+}
+
+fn rotate_request(headers: &axum::http::HeaderMap, current: &str, new: &str) -> Request<Body> {
+    let auth = cookie_pair(headers, "board_mgr_auth").unwrap();
+    let csrf = cookie_pair(headers, "board_mgr_csrf").unwrap();
+    let mut request = req(Method::POST, "/api/change-password", Some(
+        serde_json::json!({"current_password":current,"new_password":new}).to_string()
+    ));
+    request.headers_mut().insert(header::COOKIE, format!("{auth}; {csrf}").parse().unwrap());
+    request.headers_mut().insert("x-csrf-token", csrf.split_once('=').unwrap().1.parse().unwrap());
+    request
+}
+
+async fn session_status(app: &axum::Router, headers: &axum::http::HeaderMap) -> StatusCode {
+    let mut request = req(Method::GET, "/api/me", None);
+    request.headers_mut().insert(header::COOKIE, cookie_pair(headers, "board_mgr_auth").unwrap().parse().unwrap());
+    send(app, request).await.0
+}
+
+#[tokio::test]
+async fn change_password_transaction_rolls_back_on_session_revoke_failure() {
+    use lvyou_smsweb_rust::auth::{SETTING_PASSWORD_HASH, SETTING_CSRF_SECRET};
+    let old = "old-ui-password!";
+    let new = "new-ui-password!";
+    let state = test_state(old);
+    let app = build_app(state.clone());
+    let (_, headers, _) = login(&app, old).await;
+    let hash = state.db.get_setting(SETTING_PASSWORD_HASH).unwrap();
+    let secret = state.db.get_setting(SETTING_CSRF_SECRET).unwrap();
+    state.db.lock_conn().execute_batch(
+        "CREATE TRIGGER fail_revoke BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'fixture'); END;"
+    ).unwrap();
+    let (status, response_headers, _) = send(&app, rotate_request(&headers, old, new)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(response_headers.get(header::SET_COOKIE).is_none());
+    assert_eq!(state.db.get_setting(SETTING_PASSWORD_HASH).unwrap(), hash);
+    assert_eq!(state.db.get_setting(SETTING_CSRF_SECRET).unwrap(), secret);
+    assert_eq!(session_status(&app, &headers).await, StatusCode::OK);
+    state.db.lock_conn().execute_batch("DROP TRIGGER fail_revoke").unwrap();
+    assert_eq!(login(&app, old).await.0, StatusCode::OK);
+    assert_eq!(login(&app, new).await.0, StatusCode::UNAUTHORIZED);
+    // Old session and its CSRF still work after the failed transaction.
+    assert_eq!(send(&app, rotate_request(&headers, old, new)).await.0, StatusCode::OK);
+    assert_eq!(session_status(&app, &headers).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(login(&app, old).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(login(&app, new).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_rotation_and_old_password_login_never_leave_stale_sessions() {
+    let old = "old-ui-password!";
+    let new1 = "new-ui-password-one!";
+    let new2 = "new-ui-password-two!";
+    let app = test_app(old);
+    let (_, headers, _) = login(&app, old).await;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+    let spawn_rotate = |new: &'static str| {
+        let (app, request, barrier) = (app.clone(), rotate_request(&headers, old, new), barrier.clone());
+        tokio::spawn(async move { barrier.wait().await; send(&app, request).await.0 })
+    };
+    let a = spawn_rotate(new1);
+    let b = spawn_rotate(new2);
+    let c = {
+        let (app, barrier) = (app.clone(), barrier.clone());
+        tokio::spawn(async move {
+            barrier.wait().await;
+            send(&app, req(Method::POST, "/api/login", Some(serde_json::json!({"password":old}).to_string()))).await
+        })
+    };
+    let (a,b,c) = tokio::join!(a,b,c);
+    let (a,b,(status, issued, _)) = (a.unwrap(),b.unwrap(),c.unwrap());
+    let (winner, loser, rejected) = if a == StatusCode::OK { (new1,new2,b) } else { assert_eq!(b,StatusCode::OK); (new2,new1,a) };
+    assert!(matches!(rejected, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::CONFLICT));
+    if status == StatusCode::OK {
+        assert_eq!(session_status(&app, &issued).await, StatusCode::UNAUTHORIZED);
+    } else {
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(issued.get(header::SET_COOKIE).is_none());
+    }
+    assert_eq!(session_status(&app, &headers).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(login(&app, winner).await.0, StatusCode::OK);
+    assert_eq!(login(&app, loser).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn password_change_rejects_whitespace_short_unicode_and_placeholders() {
+    let old = "old-ui-password!";
+    let app = test_app(old);
+    let (_, headers, _) = login(&app, old).await;
+    for invalid in ["        ", "🔑🔑", "CHANGE_ME_STRONG_PASSWORD", " admin   "] {
+        assert_eq!(send(&app, rotate_request(&headers,old,invalid)).await.0,StatusCode::BAD_REQUEST);
+        assert_eq!(session_status(&app,&headers).await,StatusCode::OK);
+    }
 }
 
 #[tokio::test]

@@ -175,6 +175,7 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores'
 import DeploymentDiagnostics from '../components/DeploymentDiagnostics.vue'
+import { passwordFeedback } from '../utils/setup'
 import SetupDiagnostics from '../components/SetupDiagnostics.vue'
 import ProbePolicyCard from '../components/ProbePolicyCard.vue'
 import { useTheme } from '../composables/useTheme'
@@ -207,11 +208,12 @@ async function handleChangePassword() {
     setNotice('请输入当前密码', 'err')
     return
   }
-  if (newPassword.value.length < 8) {
-    setNotice('新密码至少 8 位', 'err')
+  const feedback = passwordFeedback(newPassword.value)
+  if (feedback.error) {
+    setNotice(feedback.error, 'err')
     return
   }
-  if (newPassword.value === 'admin') {
+  if (newPassword.value.trim() === 'admin') {
     setNotice('新密码不能为默认口令 admin', 'err')
     return
   }

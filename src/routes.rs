@@ -1,5 +1,5 @@
 //! HTTP 路由与鉴权中间件。路径/字段对齐原版：
-//! - POST /api/login {username,password} -> {ok,username,expiresIn} + 双 cookie
+//! - POST /api/login {password} (兼容 {username,password}) -> {ok,username,expiresIn} + 双 cookie
 //! - GET  /api/me -> {ok,username,expiresIn}
 //! - POST /api/logout -> {ok}
 //! - GET  /api/health -> {status,db,version,message}（200/503）
@@ -227,10 +227,19 @@ pub async fn login(
     body: Bytes,
 ) -> ApiResult<Response> {
     let body = parse_json_body(&body)?;
-    let username = str_field(&body, "username")?.trim().to_string();
+    // 单管理员密码模式：新客户端不传 username，服务端使用既有内部身份。
+    // 旧客户端显式传用户名仍按原契约校验；null/数字等不视为省略。
+    let legacy_username = body.get("username").is_some();
+    let username = if legacy_username {
+        str_field(&body, "username")?.trim().to_string()
+    } else {
+        state.config.ui_user.clone()
+    };
     let password = str_field(&body, "password")?;
     let client_ip = addr.ip().to_string();
-    let user_key = username.to_ascii_lowercase();
+    // 两种请求格式访问同一管理员，统一限流桶，不能通过切换格式或
+    // 伪造用户名分散账号维度计数。保留与旧版正确账号相同的持久化键。
+    let user_key = state.config.ui_user.to_ascii_lowercase();
 
     // 限流（阶段2 D路原子化）：验凭据前以 rate_check_and_add 原子
     // 预留额度（单事务计数+插入），防并发失败穿透（原版 count/add
@@ -281,7 +290,7 @@ pub async fn login(
                     "result=ratelimit_user",
                 );
                 return Err(ApiError::too_many_requests(
-                    "该账号登录尝试过于频繁，请稍后再试",
+                    "登录尝试过于频繁，请稍后再试",
                 ));
             }
             Err(_) => {
@@ -319,8 +328,33 @@ pub async fn login(
             &client_ip,
             "result=bad_credentials",
         );
-        return Err(ApiError::unauthorized("用户名或密码错误"));
+        return Err(ApiError::unauthorized(if legacy_username {
+            "用户名或密码错误"
+        } else {
+            "密码错误"
+        }));
     }
+    // Argon2 在锁外运行；提交会话前复核快照，并与改密使用相同锁序
+    // password_hash -> csrf_secret -> DB。这样旧密码验证在途时，改密
+    // 要么撤销先创建的会话，要么使旧快照失效，不能在撤销后重建会话。
+    let hash_guard = match state.password_hash.read() {
+        Ok(h) => h,
+        Err(_) => {
+            release_reservations(&state);
+            return Err(ApiError::internal("服务器内部错误"));
+        }
+    };
+    if *hash_guard != stored_hash {
+        release_reservations(&state);
+        return Err(ApiError::unauthorized("密码已变更，请重新登录"));
+    }
+    let secret_guard = match state.csrf_secret.read() {
+        Ok(s) => s,
+        Err(_) => {
+            release_reservations(&state);
+            return Err(ApiError::internal("服务器内部错误"));
+        }
+    };
     // 成功：释放 IP 预留（IP 只计失败、成功不清历史失败计数，
     // 与原版一致）；用户维度全清（原版 reset 语义，含本次预留）。
     let _ = platform::rate_release_one(&state, "login_ip", &client_ip);
@@ -334,11 +368,9 @@ pub async fn login(
         .db
         .insert_session(&auth::token_hash(&token), &username, exp)
         .map_err(|_| ApiError::internal("服务器内部错误"))?;
-    let secret = state
-        .csrf_secret
-        .read()
-        .map_err(|_| ApiError::internal("服务器内部错误"))?
-        .clone();
+    let secret = secret_guard.clone();
+    drop(secret_guard);
+    drop(hash_guard);
     platform::record_audit_as(&state, &username, "login", None, &client_ip, "result=ok");
     Ok(session_response(&state, &username, &token, &secret))
 }
@@ -468,11 +500,11 @@ pub async fn change_password(
     let body = parse_json_body(&body)?;
     let current = str_field(&body, "current_password")?;
     let new_password = str_field(&body, "new_password")?;
-    if new_password.len() < 8 {
-        return Err(ApiError::bad_request("新口令至少 8 位"));
+    if new_password.chars().count() < 8 || new_password.trim().is_empty() {
+        return Err(ApiError::bad_request("新密码至少 8 个字符，不能全为空格"));
     }
-    if new_password == "admin" {
-        return Err(ApiError::bad_request("新口令不能为默认口令 'admin'"));
+    if new_password.trim() == "admin" || crate::config::is_placeholder_secret(&new_password) {
+        return Err(ApiError::bad_request("不能使用默认密码或模板中的占位密码"));
     }
     if new_password == current {
         return Err(ApiError::bad_request("新口令不能与当前口令相同"));
@@ -515,26 +547,38 @@ pub async fn change_password(
     let new_hash =
         auth::hash_password(&new_password).map_err(|_| ApiError::internal("服务器内部错误"))?;
     let new_secret = auth::new_secret().map_err(|_| ApiError::internal("服务器内部错误"))?;
-    state
-        .db
-        .set_setting(auth::SETTING_PASSWORD_HASH, &new_hash)
+    // 与首次设置、登录统一锁序；仅在锁内确认快照并提交，昂贵的
+    // Argon2 校验和生成已在锁外完成。并发改密仅允许一个提交成功。
+    let mut hash_guard = state.password_hash.write()
         .map_err(|_| ApiError::internal("服务器内部错误"))?;
-    state
-        .db
-        .set_setting(auth::SETTING_CSRF_SECRET, &new_secret)
+    if *hash_guard != stored_hash {
+        return Err(ApiError::new(StatusCode::CONFLICT, "密码已变更，请重新登录"));
+    }
+    let mut secret_guard = state.csrf_secret.write()
         .map_err(|_| ApiError::internal("服务器内部错误"))?;
-    state
-        .db
-        .delete_all_sessions()
-        .map_err(|_| ApiError::internal("服务器内部错误"))?;
-    *state
-        .password_hash
-        .write()
-        .map_err(|_| ApiError::internal("服务器内部错误"))? = new_hash;
-    *state
-        .csrf_secret
-        .write()
-        .map_err(|_| ApiError::internal("服务器内部错误"))? = new_secret;
+    {
+        let mut conn = state.db.lock_conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        let changed = tx.execute(
+            "UPDATE settings SET value=?1 WHERE key=?2 AND value=?3",
+            rusqlite::params![&new_hash, auth::SETTING_PASSWORD_HASH, &stored_hash],
+        ).map_err(|_| ApiError::internal("服务器内部错误"))?;
+        if changed != 1 {
+            return Err(ApiError::new(StatusCode::CONFLICT, "密码已变更，请重新登录"));
+        }
+        tx.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![auth::SETTING_CSRF_SECRET, &new_secret],
+        ).map_err(|_| ApiError::internal("服务器内部错误"))?;
+        tx.execute("DELETE FROM sessions", [])
+            .map_err(|_| ApiError::internal("服务器内部错误"))?;
+        tx.commit().map_err(|_| ApiError::internal("服务器内部错误"))?;
+    }
+    *hash_guard = new_hash;
+    *secret_guard = new_secret;
+    drop(secret_guard);
+    drop(hash_guard);
     platform::record_audit_as(
         &state,
         &audit_user,

@@ -2,7 +2,7 @@
 
 绿邮 X 系列开发板的局域网群控管理台：扫描发现同网段设备，统一管理双卡号码、短信收发、拨号、WiFi、SIM、OTA 与转发配置。后端 Rust（axum + tokio + SQLite）单进程单二进制，前端 Vue 构建后内嵌进二进制，部署只需一个文件加一份 env 配置。
 
-**v5.6.4** 完善首次设置向导、修复首设后自动登录与页面切换闪烁、统一运维中心六项导航样式。全新安装且未预设密码时，打开管理台地址（含 IPv4、IPv6、域名或反代）即可设置管理员密码，无需 SSH 或设置码。可选用 `BMSETUPMODE=code` 或预设强密码。已有账号继续使用原密码。**未初始化时任何访问者都可能抢先设置管理员密码，请立即完成首设或预先保护访问。**
+**v5.8.0** 单管理员 UI 密码模式：首次引导只需设置并确认密码，登录只需密码；保留旧 API 和原密码兼容，改密与会话撤销原子完成。全新安装且未预设密码时，打开管理台地址（含 IPv4、IPv6、域名或反代）即可设置 UI 密码（无需用户名），无需 SSH 或设置码。可选用 `BMSETUPMODE=code` 或预设强密码。已有用户继续使用原密码。**未初始化时任何访问者都可能抢先设置管理员密码，请立即完成首设或预先保护访问。**
 
 > **升级后若看到首次设置，请先停止服务并核对原数据卷和 `BMDB`。** 请勿在空卷上重新设置密码。已有 Rust 面板登录数据时，建议在升级前设置 `BMREQUIREDB=1`。
 
@@ -12,7 +12,7 @@
 
 **5.6.4** 专门完善原生安装与升级：拒绝不匹配的 ELF 二进制、保护旧程序备份和现有配置、说明安全回滚并补充发布前原生安装冒烟测试。首设及运行功能保持 5.6.3 行为。
 
-## 5.6.4 使用提示
+## 5.8.0 使用提示
 
 - **首次部署**时，可在进入向导后查看网络、存储和监听端口。端口助手会根据 Host 或 Bridge 给出配置示例，具体修改在 NAS 面板中完成。
 - **排查部署问题**时，点「重新检测」更新结果。可隐藏虚拟网卡，或复制不含 IP 地址和网卡名的诊断摘要。
@@ -34,21 +34,20 @@
 
 **全新安装，以下方式二选一。** 已有数据请先看[升级与回退](deploy/README.md#升级与回退)，保留原卷、数据库路径和环境配置。
 
-- **面板编排**。新建 Compose 项目或 Stack，粘贴[Host 模板](deploy/compose.panel.yml) 或 [Bridge 模板](deploy/compose.bridge.yml)，按下表按需设置端口、用户名、首次密码和在线判定参数，再部署。默认创建或复用 `lvyou-panel-data` 卷，请先确认该卷名未被其他实例占用。
+- **面板编排**。新建 Compose 项目或 Stack，粘贴[Host 模板](deploy/compose.panel.yml) 或 [Bridge 模板](deploy/compose.bridge.yml)，按下表按需设置端口、首次密码和在线判定参数，再部署。默认创建或复用 `lvyou-panel-data` 卷，请先确认该卷名未被其他实例占用。
 - **直接创建容器**。在面板中拉取下表的镜像，按表填写参数。若面板不支持项目变量插值，建议使用这种方式。
 
 ### Docker 管理面板安装参数
 
 | 配置项 | 是否必填 | 填写内容 |
 |---|---|---|
-| 镜像 | 二选一 | Docker Hub 用 `lovexme/lvyou-smsweb:5.6.4`，GHCR 用 `ghcr.io/lovexme/lvyou_smsweb:5.6.4` |
+| 镜像 | 二选一 | Docker Hub 用 `lovexme/lvyou-smsweb:5.8.0`，GHCR 用 `ghcr.io/lovexme/lvyou_smsweb:5.8.0` |
 | 容器名称 | 建议 | `lvyou-smsweb`，同一主机上名称不能重复 |
 | 网络模式 | 二选一 | 推荐 `Host`，无需端口映射。保留 `Bridge` 时发布端口并指定板子网段 |
 | `BMSCANCIDR` | 可选 | 指定默认扫描范围，例如 `192.168.31.0/24`。仅限自行管理的私有 IPv4 内网 |
 | `BMREQUIREDB` | 升级可选 | 设为 `1` 要求原 Rust 数据库存在且已初始化。首次安装默认 `0` |
 | `LVYOU_HOST_PORT` | 仅 Bridge 模板 | 宿主机端口默认 `18080`，映射到容器内 `8000` |
 | 环境变量 `SERVER_PORT` | Host 模板或直接安装 | 默认 `8000`，可填未占用的端口，例如 `18080` |
-| 环境变量 `BMUIUSER` | 可选 | 默认 `admin`，自动去除用户名首尾空白，不能为空 |
 | `BMSETUPMODE` | 新装可选 | 默认 `open` 直接引导；`lan` 限内网直连；`code` 需读取一次性设置码 |
 | 环境变量 `BMUIPASS` | 新装可选 | 预设随机强密码，禁止使用 `admin` 和已知占位值。全新空库留空时，从网页引导初始化 |
 | 环境变量 `BMHEARTBEATWINDOWSECS` | 可选 | 在线判定窗口，默认 2700 秒 |
@@ -63,8 +62,8 @@
 
 1. 浏览器打开 `http://<服务器内网IP>:8000`。Host 用 `SERVER_PORT`，Bridge 用映射到宿主机的端口，模板默认 `18080`。
 2. **新装且未预设密码**时，部署后打开管理台（IPv4、IPv6 或已有域名/反向代理），在向导设置强密码。默认无需 SSH 或设置码。IPv6 格式为 `http://[<NAS的IPv6地址>]:<端口>/`；详见[IPv6 首设](deploy/README.md#使用-ipv6-首设)。请立即完成，能访问未初始化面板的人可能先设置密码；需要防抢占时可预设强密码或启用[设置码模式](deploy/README.md#可选设置码模式)。
-3. **已预设密码或已有账号**时，直接用 `BMUIUSER`（默认 `admin`）和管理员密码登录。改密请到「设置 → 修改密码」。更改 `BMUIPASS` 不会重置已有密码。升级后意外看到首次设置时先停服务，检查原卷和 `BMDB`。
-4. 网页端口助手仅提供配置建议。修改端口、用户名或探活等环境变量后，保留原卷并重建容器。只点“重启”不会应用新环境变量。确认运行稳定后，如需随 Docker 服务启动，可将重启策略改为 `unless-stopped`。使用模板时设置 `LVYOU_RESTART=unless-stopped` 并重新部署。
+3. **已预设密码或已有密码**时，直接输入 UI 密码登录，无需用户名。改密请到「设置 → 修改密码」。更改 `BMUIPASS` 不会重置已有密码。升级后意外看到首次设置时先停服务，检查原卷和 `BMDB`。
+4. 网页端口助手仅提供配置建议。修改端口、探活等环境变量后，保留原卷并重建容器。只点“重启”不会应用新环境变量。确认运行稳定后，如需随 Docker 服务启动，可将重启策略改为 `unless-stopped`。使用模板时设置 `LVYOU_RESTART=unless-stopped` 并重新部署。
 
 ### 启动失败怎么办
 
@@ -74,15 +73,14 @@
 |---|---|
 | 退出或反复重启 | 暂停自动重启，查看容器日志，核对首次密码、端口占用和目录写权限 |
 | 提示无法打开数据库 | 核实挂载路径、读写权限及剩余空间，保留原库 |
-| 页面打不开 | 核对实际的 `SERVER_PORT`。在访问地址后加 `/api/health`，本版正常时返回 `version` 为 `5.6.4`、`db` 为 `ok` |
+| 页面打不开 | 核对实际的 `SERVER_PORT`。在访问地址后加 `/api/health`，本版正常时返回 `version` 为 `5.8.0`、`db` 为 `ok` |
 | 页面正常但找不到设备 | 确认宿主机能访问设备所在内网，并使用对应网段。Host 模式不会绕过 VLAN 或防火墙隔离 |
-| 旧密码不生效或数据为空 | 核对用户名和原卷。发现空库时先停服务，确认原数据库路径后再启动 |
+| 旧密码不生效或数据为空 | 核对原密码和原卷。发现空库时先停服务，确认原数据库路径后再启动 |
 
 [面板安装详解](deploy/README.md#面板安装) · [更多故障排查](deploy/README.md#故障排查) · [本地构建与外部卷部署](deploy/README.md#docker)
 
 ## 界面预览
 
-![登录](docs/images/login.svg)
 
 ![仪表盘](docs/images/dashboard.svg)
 
@@ -191,8 +189,8 @@ OTA 检查与升级区分、末页删除分页），另统一 Docker env 到
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `BMUIUSER` | `admin` | UI 用户名 |
-| `BMUIPASS` | （空，拒绝启动） | 首次初始化口令；为 `admin` 同样拒绝启动 |
+| `BMUIUSER` | `admin` | 可选旧 API / 审计身份兼容项；网页无需用户名，升级保留原值 |
+| `BMUIPASS` | （空，网页首设） | 可预设首次初始化口令；拒绝 `admin` 和已知占位值 |
 | `BMDB` | `/opt/board-manager/data/data.db` | SQLite 路径（父目录自动创建，文件 0600） |
 | `BMSTATIC` | （未设） | 未设用二进制内嵌前端；设了以该目录覆盖（热替换 UI/调试） |
 | `BMTOKENTTL` | `7200` | 会话 TTL 秒（原版 2h） |
@@ -216,7 +214,7 @@ OTA 检查与升级区分、末页删除分页），另统一 Docker env 到
 | 接口 | 说明 |
 |---|---|
 | `GET /api/health` | 公开。`{status,db,version:"5.1.1",message}`（v5.1.1 起完整三段版本），DB 异常 503 + `db_error` |
-| `POST /api/login` | `{username,password}` → `{ok,username,expiresIn}`；下发 httpOnly `board_mgr_auth` + `board_mgr_csrf` cookie，token 不进 JSON 体。失败 401，限流 IP 5/60s、账号 10/600s（只计失败）429，请求体错误 400 |
+| `POST /api/login` | `{password}`（兼容旧 `{username,password}`；显式用户名必须与原配置匹配）→ `{ok,username,expiresIn}`；下发 httpOnly `board_mgr_auth` + `board_mgr_csrf` cookie，token 不进 JSON 体。失败 401，限流 IP 5/60s、单管理员统一 10/600s（只计失败）429，请求体错误 400 |
 | `GET /api/me` | `{ok,username,expiresIn}`；未登录/过期 401 |
 | `POST /api/logout` | 删会话、清双 cookie，`{ok:true}`；过期也可登出清 cookie |
 | `POST /api/change-password` | 设置页改密 UI 已接入（阶段3）。`{current_password,new_password}`（新口令 ≥8 位、非 `admin`、不同于当前）；写新 argon2 哈希、轮换 CSRF 密钥、吊销全部会话并清 cookie，要求重登。需登录 + CSRF |
@@ -320,7 +318,7 @@ OTA（强确认/超时 unknown）、批量配置读/预览/写/预设（正则�
 
 ## 阶段 3 已实现（2026-12-14，本地/mock 验证未真机）
 
-前端 Vue 整体迁移：登录（用户名透传、密码不 trim）、Dashboard、
+前端 Vue 整体迁移：登录（单密码、密码不 trim）、Dashboard、
 号码（直达拉数据、单分页）、设置（改密、health 版本、审计列表）；
 F1-F8 全修（401 不递归、提示挂 App 根、快捷键不吞输入且删 Delete、
 会话三态恢复、查 ok 不假成功、删死代码）；删假趋势图/echarts/

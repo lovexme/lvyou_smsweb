@@ -27,10 +27,6 @@ export const useAuthStore = defineStore('auth', () => {
   const authed = computed(() => status.value === 'authed')
   const username = ref('')
   const loading = ref(false)
-  // F4：用户名可改（BMUIUSER 非 admin 时仍可登录），预填 admin
-  const uiUser = ref('admin')
-  const uiPass = ref('')
-
   let restorePromise = null
   let endingSession = false
 
@@ -69,7 +65,6 @@ export const useAuthStore = defineStore('auth', () => {
     const wasGuest = status.value === 'guest'
     status.value = 'guest'
     username.value = ''
-    uiPass.value = ''
     clearStoredAuth()
     _clearSessionData()
     return !wasGuest
@@ -96,18 +91,11 @@ export const useAuthStore = defineStore('auth', () => {
     if (message) useNoticeStore().set(message, 'info')
   }
 
-  // F4/F5：username 透传（非凭据可 trim），password 原样不 trim，
-  // 空判断用 === ''。失败保留输入（F7），不清空 uiPass。
-  async function login(nextUsername, nextPassword) {
+  // 单管理员模式：只提交密码，服务端确定内部审计身份。
+  // 密码不 trim，不在 store 中保存明文。
+  async function login(nextPassword) {
     const notice = useNoticeStore()
-    const user = (nextUsername !== undefined ? String(nextUsername) : uiUser.value).trim()
-    const password = nextPassword !== undefined ? String(nextPassword) : uiPass.value
-    uiUser.value = user
-    uiPass.value = password
-    if (!user) {
-      notice.set('请输入用户名', 'err')
-      return false
-    }
+    const password = nextPassword === undefined ? '' : String(nextPassword)
     if (password === '') {
       notice.set('请输入密码', 'err')
       return false
@@ -115,15 +103,14 @@ export const useAuthStore = defineStore('auth', () => {
     loading.value = true
     notice.clear()
     try {
-      const data = ensureOk(await loginApi(user, password), '登录失败')
+      const data = ensureOk(await loginApi(password), '登录失败')
       authSeq++
       restorePromise = null
       // P1-14 双保险：进入新会话前再清一遍旧会话残留（正常路径
       // 已在 _becomeGuest 清过），重登不见上一账号明文/缓存。
       _clearSessionData()
       status.value = 'authed'
-      username.value = (data && data.username) || user
-      uiPass.value = ''
+      username.value = (data && data.username) || ''
       notice.set('登录成功', 'ok')
       return true
     } catch (e) {
@@ -135,7 +122,7 @@ export const useAuthStore = defineStore('auth', () => {
       if (code === 429) {
         notice.set(errText(e, '登录尝试过于频繁，请稍后再试'), 'err')
       } else if (code === 401) {
-        notice.set(errText(e, '用户名或密码错误'), 'err')
+        notice.set(errText(e, '密码错误'), 'err')
       } else {
         notice.set(errText(e, '连接失败，请检查服务是否运行'), 'err')
       }
@@ -179,7 +166,6 @@ export const useAuthStore = defineStore('auth', () => {
         authSeq++
         status.value = 'authed'
         username.value = r.username || username.value
-        if (r.username) uiUser.value = r.username
         return true
       }
       if (r.unauthorized) {
@@ -201,8 +187,6 @@ export const useAuthStore = defineStore('auth', () => {
     authed,
     username,
     loading,
-    uiUser,
-    uiPass,
     login,
     logout,
     restore,

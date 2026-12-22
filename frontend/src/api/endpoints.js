@@ -44,9 +44,9 @@ export function apiErrorText(e, fallback = '操作失败') {
 
 // ---------- 鉴权 ----------
 
-// 用户名透传（修原版写死 admin，F-09）；密码不 trim（后端不 strip）。
-export async function loginApi(username, password) {
-  const response = await api.post('/api/login', { username, password }, T_NORMAL)
+// 单管理员密码登录；身份由服务端确定，密码原样传输。
+export async function loginApi(password) {
+  const response = await api.post('/api/login', { password }, T_NORMAL)
   return response.data || {}
 }
 

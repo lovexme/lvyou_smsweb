@@ -3,7 +3,7 @@
     <div class="login-box">
       <img class="login-icon" src="../assets/lvyou.svg" alt="" width="64" height="64" />
       <h1 class="login-title">绿邮控制台</h1>
-      <p class="login-subtitle">请输入用户名和密码登录系统</p>
+      <p class="login-subtitle">请输入 UI 密码登录系统</p>
       <slot />
       <!-- F6：网络错误时会话状态未知（未销毁），提供重新检测 -->
       <div v-if="sessionUnknown" class="login-offline" role="status">
@@ -13,16 +13,6 @@
         </button>
       </div>
       <form class="login-form" @submit.prevent="handleLogin">
-        <!-- F4：用户名输入框预填 admin 并透传（BMUIUSER 改名可登录） -->
-        <label class="sr-only" for="login-username">用户名</label>
-        <input
-          id="login-username"
-          v-model="username"
-          class="login-input"
-          type="text"
-          placeholder="请输入用户名"
-          autocomplete="username"
-        />
         <!-- F5：密码不 trim，首尾空格原样提交 -->
         <label class="sr-only" for="login-password">密码</label>
         <input
@@ -30,7 +20,7 @@
           v-model="password"
           class="login-input"
           type="password"
-          placeholder="请输入密码"
+          placeholder="请输入 UI 密码"
           autocomplete="current-password"
         />
         <button type="submit" class="login-button" :disabled="loading">
@@ -54,7 +44,6 @@ const route = useRoute()
 const authStore = useAuthStore()
 const { status } = storeToRefs(authStore)
 
-const username = ref(authStore.uiUser || 'admin')
 const password = ref('')
 const loading = ref(false)
 const checking = ref(false)
@@ -79,7 +68,7 @@ async function handleLogin() {
   loading.value = true
   try {
     // 密码原样透传不 trim；失败保留输入不清空（F5/F7）
-    const ok = await authStore.login(username.value, password.value)
+    const ok = await authStore.login(password.value)
     if (ok) {
       password.value = ''
       await router.push('/dashboard')

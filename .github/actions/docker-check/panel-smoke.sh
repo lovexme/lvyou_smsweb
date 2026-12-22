@@ -55,7 +55,7 @@ verify_panel() {
 
 # Fresh bind mounts exercise web setup. Keep credentials off stdout and out of argv.
 verify_login() {
-  jq -Rnc --arg username "$BMUIUSER" '{username:$username,password:input}' < "$workdir/password" |
+  jq -Rnc '{password:input}' < "$workdir/password" |
     curl --noproxy '*' -fsS --max-time 60 -c "$workdir/cookies" -H 'Content-Type: application/json' --data-binary @- "http://127.0.0.1:$SERVER_PORT/api/login" |
     jq -e --arg user "$BMUIUSER" '.ok and .username == $user'
   curl --noproxy '*' -fsS --max-time 10 -b "$workdir/cookies" "http://127.0.0.1:$SERVER_PORT/api/me" |

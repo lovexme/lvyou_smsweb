@@ -359,6 +359,34 @@ async fn login_rate_limit_only_failures_and_audit() {
     }
 }
 
+// An old client and a password-only client must never get separate failure buckets.
+#[tokio::test]
+async fn password_only_and_legacy_login_share_admin_rate_limit() {
+    let state = test_state(None);
+    let app = build_app(state.clone());
+    for i in 0..10 {
+        let payload = if i % 3 == 0 {
+            serde_json::json!({"password":"wrong"})
+        } else if i % 3 == 1 {
+            serde_json::json!({"username":"admin","password":"wrong"})
+        } else {
+            serde_json::json!({"username":format!("different-{i}"),"password":"wrong"})
+        };
+        let mut request = req(Method::POST, "/api/login", Some(payload.to_string()));
+        request.extensions_mut().insert(ConnectInfo(
+            format!("192.0.2.{}:12345", i + 1).parse::<SocketAddr>().unwrap(),
+        ));
+        let (status, _, _) = send(&app, request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let payload = serde_json::json!({"password":PASS}).to_string();
+    let (status, headers, _) = send(&app, req(Method::POST, "/api/login", Some(payload))).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    let entries = state.db.list_audit(50).unwrap();
+    assert!(entries.iter().any(|e| e.action == "login_blocked" && e.ip == "127.0.0.1"));
+}
+
 #[tokio::test]
 async fn change_password_current_rate_limited() {
     let state = test_state(None);

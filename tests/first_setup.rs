@@ -133,7 +133,7 @@ async fn login(app: &Router, password: &str) -> StatusCode {
     request(
         app,
         "/api/login",
-        json!({"username":USER,"password":password}),
+        json!({"password":password}),
     )
     .await
     .status
