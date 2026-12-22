@@ -1,6 +1,6 @@
 //! 服务启动时在任何迁移和保留期清理之前保护旧库。
 //! 版本记录跟随 SQLite 数据卷，独立于容器 ID 和 devices 的 user_version。
-use crate::{auth, config::Config, db::Db, snapshots, AppState};
+use crate::{auth, config::Config, db::Db, setup, snapshots, AppState};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::{
     fs,
@@ -79,7 +79,29 @@ fn prepare(conn: &mut Connection, config: &Config, require: bool) -> ResultBox<(
         if require {
             return Err("BMREQUIREDB=1，指定的数据库为空，已停止初始化".into());
         }
-        config.validate_initial_password()?;
+        if setup::needs_code(config) {
+            // 只在确认空库的写事务中留下可恢复标记。迁移中断也不会把旧库当作新安装。
+            tx.execute(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO settings(key,value) VALUES(?1,'pending')",
+                [setup::KEY],
+            )?;
+            tx.commit()?;
+        } else {
+            config.validate_initial_password()?;
+        }
+        return Ok(());
+    }
+    if setup::pending(&tx)? {
+        if require {
+            return Err("BMREQUIREDB=1，未找到原面板登录配置，已停止初始化".into());
+        }
+        if !setup::needs_code(config) {
+            config.validate_initial_password()?;
+        }
         return Ok(());
     }
     let legacy = recognized == 1 && is_legacy_device_db(&tx)?;

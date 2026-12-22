@@ -89,10 +89,10 @@
         <ProbePolicyCard />
       </section>
 
-      <div class="settings-card">
+      <div class="settings-card about-card">
         <div class="card-head">
-          <h3>关于</h3>
-          <button type="button" class="btn-cancel btn-sm" :disabled="diagnosticsLoading" @click="loadDiagnostics">
+          <h3>关于与部署诊断</h3>
+          <button v-if="!deployment?.checks" type="button" class="btn-cancel btn-sm" :disabled="diagnosticsLoading" @click="loadDiagnostics">
             {{ diagnosticsLoading ? '正在读取…' : '刷新诊断' }}
           </button>
         </div>
@@ -100,7 +100,9 @@
           <p><strong>绿邮群控系统</strong></p>
           <p>版本：{{ versionText }}</p>
           <p v-if="healthStatus">服务状态：{{ healthStatus }}</p>
-          <template v-if="deployment">
+          <SetupDiagnostics v-if="deployment?.checks" :deployment="deployment" :version="versionText"
+            :busy="diagnosticsLoading" @refresh="loadDiagnostics" />
+          <template v-else-if="deployment">
             <p v-if="deployment.arch">运行架构：{{ deployment.arch }}</p>
             <p v-if="Number.isFinite(deployment.uptime_seconds)">服务已运行：{{ Math.floor(deployment.uptime_seconds / 3600) }} 小时 {{ Math.floor(deployment.uptime_seconds / 60) % 60 }} 分钟</p>
             <p>服务监听端口：{{ deployment.port }}</p>
@@ -173,6 +175,7 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores'
 import DeploymentDiagnostics from '../components/DeploymentDiagnostics.vue'
+import SetupDiagnostics from '../components/SetupDiagnostics.vue'
 import ProbePolicyCard from '../components/ProbePolicyCard.vue'
 import { useTheme } from '../composables/useTheme'
 import { useNotice } from '../composables/useNotice'
@@ -375,6 +378,7 @@ onMounted(() => {
   border-color: var(--border-light);
   transform: translateX(-2px);
 }
+.about-card { grid-column: 1 / -1; }
 .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 20px; }
 .settings-card {
   min-width: 0;

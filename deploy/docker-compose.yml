@@ -1,4 +1,4 @@
-# lvyou-smsweb v5.5.10，源码构建或使用外部数据卷部署。面板新装见 compose.panel.yml。
+# lvyou-smsweb v5.6.0，源码构建或使用外部数据卷部署。面板新装见 compose.panel.yml。
 # env 文件统一为 deploy/.env（与本文件同目录）：env_file 的相对路径
 # 按 Compose 文件所在目录解析，故下方 `.env` 即 deploy/.env；而
 # ${...} 插值读的是 --env-file 指定的文件（不给则找项目目录 .env，
@@ -8,7 +8,8 @@
 #   # 以下仅用于全新部署。升级需要先查看 deploy/README.md 并沿用原卷。
 #   test -e deploy/.env || (umask 077 && cp deploy/env.example deploy/.env)
 #   docker volume create lvyou-data
-#   # 编辑 deploy/.env 填 BMUIPASS 强口令后先核验再启动：
+#   # 从源码构建请在 deploy/.env 指定 LVYOU_IMAGE=lvyou-smsweb:5.6.0-local。
+#   # 新装可在 deploy/.env 预设 BMUIPASS 强密码，留空则启动后使用设置码。
 #   docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
 #   docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
 # 密码只放 deploy/.env（0600、勿提交仓库、勿放源码根 .env），不写进本文件。
@@ -18,7 +19,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     # 生产钉版本 tag（与 Cargo.toml version 对齐），不要用 latest。
-    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.5.10}"
+    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.6.0}"
     container_name: lvyou-smsweb
     # 首次部署限制失败重试，验证后可改为 unless-stopped 并重建容器。
     restart: "${LVYOU_RESTART:-on-failure:3}"
@@ -34,10 +35,10 @@ services:
       BMNETWORKMODE: "host"
       SERVER_PORT: "${SERVER_PORT:-8000}"
       BMUIUSER: "${BMUIUSER:-admin}"
-      # 未设直接报错退出，禁止 :-admin 式默认口令（原版 P0-2）；
-      # 模板 BMUIPASS 为空值（P1-17），空/admin/已知占位后端
-      # 拒绝启动。BMUIPASS 仅首次初始化生效，之后改密走 UI。
-      BMUIPASS: "${BMUIPASS:?必须在 deploy/.env 中设置 BMUIPASS 强口令}"
+      # 已有登录数据的 Rust 库升级时设为 1，拒绝在错挂的空卷上新建库。
+      BMREQUIREDB: "${BMREQUIREDB:-0}"
+      # 仅全新空库未预设密码时生成 <BMDB>.setup-code。已有登录密码只能通过网页修改。
+      BMUIPASS: "${BMUIPASS:-}"
       # BMDB 用镜像内默认值，覆盖到卷外路径会丢数据；前端用
       # 二进制内嵌 UI（镜像/unit 均不设 BMSTATIC，P1-16），
       # 仅热替换时经 deploy/.env 设 BMSTATIC 并自行挂载该目录。

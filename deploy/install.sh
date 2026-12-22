@@ -2,11 +2,11 @@
 # lvyou-smsweb (Rust) 安装/原地升级脚本。
 #
 # 做什么：把已构建二进制 + unit + env 模板 + README/docs 装到 --prefix，
-# 首次生成 0600 的 env（BMUIPASS 留空，后端拒绝启动直至人工填强口令），
+# 首次生成 0600 的 env（BMUIPASS 留空，新库支持网页设置），
 # 升级时备份旧二进制、保留已有 env 与 data/ 不动。
 # 不做什么：不建用户、不装包、不启用/启动 systemd 服务、不写
 # /etc/systemd/system —— 这些命令在结尾打印，由 root 人工执行。
-# 密码永不经 argv 传入（无 --ui-pass 之类参数），只人工写进 env 文件。
+# 密码永不经 argv 传入（无 --ui-pass 之类参数），可用网页设置或预先写入 env 文件。
 #
 # 用法：
 #   deploy/install.sh [--prefix /opt/lvyou-smsweb] [--binary PATH]
@@ -182,8 +182,7 @@ chmod 0644 "$UNIT_DEST"
 echo "已生成 unit: $UNIT_DEST"
 
 # ---- env：已有则保留（升级不覆盖配置/口令），仅收紧权限并体检；
-# 首次从模板生成，BMUIPASS 置空（模板本身已为空值，sed 再兜底
-# 一次；空/admin/已知占位后端一律拒绝启动，见 P1-17），
+# 首次从模板生成，BMUIPASS 留空，新库可通过设置码初始化。
 # BMDB 写成本布局实际路径；BMSTATIC 仅 --static 覆盖时写入。先以 0600 建临时文件再 mv，
 # 无"先写后 chmod"的可读窗口。----
 if [ -f "$ENV_FILE" ]; then
@@ -206,14 +205,10 @@ else
     mv "$ENV_TMP" "$ENV_FILE"
     echo "已生成配置: $ENV_FILE（0600，BMUIPASS 为空）"
 fi
-# 口令体检（只读检查，不打印值）：空/admin/占位 都必须人工处理。
-PASS_STATE=$(awk -F= '/^BMUIPASS=/{sub(/^BMUIPASS=/,""); print; exit}' "$ENV_FILE")
-case $PASS_STATE in
-    ""|admin|CHANGE_ME_STRONG_PASSWORD)
-        echo "!! 必须先编辑 $ENV_FILE 设置 BMUIPASS 强口令，否则后端拒绝启动" >&2
-        echo "!!（未设/默认口令 admin/已知占位值后端一律拒绝启动）" >&2
-        ;;
-esac
+# 不打印口令或设置码。已有数据库的登录密码不受 BMUIPASS 影响。
+if awk '/^BMUIPASS=(admin|CHANGE_ME_STRONG_PASSWORD)$/ {found=1} END {exit !found}' "$ENV_FILE"; then
+    echo "警告: 新装时不可将 BMUIPASS 设为默认口令或占位值，请编辑 $ENV_FILE" >&2
+fi
 
 # ---- 属主：root 且 lvyou 用户已存在才 chown 数据目录；不建用户。----
 if [ "$(id -u)" = 0 ]; then
@@ -233,7 +228,10 @@ if [ -n "$BACKUP" ]; then
     echo "回滚旧二进制: cp -p $BACKUP $BIN_DEST && systemctl restart lvyou-smsweb"
 fi
 echo "下一步（人工执行，本脚本未启用任何服务）:"
-echo "  1. 编辑 $ENV_FILE 设置 BMUIPASS 强口令（保持 0600）"
+echo "  1. 核对 $ENV_FILE（保持 0600）和数据目录。已有登录数据的 Rust 库升级建议设 BMREQUIREDB=1。"
+echo "     新装可预设 BMUIPASS 强口令。已有密码在网页中修改。"
+echo "     全新空库未预设密码时，启动后读取 $DATA_DIR/data.db.setup-code 并在内网网页设置密码。"
+echo "     若修改了 BMDB，请读取对应的 <BMDB>.setup-code。设置完成前重启会换码，请勿分享。"
 if [ "$SYSTEM_LAYOUT" = 1 ]; then
     echo "  2. useradd --system --home-dir /var/lib/lvyou-smsweb --shell /usr/sbin/nologin lvyou  # 已存在则跳过"
     echo "     chown lvyou:lvyou /var/lib/lvyou-smsweb"

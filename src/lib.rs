@@ -24,6 +24,7 @@ pub mod push;
 pub mod regex_shim;
 pub mod routes;
 pub mod scan_routes;
+mod setup;
 pub mod snapshots;
 pub mod upgrade;
 
@@ -40,6 +41,7 @@ pub struct AppState {
     pub db: Db,
     /// 当前 UI 口令 argon2 哈希（事实源在 DB settings，此为进程内缓存）。
     pub password_hash: RwLock<String>,
+    pub(crate) setup_required: std::sync::atomic::AtomicBool,
     /// CSRF HMAC 密钥（事实源在 DB settings，改密时轮换）。
     pub csrf_secret: RwLock<String>,
     pub ctrl: Arc<ctrl::CtrlClient>,
@@ -69,8 +71,8 @@ pub fn start_retention(state: Arc<AppState>) {
 
 impl AppState {
     /// 打开 DB 并完成首次初始化：
-    /// - DB 无口令哈希：校验初始口令（默认/未设置拒绝启动），
-    ///   以 argon2 哈希落库。明文口令此后不再被使用。
+    /// - DB 无口令哈希：只有正式启动入口为新库创建的初始化标记能启用向导。
+    ///   其他情况必须通过环境口令校验，使用 argon2 哈希落库。
     /// - DB 已有哈希：直接采用，env 中的旧口令被忽略（改密真正生效）。
     pub fn new(config: Config) -> Result<Arc<Self>, String> {
         let db = Db::open(&config.db_path)?;
@@ -82,31 +84,7 @@ impl AppState {
             let conn = db.lock_conn();
             operations::init(&conn).map_err(|e| e.to_string())?;
         }
-        let password_hash = match db.get_setting(auth::SETTING_PASSWORD_HASH)? {
-            Some(h) if !h.is_empty() => h,
-            _ => {
-                config
-                    .validate_initial_password()
-                    .map_err(|e| e.to_string())?;
-                let initial = if config.ui_pass.is_empty() {
-                    // 仅 BMINSECURE_DEFAULT_PASSWORD=1 本地开发路径。
-                    "admin".to_string()
-                } else {
-                    config.ui_pass.clone()
-                };
-                let hash = auth::hash_password(&initial)?;
-                db.set_setting(auth::SETTING_PASSWORD_HASH, &hash)?;
-                hash
-            }
-        };
-        let csrf_secret = match db.get_setting(auth::SETTING_CSRF_SECRET)? {
-            Some(s) if !s.is_empty() => s,
-            _ => {
-                let secret = auth::new_secret()?;
-                db.set_setting(auth::SETTING_CSRF_SECRET, &secret)?;
-                secret
-            }
-        };
+        let (password_hash, csrf_secret) = setup::credentials(&config, &db)?;
         // v1.2 A路：推送保留期启动清理（BMPUSHRETENTIONDAYS>0；
         // 0=不自动清理）。失败只告警不阻启动（事件库可后续手动清）。
         if config.push_retention_days > 0 {
@@ -124,6 +102,7 @@ impl AppState {
             started: std::time::Instant::now(),
             config,
             db,
+            setup_required: std::sync::atomic::AtomicBool::new(password_hash.is_empty()),
             password_hash: RwLock::new(password_hash),
             csrf_secret: RwLock::new(csrf_secret),
             ctrl,
@@ -135,6 +114,15 @@ impl AppState {
 pub fn build_app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(routes::health))
+        .route("/api/setup/status", get(setup::status))
+        .route(
+            "/api/setup/inspect",
+            post(setup::inspect).layer(axum::extract::DefaultBodyLimit::max(16384)),
+        )
+        .route(
+            "/api/setup/complete",
+            post(setup::complete).layer(axum::extract::DefaultBodyLimit::max(16384)),
+        )
         .route("/api/deployment", get(routes::deployment))
         .route("/api/operations", get(operations::overview))
         .route("/api/probe-policy", get(probe::index).post(probe::save))
@@ -163,5 +151,6 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             state.clone(),
             routes::auth_middleware,
         ))
+        .layer(middleware::from_fn(routes::no_store))
         .with_state(state)
 }

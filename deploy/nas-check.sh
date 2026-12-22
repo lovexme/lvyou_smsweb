@@ -40,6 +40,8 @@ awk '
 /^__LVYOU_LOG_READ_FAILED__$/ {readerr=1}
 /BMREQUIREDB|升级前检查失败|升级保护|无法识别绿邮数据表|保护备份/ {upgrade=1}
 /BMUIPASS|初始口令|默认口令/ {p=1}
+/一次性设置码/ {setup=1}
+/无法写入设置码文件|清理设置码文件失败/ {db=1}
 /address already in use|Address already in use|占用|SERVER_PORT|端口.*整数/ {port=1}
 /unable to open database file|readonly database|Permission denied|数据库目录|仅可读|无法读写|目录权限|Read-only file system/ {db=1}
 /database is locked|database table is locked|SQLITE_BUSY/ {locked=1}
@@ -52,6 +54,7 @@ END {
  if (readerr) {print "未能获取日志，请在面板查看。"; exit}
  if(upgrade) print "• 升级保护，核对旧数据卷、数据库文件和升级备份"
  if(p) print "• 面板初始化密码或配置提示"
+ if(setup) print "• 日志中有首次设置提示。新装请从数据卷取码，升级后若出现首次设置页面，请先停服核对原卷。"
  if(port) print "• 端口配置或占用"
  if(db) print "• 数据库路径、只读挂载或权限"
  if(locked) print "• 数据库被占用，检查并行运行的旧实例"
@@ -60,5 +63,5 @@ END {
  if(arch) print "• 镜像架构或启动命令"
  if(v6) print "• IPv6 监听提示，检查 IPv4 是否仍在运行"
  if(start) print "• 进程配置或启动失败"
- if(!upgrade&&!p&&!port&&!db&&!locked&&!full&&!schema&&!arch&&!v6&&!start) print "未命中常见关键词，请结合面板事件和实际重启时间判断。"
+ if(!upgrade&&!p&&!setup&&!port&&!db&&!locked&&!full&&!schema&&!arch&&!v6&&!start) print "未命中常见关键词，请结合面板事件和实际重启时间判断。"
 }'

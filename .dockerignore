@@ -19,3 +19,5 @@ frontend/dist/
 .DS_Store
 
 **/*.backups/
+**/*.setup-code
+**/*.setup-code.*

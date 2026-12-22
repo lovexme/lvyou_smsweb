@@ -8,10 +8,11 @@
 # 自定义 --prefix 时 install.sh 会渲染一份路径替换过的 unit 到
 # <prefix>/systemd/，不要直接拿本文件改路径用。
 #
-# 密码纪律：只进 /etc/lvyou-smsweb/env（0600 root:root，systemd 以 root
+# 预设初始密码只写入 /etc/lvyou-smsweb/env（0600 root:root，systemd 以 root
 # 读取 EnvironmentFile 后再降权到 User=lvyou）。本 unit 0644 可公开，
 # argv/Environment= 里永不出现密码（原版 P0-3 的修复点）。
-# 改密路径（实读 src/config.rs + src/routes.rs）：BMUIPASS 只在首次
+# 新装可留空 BMUIPASS，启动后从 <BMDB>.setup-code 读取设置码在网页设置。
+# 如预设初始密码，BMUIPASS 只在首次
 # 初始化（DB 无口令哈希）时生效；之后改密走 UI / POST /api/change-password，
 # 改 env 里的 BMUIPASS 不会改已初始化的口令。改端口/其他 BM* 改 env 后
 # systemctl restart。
@@ -24,7 +25,7 @@ Description=lvyou-smsweb (Rust, single binary, dual-stack)
 Documentation=file:/opt/lvyou-smsweb/share/README.md
 After=network-online.target
 Wants=network-online.target
-# 配置错误（如未设 BMUIPASS 拒绝启动）时快速停在 failed 让用户看见，
+# 配置错误（如预设初始密码为 admin）时快速停在 failed 让用户看见，
 # 不无限重启刷日志（Restart=on-failure 的必要配套）。
 StartLimitIntervalSec=60
 StartLimitBurst=5

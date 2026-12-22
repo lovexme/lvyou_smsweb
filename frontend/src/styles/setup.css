@@ -1,0 +1,118 @@
+/* 仅首次设置页加载，与控制台共用主题和字号。 */
+.setup-page {
+  --frame: #303c54;
+  --ink: #91bcff;
+  --good: #53d9a9;
+  --bad: #ff989d;
+  --medium: #f7bd57;
+  --tip-bg: #151e32;
+  --tag: #22395e;
+  min-height: 100vh;
+  background: var(--bg-dark);
+  font-size: 14px;
+  color: var(--text-primary);
+}
+.light-theme .setup-page {
+  --frame: #dce4ef;
+  --ink: #225cc7;
+  --good: #08764e;
+  --bad: #ba283b;
+  --medium: #995c0b;
+  --tip-bg: #f3f7ff;
+  --tag: #e9f1ff;
+}
+.setup-page .setup-shell { max-width: 1344px; margin: auto; padding: 22px 28px 42px; }
+.setup-page .setup-header {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 19px;
+  border-bottom: 1px solid var(--frame);
+}
+.setup-page .brand, .setup-page .steps, .setup-page .steps li { display: flex; align-items: center; gap: 9px; }
+.setup-page h1, .setup-page h2 { font-size: 19px; font-weight: 700; line-height: 1.4; }
+.setup-page h1 { white-space: nowrap; }
+.setup-page h2:focus { outline: none; }
+.setup-page .release { font-size: 12px; color: var(--ink); background: var(--tag); padding: 2px 8px; border-radius: 6px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.setup-page .steps { font-size: 13px; font-weight: 500; color: var(--text-secondary); list-style: none; gap: 14px; }
+.setup-page .steps li + li::before { content: ''; width: 42px; height: 1px; margin-right: 5px; background: var(--border-light); }
+.setup-page .steps span, .setup-page .mark, .setup-page .theme, .setup-page .reveal {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+}
+.setup-page .steps span { width: 25px; height: 25px; border-radius: 50%; font-size: 13px; background: var(--bg-card); border: 1px solid var(--frame); }
+.setup-page .steps [aria-current] { color: var(--text-primary); font-weight: 650; }
+.setup-page .steps [aria-current] span { background: var(--primary-dark); color: white; border-color: var(--primary-dark); }
+.setup-page .verified span { color: var(--good); border-color: transparent; background: var(--success-glow); }
+.setup-page .theme { justify-self: end; background: var(--bg-card); color: var(--text-primary); border-radius: 11px; width: 42px; height: 42px; border: 1px solid var(--frame); cursor: pointer; }
+.setup-page .theme:hover { background: var(--tag); border-color: var(--ink); }
+.setup-page .workbench {
+  padding-top: 24px; display: grid; grid-template-columns: minmax(0,1fr) minmax(380px, 34%); gap: 22px;
+  grid-template-areas: 'diagnostics account'; align-items: start;
+}
+.setup-page .diagnostics { grid-area: diagnostics; }
+.setup-page .account-card { grid-area: account; min-width: 0; border: 1px solid var(--frame); background: var(--bg-card); border-radius: var(--radius-lg); box-shadow: var(--shadow-sm); }
+.setup-page .account-head { display: flex; align-items: center; gap: 13px; padding: 22px; border-bottom: 1px solid var(--frame); }
+.setup-page .account-head p { margin-top: 3px; }
+.setup-page .mark { width: 43px; height: 43px; background: var(--tag); color: var(--ink); border-radius: 12px; }
+.setup-page #setup-form { display: grid; grid-template-columns: minmax(0,1fr); gap: 18px; padding: 20px 22px 22px; }
+.setup-page .account-card p, .setup-page .access-panel p { color: var(--text-secondary); font-size: 13px; line-height: 1.6; }
+.setup-page form label, .setup-page .guide-body label { display: block; font-weight: 550; margin-bottom: 7px; font-size: 14px; }
+.setup-page .identity { display: flex; align-items: center; gap: 14px; padding: 11px 14px; background: var(--bg-input); border-radius: 9px; }
+.setup-page .identity label { flex: none; color: var(--text-secondary); margin: 0; font-weight: 400; font-size: 13px; }
+.setup-page .identity input { text-align: right; min-width: 0; flex: 1; font-weight: 600; border: none; background: none; color: inherit; text-overflow: ellipsis; }
+.setup-page .secret-field { position: relative; }
+.setup-page .secret-field input, .setup-page .guide-body input {
+  width: 100%; min-height: 46px; padding: 10px 13px; border: 1px solid var(--border-light);
+  border-radius: 10px; color: var(--text-primary); background: var(--bg-input); font-size: 15px;
+}
+.setup-page .secret-field input { padding-right: 46px; }
+.setup-page .secret-field input:focus, .setup-page .guide-body input:focus { outline: 0; border-color: var(--primary); box-shadow: var(--focus-ring); }
+.setup-page input::placeholder { color: var(--text-secondary); opacity: .85; }
+.setup-page .reveal { position: absolute; top: 1px; bottom: 1px; right: 1px; width: 44px; background: transparent; border: none; color: var(--text-secondary); border-radius: 10px; cursor: pointer; }
+.setup-page .reveal:hover { color: var(--ink); }
+.setup-page .note, .setup-page .account-card .error, .setup-page .access-form .error { margin-top: 6px; }
+.setup-page .note:empty { display: none; }
+.setup-page .account-card .error, .setup-page .access-form .error { color: var(--bad); }
+.setup-page .matched { color: var(--good); }
+.setup-page .account-card .alert { padding: 10px 12px; background: var(--danger-glow); border-radius: 8px; margin-top: 0; }
+.setup-page .primary-action {
+  display: flex; width: 100%; gap: 8px; align-items: center; justify-content: center; cursor: pointer;
+  color: white; background: var(--primary-dark); font-weight: 600; font-size: 15px;
+  border: none; border-radius: 10px; min-height: 47px; box-shadow: 0 3px 8px var(--primary-glow);
+}
+.setup-page .primary-action:hover:not(:disabled) { background: #1e51d4; }
+.setup-page .primary-action:disabled, .setup-page .reveal:disabled { cursor: not-allowed; opacity: .62; }
+.setup-page .strength { display: flex; align-items: center; gap: 10px; margin-top: 9px; font-size: 12px; color: var(--text-secondary); }
+.setup-page .strength div { display: flex; flex: 1; gap: 4px; }
+.setup-page .strength i { height: 4px; background: var(--border-light); flex: 1; border-radius: 6px; }
+.setup-page [data-level="1"] { color: var(--bad); }
+.setup-page [data-level="2"] { color: var(--medium); }
+.setup-page [data-level="3"] { color: var(--ink); }
+.setup-page [data-level="4"] { color: var(--good); }
+.setup-page .strength i.on { background: currentColor; }
+@media (min-width: 941px) and (min-height: 750px) {
+  .setup-page .account-card { position: sticky; top: 16px; }
+}
+@media (max-width: 940px) {
+  .setup-page .workbench { grid-template-areas: 'account' 'diagnostics'; grid-template-columns: minmax(0,1fr); max-width: 680px; margin: auto; }
+}
+@media (max-width: 820px) {
+  .setup-page .setup-shell { padding: 16px 16px 28px; }
+  .setup-page .setup-header { grid-template-columns: minmax(0,1fr) auto; gap: 17px; padding-bottom: 16px; }
+  .setup-page .steps { grid-row: 2; grid-column: 1 / -1; justify-self: center; }
+  .setup-page .workbench { padding-top: 16px; gap: 16px; }
+  .setup-page .secret-field input, .setup-page .guide-body input { font-size: 16px; }
+  .setup-page .brand img { width: 36px; height: 36px; }
+  .setup-page #setup-form { gap: 15px; padding: 18px; }
+  .setup-page .account-head { padding: 18px; }
+}
+@media (max-width: 370px) {
+  .setup-page .setup-shell { padding: 12px; }
+  .setup-page .brand { gap: 6px; }
+  .setup-page h1, .setup-page h2 { font-size: 17px; }
+  .setup-page .steps li + li::before { width: 30px; }
+  .setup-page .account-head { gap: 9px; padding: 14px; }
+  .setup-page .account-head p { font-size: 12px; }
+  .setup-page #setup-form { padding: 14px; }
+}

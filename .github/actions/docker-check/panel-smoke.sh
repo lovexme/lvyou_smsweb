@@ -51,12 +51,35 @@ verify_panel() {
   return 1
 }
 
+# Fresh bind mounts exercise web setup. Keep credentials off stdout and out of argv.
+verify_setup() {
+  local url="http://127.0.0.1:$SERVER_PORT/api/setup"
+  local code_file=/var/lib/lvyou-smsweb/data.db.setup-code
+  local -a http=(curl --noproxy '*' -fsS --max-time 60)
+  "${http[@]}" "$url/status" | jq -e '.ok and .required == true'
+  docker exec "$project" test -s "$code_file"
+  docker exec "$project" cat "$code_file" |
+    jq -Rc '{code: .}' |
+    "${http[@]}" -H 'Content-Type: application/json' --data-binary @- "$url/inspect" |
+    jq -e --arg user "$BMUIUSER" '.ok and .username == $user and .deployment.checks.dbWritable == true'
+  { docker exec "$project" cat "$code_file"; openssl rand -hex 24; } |
+    jq -Rnc '{code: input, password: input}' |
+    "${http[@]}" -H 'Content-Type: application/json' --data-binary @- "$url/complete" |
+    jq -e --arg user "$BMUIUSER" '.ok and .username == $user'
+  "${http[@]}" "$url/status" | jq -e '.ok and .required == false'
+  docker exec "$project" test ! -e "$code_file"
+}
+
 verify_panel volume
+curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$SERVER_PORT/api/setup/status" |
+  jq -e '.ok and .required == false'
 "${compose[@]}" down --timeout 3 --volumes
 sudo install -d -m 0700 -o 1000 -g 1000 "$workdir/data"
 cat >> "$workdir/panel.yml" <<YAML
     volumes:
       - "$workdir/data:/var/lib/lvyou-smsweb"
 YAML
+BMUIPASS=
 verify_panel bind
+verify_setup
 sudo test -s "$workdir/data/data.db"

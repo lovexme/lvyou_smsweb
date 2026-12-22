@@ -1,6 +1,8 @@
-# 绿邮管理台部署指南 · v5.5.10
+# 绿邮管理台部署指南 · v5.6.0
 
-[面板安装](#面板安装) · [升级与回退](#升级与回退) · [故障排查](#故障排查) · [Docker 构建与外部卷部署](#docker) · [systemd](#systemd-安装生产)
+> 新装可使用[首次设置](#首次设置)向导。升级请保留原数据卷和数据库路径，使用原账号登录。如果升级后出现首次设置页面，先停服检查挂载。
+
+[面板安装](#面板安装) · [首次设置](#首次设置) · [升级与回退](#升级与回退) · [故障排查](#故障排查) · [Docker 构建与外部卷部署](#docker) · [systemd](#systemd-安装生产)
 
 ## 安装前确认
 
@@ -8,7 +10,7 @@
 |---|---|
 | Web 端口 `SERVER_PORT` | 默认 `8000`。可选 1–65535，非 root 容器建议用未占用的高位端口，例如 `18080` |
 | 登录账号 `BMUIUSER` | 默认 `admin`，每次启动读取 |
-| 登录密码 `BMUIPASS` | 自行生成随机强密码，拒绝空值、`admin` 和已知占位值。两份 Compose 文件每次解析都要求填写，程序仅在首次初始化时采用。已有库在 UI「设置」里改密 |
+| 登录密码 `BMUIPASS` | 可预设随机强密码，拒绝 `admin` 和已知占位值。全新空库可留空，按[首次设置](#首次设置)操作。已有密码在网页「设置」里修改 |
 | 在线判定窗口 `BMHEARTBEATWINDOWSECS` | 默认 2700 秒，须为正整数；设备最后一次活动超过窗口后显示离线 |
 | 后台探活间隔 `BMPROBEINTERVALSECS` | 默认 2400 秒，可设为 0 关闭；启用时应小于在线判定窗口，留出处理余量 |
 | 默认设备范围 `BMSCANCIDR` | 单个私有 IPv4 或私网网段（/22 至 /32）。留空时参考可用网卡。该值只设置默认范围，不会启动扫描 |
@@ -23,14 +25,30 @@
 
 适合在 Linux NAS、1Panel 等平台**全新安装**，支持哪些架构以镜像清单为准。发布目标为 Linux AMD64 和 ARM64。只选下面一种方式。升级请跳过新建卷，先看[升级与回退](#升级与回退)。
 
-1. **直接拉取镜像**。填写 `lovexme/lvyou-smsweb:5.5.10` 或 `ghcr.io/lovexme/lvyou_smsweb:5.5.10`，选择 Host，填写首次密码，按需设置上表其他环境变量。创建独立持久卷并挂到上表目录。若用宿主机文件夹，确保容器 UID/GID 1000:1000 对该目录有读写和进入权限。保留默认入口与运行用户，初次关闭自动重启。
-2. **纯镜像编排**。将 [compose.panel.yml](compose.panel.yml) 粘贴至面板编排页面。先在项目环境变量中设置 `BMUIPASS`，其他值按需修改；模板已将 `BMHEARTBEATWINDOWSECS` 与 `BMPROBEINTERVALSECS` 从面板项目变量传入容器。这份文件不依赖源码或 `env_file`，默认自动创建或复用 `lvyou-panel-data`。新装前确认该卷名未被其他实例占用。附加应用变量需在服务的 `environment` 中显式声明。面板若不支持项目变量插值，请改用直接拉取方式。
+1. **直接拉取镜像**。填写 `lovexme/lvyou-smsweb:5.6.0` 或 `ghcr.io/lovexme/lvyou_smsweb:5.6.0`，推荐选择 Host，按需设置上表环境变量。创建独立持久卷并挂到上表目录。若用宿主机文件夹，确保容器 UID/GID 1000:1000 对该目录有读写和进入权限。保留默认入口与运行用户，初次关闭自动重启。
+2. **纯镜像编排**。将 [Host 模板](compose.panel.yml) 或 [Bridge 模板](compose.bridge.yml) 粘贴至面板编排页面。全新安装时，项目环境变量 `BMUIPASS` 可留空。模板已将 `BMHEARTBEATWINDOWSECS` 与 `BMPROBEINTERVALSECS` 从面板项目变量传入容器。这份文件不依赖源码或 `env_file`，默认自动创建或复用 `lvyou-panel-data`。新装前确认该卷名未被其他实例占用。附加应用变量需在服务的 `environment` 中显式声明。面板若不支持项目变量插值，请改用直接拉取方式。
 
-安装完成后，用浏览器访问 `http://<服务器内网IP>:18080/api/health`（使用默认端口时换成 `8000`）。确认 `version` 为 `5.5.10`、`db` 为 `ok`，再去首页登录。重建并保留卷后，复核原数据仍在。
+安装完成后，用浏览器访问 `http://<服务器内网IP>:8000/api/health`。Bridge 模板默认改用 `18080`，其余情况填实际访问端口。确认 `version` 为 `5.6.0`、`db` 为 `ok`，再去首页设置密码或登录。重建并保留卷后，复核原数据仍在。
 
 两份 Compose 模板默认 `on-failure:3`，异常退出最多重试三次，Docker 服务重启后不会自动拉起。确认运行正常且需要开机启动时，设置 `LVYOU_RESTART=unless-stopped`，重建容器。面板直接创建的容器则修改面板的重启策略。
 
 若只是排查设备间歇显示离线，可在一套测试部署中试用 `BMPROBEINTERVALSECS=600`（10 分钟），保持 `BMHEARTBEATWINDOWSECS=2700`（45 分钟），重建后观察；项目默认仍为 2400 / 2700 秒。短间隔会增加设备请求量，不宜不加区分地用在所有实例上。
+
+## 首次设置
+
+仅在 **全新空库、未预设 `BMUIPASS`** 时使用以下流程。若已设置强密码，直接用 `BMUIUSER` 和预设密码登录。旧库仍用原密码，修改环境变量不会重置密码。**升级后意外出现首次设置页面时，立即停服并检查原卷与 `BMDB`，不要继续初始化。**
+
+1. 从可信内网访问管理台首页。Host 默认 `http://<NAS内网IP>:8000`，Bridge 模板默认 `http://<NAS内网IP>:18080`。
+2. 在 NAS 文件管理器中打开已挂载数据目录内的 `data.db.setup-code`。使用命名卷时，可在 NAS 终端运行下面的命令，容器名按实际情况替换。
+
+   ```sh
+   docker exec lvyou-smsweb cat /var/lib/lvyou-smsweb/data.db.setup-code
+   ```
+
+   如果自定义了 `BMDB`，在完整数据库文件名后加 `.setup-code`，即 `<BMDB>.setup-code`。systemd 默认用 `sudo cat /var/lib/lvyou-smsweb/data.db.setup-code`。仅管理员应有权读取设置码，请勿分享、截图或贴入日志。
+3. 在页面输入文件中的 32 位十六进制一次性设置码。验证后核对部署信息，为显示的管理员账号设置至少 8 个字符的强密码。完成前重启服务会换码，请重新读取文件。完成后设置码失效，无法用来找回密码。
+
+账号由 `BMUIUSER` 指定，服务监听端口由 `SERVER_PORT` 指定。网页端口助手只提供配置建议，不会更改容器或宿主机。Host 模板修改 `SERVER_PORT`，Bridge 模板修改 `LVYOU_HOST_PORT` 并保持容器内 `SERVER_PORT=8000`。更改配置后保留数据卷并重建容器。正在首次设置时建议先完成设置，再改端口。
 
 ### 在网页调整探活间隔
 
@@ -50,14 +68,14 @@ Linux 新装推荐 [Host 模板](compose.panel.yml)。Host 使用宿主机端口
 
 如果继续使用 [Bridge 模板](compose.bridge.yml)，用 `LVYOU_HOST_PORT` 指定访问端口，默认 18080 映射到容器内 8000。单独创建容器时手工发布 `18080:8000` 并设置 `SERVER_PORT=8000`。如需设备回传，请填写板子能访问的 NAS 内网地址和宿主机映射端口，检查防火墙和网段是否冲突。
 
-1. 打开「设置 → 关于 → 刷新诊断」。网卡推测可能受虚拟网桥、VLAN 和宿主机设置影响。挂载检测无法确认卷名或更新后是否复用。面板不会读取 Docker socket。
+1. 打开「设置 → 关于与部署诊断 → 重新检测」。网卡推测可能受虚拟网桥、VLAN 和宿主机设置影响。挂载检测无法确认卷名或更新后是否复用。面板不会读取 Docker socket。
 2. 在设备页点「扫描」。先填已知在线的单台板子 IPv4。设备端口默认 80，连接超时默认 600 毫秒，可在高级设置中调整。单台 IP 可填自定义设备账号和密码。通过验证后凭据随设备保存到服务器，浏览器只在当前标签页记住已提交的范围。
 3. 选择板子所在私网。例如地址为 `192.168.31.25`、掩码为 `255.255.255.0` 时可填 `192.168.31.0/24`。多网卡或 Bridge 可用 `BMSCANCIDR` 指定默认值。设备或页面地址推算的 /24 需自行核对，公网域名和 IPv6 不能推算家庭网段。
 4. 自动选择会跳过常见容器虚拟网卡。多网段、无可用地址或无法确认容器网络时需要手动选择。程序不会遍历全部私网，也不会自动修改容器网络。可在上次扫描结果中区分连接失败、超时、设备不匹配和认证失败。未找到设备的地址数不等于离线设备数。
 
 ## 升级与回退
 
-5.5.10 在迁移原有数据库前，将经过校验的 SQLite 副本写到 `<BMDB>.backups/upgrade-5.5.10-*.sqlite`。副本包含已提交的 WAL 数据。请给卷留出至少一份数据库副本和临时空间。该副本与定时备份分开保留，迁出并校验后由管理员决定何时清理。同一版本正常重启不会重复复制。备份失败时检查目录写权限、可用空间和日志，勿删除原库或跳过校验。
+5.6.0 在迁移原有数据库前，将经过校验的 SQLite 副本写到 `<BMDB>.backups/upgrade-5.6.0-*.sqlite`。副本包含已提交的 WAL 数据。请给卷留出至少一份数据库副本和临时空间。该副本与定时备份分开保留，迁出并校验后由管理员决定何时清理。同一版本正常重启不会重复复制。备份失败时检查目录写权限、可用空间和日志，勿删除原库或跳过校验。
 
 已在使用 Rust 面板并设置过登录密码的用户，建议升级时加入 `BMREQUIREDB=1`，尤其是飞牛面板直接点击更新的部署。这个开关会拒绝缺失或未初始化的库，但无法辨别另一套已初始化的库。仍须核对原卷。旧设备库第一次迁移需要新建登录设置时，先做独立备份并保持此开关关闭，提供新的强口令。
 
@@ -71,7 +89,7 @@ docker inspect --format '{{range .Mounts}}{{println .Type .Name .Source .Destina
 
 4. 使用源码版 Compose 时，如挂载类型是 `volume`，在保留的 `deploy/.env` 中填写 `LVYOU_DATA_VOLUME=原卷名`。用 `docker volume inspect 原卷名` 核实。5.5 将已有卷作为外部卷使用，找不到卷时停止启动。升级不要创建新卷。若为 `bind`，沿用原有的宿主目录挂载，替换 Compose 的服务挂载并移除文件底部的外部卷声明。保留原有的自定义数据库路径。
 5. 停止旧服务。使用原 Compose 项目名重建容器。若从直接运行切换到 Compose，可先重命名已停止的同名旧容器以免冲突。按下文 Docker 章节只执行构建或拉取和启动步骤，跳过新装初始化。不要执行带 `-v` 的清理操作。
-6. 检查健康接口返回 `5.5.10`，刷新网页后再操作设备。旧版删除请求缺少设备实例标识时会被拒绝。核对设备、收件箱和配置历史，详见[升级注意事项](../docs/upgrade-5.5.md)。若出现空库，立即停止服务并检查挂载及数据库路径。回退前另存升级后的数据库，恢复旧镜像、原配置和升级前独立数据库副本。升级后的新增数据不在旧副本中。
+6. 检查健康接口返回 `5.6.0`，刷新网页后再操作设备。旧版删除请求缺少设备实例标识时会被拒绝。核对设备、收件箱和配置历史，详见[升级注意事项](../docs/upgrade-5.5.md)。若出现空库，立即停止服务并检查挂载及数据库路径。回退前另存升级后的数据库，恢复旧镜像、原配置和升级前独立数据库副本。升级后的新增数据不在旧副本中。
 
 面板原地更新时沿用原部署的卷名、路径和环境。若从外部卷切换到面板模板，务必先核实卷名，取消底部 `external: true` 的注释并设置 `LVYOU_DATA_VOLUME` 为原卷名，防止拼错名称时自动创建空卷。一次只运行一个写入该库的实例。
 
@@ -88,6 +106,7 @@ docker inspect --format '{{range .Mounts}}{{println .Type .Name .Source .Destina
 | 容器退出或反复重启 | 暂停面板自动重启，核实首次密码、端口占用和数据路径，修正配置后重建 |
 | 无法打开数据库 | 检查挂载目标、目录权限、剩余空间及卷是否只读。不要通过删除原库解决 |
 | 容器运行但不健康 | 检查实际端口与 `/api/health` 返回。健康状态本身不会让普通 Docker Engine 自动重启容器 |
+| 找不到设置码或提示失效 | 确认版本为 5.6.0 或更高，检查 `BMDB` 所在目录。待设置时每次重启都会换码。已初始化或已预设密码的实例直接登录 |
 | 能打开页面但无法登录 | 确认用户名和原数据卷，旧库仍使用此前密码。检查 Compose 变量插值是否改变了首次密码 |
 | 管理台可访问但没有设备 | 健康检查只确认管理服务和数据库。先确认 Host 模式，以及宿主机是否能连到设备所在的内网。多网卡时确认选的是设备网段；跨 VLAN 时需已有路由和放行规则，Host 网络不会绕过隔离 |
 | 设备能找到但会间歇显示离线 | 核对后台探活是否关闭、探活间隔是否小于在线窗口；更改面板变量后保留原卷并重建容器 |
@@ -96,25 +115,25 @@ docker inspect --format '{{range .Mounts}}{{println .Type .Name .Source .Destina
 
 以下命令在本版源码根目录执行。使用 Linux 和 Docker Compose v2。host 网络直接监听宿主端口，默认 8000。两种镜像来源共用 `deploy/.env` 与同一外部卷。
 
-仅全新安装需要初始化文件和数据卷。
+仅全新安装需要初始化文件和数据卷。请确认计划创建的卷名未被占用。下方创建卷的命令与 `LVYOU_DATA_VOLUME` 必须使用同一名称。
 
 ```sh
 test -e deploy/.env || (umask 077 && cp deploy/env.example deploy/.env)
-# 编辑 deploy/.env，填写 BMUIPASS，核实 LVYOU_DATA_VOLUME
+# 编辑 deploy/.env，核实 LVYOU_DATA_VOLUME 和镜像来源。新装可预设 BMUIPASS 强密码
 docker volume create lvyou-data  # 如已改 LVYOU_DATA_VOLUME，用对应新卷名
 ```
 
-**本地构建**适用于随包源码，构建时需要能够下载依赖。
+**从源码构建**需要能够下载依赖。先在 `deploy/.env` 设置 `LVYOU_IMAGE=lvyou-smsweb:5.6.0-local`，避免覆盖本地拉取的正式镜像标签。新装可留空 `BMUIPASS`，启动后按[首次设置](#首次设置)完成初始化。
 
 ```sh
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
 ```
 
-**预编译镜像**需要先确认 5.5.10 已发布且包含目标平台。默认地址为 `lovexme/lvyou-smsweb:5.5.10`。如用 GHCR，在 `deploy/.env` 设置 `LVYOU_IMAGE=ghcr.io/lovexme/lvyou_smsweb:5.5.10` 并同步替换以下第一条命令中的镜像地址。拉取失败时不要继续运行旧镜像。
+**预编译镜像**请先确认 5.6.0 包含目标平台。如已设置本地构建的 `LVYOU_IMAGE`，请先切换到相应仓库的标签。默认地址为 `lovexme/lvyou-smsweb:5.6.0`。如用 GHCR，在 `deploy/.env` 设置 `LVYOU_IMAGE=ghcr.io/lovexme/lvyou_smsweb:5.6.0` 并同步替换以下第一条命令中的镜像地址。拉取失败时不要继续运行旧镜像。
 
 ```sh
-docker buildx imagetools inspect lovexme/lvyou-smsweb:5.5.10
+docker buildx imagetools inspect lovexme/lvyou-smsweb:5.6.0
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml pull && \
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --no-build
 ```
@@ -128,7 +147,7 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --no-bu
 (cd frontend && pnpm install --frozen-lockfile && pnpm run build)
 cargo build --release --locked --bin lvyou-smsweb-rust
 sudo deploy/install.sh                 # 默认前缀 /opt/lvyou-smsweb
-sudoedit /etc/lvyou-smsweb/env         # 设置 BMUIPASS 强口令（保持 0600）
+sudoedit /etc/lvyou-smsweb/env         # 核对配置，可预设 BMUIPASS 强口令（保持 0600）
 sudo useradd --system --home-dir /var/lib/lvyou-smsweb \
              --shell /usr/sbin/nologin lvyou
 sudo chown lvyou:lvyou /var/lib/lvyou-smsweb
@@ -142,9 +161,8 @@ curl -fsS http://127.0.0.1:8000/api/health
 布局：程序 `/opt/lvyou-smsweb/{bin,share,systemd}`、配置
 `/etc/lvyou-smsweb/env`（0600 root:root）、数据 `/var/lib/lvyou-smsweb`
 （0700 lvyou，含 data.db）。install.sh 只装文件并打印后续命令，不建
-用户、不装包、不启用服务。未设 BMUIPASS、为默认口令 `admin` 或为
-已知占位值时后端拒绝启动，unit 的 StartLimit 会让它停在 failed
-而非无限重启。
+用户、不装包、不启用服务。全新空库未预设 `BMUIPASS` 时见[首次设置](#首次设置)。
+预设为 `admin` 或已知占位值时拒绝初始化，unit 的 StartLimit 会限制重试。
 前端用二进制内嵌 UI：unit 不设 `BMSTATIC`（v5.2.1 P1-16，旧 unit
 无条件指向不存在的 `share/static` 会让首页变占位页而 health 仍
 200）。仅 `install.sh --static DIR` 热替换时才由 env 文件写入
@@ -218,9 +236,9 @@ POST），但密钥与正文进 URL 日志，能用 POST+请求头就不要用 G
   unit 沙箱逐项理由写在 `lvyou-smsweb.service` 注释（扫描只做 TCP
   探测 + exec `ip` 猜网段 + 读 /proc/net/arp，无 raw socket/ICMP，
   能力全清、AF_NETLINK 保留）。
-- 密码：env 0600；模板与 install.sh 生成的 env 中 BMUIPASS 均
-  留空，人工填强口令后才可启动；空/admin/已知占位值后端拒绝
-  启动（P1-17，BMPUSHSECRET/BMMETRICS_TOKEN 占位同理）。请遵守上面的引号规则；不要 `source` 这个文件。
+- 配置文件权限保持 0600，遵守上面的引号规则，不要 `source` 这个文件。
+  模板与 install.sh 生成的 env 默认留空 `BMUIPASS`。新装请预设强密码或按[首次设置](#首次设置)操作。
+  `BMPUSHSECRET` 和 `BMMETRICS_TOKEN` 也不能使用已知占位值。
 - 前端：rust-embed 内嵌单二进制，install/Docker 不再随包 static，
   unit/镜像不设 BMSTATIC（P1-16）；BMSTATIC 仅经 env 文件作
   外部目录覆盖（install.sh --static 热替换 UI/调试）。

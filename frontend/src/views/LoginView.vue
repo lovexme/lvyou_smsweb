@@ -4,6 +4,7 @@
       <img class="login-icon" src="../assets/lvyou.svg" alt="" width="64" height="64" />
       <h1 class="login-title">绿邮控制台</h1>
       <p class="login-subtitle">请输入用户名和密码登录系统</p>
+      <slot />
       <!-- F6：网络错误时会话状态未知（未销毁），提供重新检测 -->
       <div v-if="sessionUnknown" class="login-offline" role="status">
         <span>无法确认会话状态（网络异常），会话未被清除。</span>

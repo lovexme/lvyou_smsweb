@@ -1,9 +1,10 @@
-# 仅用于 Linux 面板新装。请在面板的项目环境变量中设置 BMUIPASS。
+# 仅用于 Linux 面板新装。
 # 不需要源码或 env_file。宿主端口由 SERVER_PORT 设置，无需添加端口映射。
+# 5.6.0 全新空库可预设 BMUIPASS 强密码，或留空后从数据卷读取 data.db.setup-code。
 # 旧部署升级应沿用原来的卷与配置，见 deploy/README.md。
 services:
   lvyou-smsweb:
-    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.5.10}"
+    image: "${LVYOU_IMAGE:-lovexme/lvyou-smsweb:5.6.0}"
     container_name: lvyou-smsweb
     # 验证通过后如需开机自启，设 LVYOU_RESTART=unless-stopped 并重建容器。
     restart: "${LVYOU_RESTART:-on-failure:3}"
@@ -20,8 +21,8 @@ services:
       # 未设置时由程序取默认值；显式 0 关闭后台探活。
       BMHEARTBEATWINDOWSECS: "${BMHEARTBEATWINDOWSECS:-}"
       BMPROBEINTERVALSECS: "${BMPROBEINTERVALSECS:-}"
-      # 仅首次初始化时写入数据库。之后改密码请用 UI 设置。
-      BMUIPASS: "${BMUIPASS:?请在面板项目环境变量中设置 BMUIPASS 强口令}"
+      # 仅全新空库未预设密码时生成 <BMDB>.setup-code。已有登录密码只能通过网页修改。
+      BMUIPASS: "${BMUIPASS:-}"
     volumes:
       - lvyou-data:/var/lib/lvyou-smsweb
     read_only: true

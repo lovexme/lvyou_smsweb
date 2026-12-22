@@ -210,8 +210,7 @@ impl Config {
         if ui_user.is_empty() {
             return Err(ConfigError("BMUIUSER 不能为空或全为空格".to_string()));
         }
-        // 与原版刻意偏离（P0-2）：原版 BMUIPASS 缺省为 "admin" 且启动校验
-        // 对 "admin" 只警告不拒绝；这里缺省为空，validate() 明确拒绝启动。
+        // 缺省为空，只有服务入口确认的空库可使用数据卷设置码初始化。
         let ui_pass = get("BMUIPASS").unwrap_or_default();
         let token_ttl_seconds: i64 = match get("BMTOKENTTL") {
             Some(v) => v
@@ -362,7 +361,7 @@ impl Config {
         Ok(())
     }
 
-    /// 首次初始化（DB 中尚无口令哈希）时校验初始口令：
+    /// 通过环境变量初始化时校验初始口令。全新空库的设置码流程独立校验。
     /// 未设置、为默认口令 `admin`、或为已知占位值（P1-17，如旧
     /// env.example 的 CHANGE_ME_STRONG_PASSWORD 照抄未改）一律
     /// 拒绝启动，除非显式 BMINSECURE_DEFAULT_PASSWORD=1（仅本地
@@ -374,7 +373,7 @@ impl Config {
         }
         if self.ui_pass.is_empty() {
             return Err(ConfigError(
-                "拒绝启动：未设置 BMUIPASS。首次运行必须设置非默认强口令，例如 BMUIPASS=<强口令>（含特殊字符可直接写入 env 或 BMCONFIG 配置文件，不会被 shell 执行）。仅本地开发可设 BMINSECURE_DEFAULT_PASSWORD=1 放行。"
+                "拒绝启动：未设置 BMUIPASS。数据库缺少登录配置且不符合首次设置条件，请核对原数据卷。确认需要初始化时，请在环境变量或 BMCONFIG 配置文件中设置非默认强口令。"
                     .to_string(),
             ));
         }

@@ -78,6 +78,22 @@ fn clear_auth_cookies(state: &AppState, resp: &mut Response) {
     append_cookie(resp, auth::clear_cookie(&state.config.csrf_cookie_name));
 }
 
+/// 包括框架拒绝的请求在内，设置与会话接口不允许代理或浏览器缓存。
+pub(crate) async fn no_store(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let sensitive = path.starts_with("/api/setup/")
+        || matches!(
+            path,
+            "/api/deployment" | "/api/login" | "/api/logout" | "/api/me" | "/api/change-password"
+        );
+    let mut resp = next.run(req).await;
+    if sensitive {
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
 /// 鉴权 + CSRF 中间件（对应原版 token_auth_mw）。
 /// 公开：非 /api/* 路径（SPA fallback/静态）、/api/login、/api/health、
 /// /api/logout（刻意偏离：原版过期后 logout 被中间件挡住清不了 cookie，
@@ -103,6 +119,21 @@ pub async fn auth_middleware(
             String::new(),
             connect_info.as_ref(),
         ));
+    if matches!(
+        path.as_str(),
+        "/api/setup/status" | "/api/setup/inspect" | "/api/setup/complete"
+    ) {
+        return next.run(req).await;
+    }
+    // 设置完成前，设备推送和登录也不能创建数据或会话。
+    if state
+        .setup_required
+        .load(std::sync::atomic::Ordering::Acquire)
+        && path.starts_with("/api/")
+        && path != "/api/health"
+    {
+        return ApiError::unauthorized("请先完成管理员初始化").into_response();
+    }
     // v1.2 A路：推送接收端豁免登录/CSRF（设备无会话，靠
     // BMPUSHSECRET + 私网来源 + 限流把关，见 push.rs）。
     // 豁免 POST/GET /api/push/device 与 /api/push/{secret}
@@ -303,8 +334,17 @@ pub async fn login(
         .read()
         .map_err(|_| ApiError::internal("服务器内部错误"))?
         .clone();
-    let csrf = auth::csrf_for_token(&secret, &token);
     platform::record_audit_as(&state, &username, "login", None, &client_ip, "result=ok");
+    Ok(session_response(&state, &username, &token, &secret))
+}
+
+pub(crate) fn session_response(
+    state: &AppState,
+    username: &str,
+    token: &str,
+    secret: &str,
+) -> Response {
+    let csrf = auth::csrf_for_token(secret, token);
     // 不在 JSON 体回显 token（原版 FIX(M1)），只走 httpOnly cookie。
     let mut resp = json_ok(json!({
         "ok": true,
@@ -316,7 +356,7 @@ pub async fn login(
         &mut resp,
         auth::auth_cookie(
             &cfg.auth_cookie_name,
-            &token,
+            token,
             cfg.token_ttl_seconds,
             cfg.cookie_secure,
             &cfg.cookie_samesite,
@@ -332,7 +372,7 @@ pub async fn login(
             &cfg.cookie_samesite,
         ),
     );
-    Ok(resp)
+    resp
 }
 
 pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult<Response> {
@@ -740,10 +780,19 @@ fn accepts_html(headers: &HeaderMap) -> bool {
 
 /// 按来源读文件：BMSTATIC 外部目录优先，未设用嵌入 dist。
 async fn load_static(state: &AppState, rel: &str) -> Option<Vec<u8>> {
+    if rel.contains(".setup-code") {
+        return None;
+    }
     if let Some(dir) = external_static_dir(state) {
-        let mut path = dir;
-        for seg in rel.split('/') {
-            path.push(seg);
+        let root = tokio::fs::canonicalize(dir).await.ok()?;
+        // BMSTATIC 误指向数据卷或其父目录时，回退到内嵌前端，隔离数据库、备份和设置码。
+        let db = tokio::fs::canonicalize(&state.config.db_path).await.ok()?;
+        if db.starts_with(&root) {
+            return EmbeddedDist::get(rel).map(|f| f.data.into_owned());
+        }
+        let path = tokio::fs::canonicalize(root.join(rel)).await.ok()?;
+        if !path.starts_with(&root) || path.file_name()?.to_string_lossy().contains(".setup-code") {
+            return None;
         }
         return tokio::fs::read(path).await.ok();
     }

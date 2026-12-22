@@ -39,7 +39,7 @@ for arch in amd64 arm64; do
   check_app
   docker restart -t 3 "$name"
   check_app
-  # An empty volume cannot initialize without a password. Reuse the existing DB.
+  # Upgrade-only mode must reuse the initialized database without an env password.
   docker rm -f "$name"
   docker run -d "${args[@]}" -e BMREQUIREDB=1 "$image"
   check_app

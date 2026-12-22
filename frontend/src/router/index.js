@@ -8,7 +8,8 @@ const routes = [
   {
     path: '/login',
     name: 'Login',
-    component: () => import('../views/LoginView.vue')
+    alias: '/setup',
+    component: () => import('../views/EntryView.vue')
   },
   {
     path: '/dashboard',
@@ -82,7 +83,7 @@ router.beforeEach(async (to) => {
   if (!store) {
     return to.meta.requiresAuth ? '/login' : true
   }
-  if (to.path === '/login') {
+  if (to.name === 'Login') {
     if (store.status === 'unknown' && to.query.reason !== 'offline') {
       await store.restore()
     }

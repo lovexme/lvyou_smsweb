@@ -1,5 +1,5 @@
 # lvyou-smsweb (Rust) Dockerfile，构建上下文为仓库根目录。
-#   docker build -f deploy/Dockerfile -t lovexme/lvyou-smsweb:5.5.10 .
+#   docker build -f deploy/Dockerfile -t lvyou-smsweb:5.6.0-local .
 # 三阶段：node 构建前端 -> rust 构建二进制 -> slim runtime（非 root）。
 # 基础镜像已钉版本 tag；发布时再钉 digest（name:tag@sha256:...），
 # digest 须在有网环境实取，本文不编造。
@@ -53,8 +53,8 @@ RUN groupadd --system --gid 1000 lvyou \
  && chown lvyou:lvyou /var/lib/lvyou-smsweb \
  && chmod 0700 /var/lib/lvyou-smsweb
 COPY --from=rust-builder /tmp/lvyou-smsweb-rust /usr/local/bin/lvyou-smsweb-rust
-# 非敏感默认值可进镜像；BMUIPASS 绝不设默认——未设/默认口令后端拒绝启动，
-# 运行时经 compose 的 deploy/.env（0600）注入，永不进镜像层/argv。
+# 镜像不含默认密码。新装可用数据卷中的设置码初始化，
+# 也可在运行时通过 deploy/.env（0600）预设 BMUIPASS。
 ENV BMCONTAINER=1 \
     BMDB=/var/lib/lvyou-smsweb/data.db \
     SERVER_PORT=8000

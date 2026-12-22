@@ -1,3 +1,15 @@
+# 5.6.0 首次设置
+
+全新空库未预设 `BMUIPASS` 时，服务在数据目录的 `<BMDB>.setup-code` 中保存一次性设置码。完成前重启会换码。已初始化的数据库沿用原密码。`BMREQUIREDB=1` 时拒绝空库和未完成设置的数据库。
+
+| 接口 | 行为 |
+|---|---|
+| `GET /api/setup/status` | 公开返回 `ok`、`version` 和是否需要首次设置的 `required`。不返回设置码、账号或网络信息 |
+| `POST /api/setup/inspect` | JSON 提交 `code`，验证后返回 `username` 和 `deployment`。已登录用户仍通过 `GET /api/deployment` 查询 |
+| `POST /api/setup/complete` | JSON 提交 `code` 和 `password`。密码至少 8 个字符，拒绝全空白、默认密码和已知占位值。事务内核销设置码、保存密码哈希并建立会话。成功后按登录接口写入会话与 CSRF Cookie |
+
+设置期间，其余 API 仅开放健康检查。两个 POST 接口共享来源 IP 的错误尝试限制，每 60 秒最多 5 次。错误码或失效码返回 403，超过限制返回 429，已完成初始化返回 409。请求体上限为 16 KiB。首次设置响应禁用缓存。
+
 # 5.5.10 设备发现与部署诊断
 
 - 登录后 `GET /api/deployment` 的 `networkMode` 仍表示部署声明。新增 `network` 提供网卡推测、候选范围、警告和可空的 `automatic`，`checks` 返回数据库写入检查、挂载迹象、原库保护、升级备份和面板 IPv6 监听状态。公开健康接口不返回这些信息。
