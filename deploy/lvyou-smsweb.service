@@ -11,7 +11,7 @@
 # 预设初始密码只写入 /etc/lvyou-smsweb/env（0600 root:root，systemd 以 root
 # 读取 EnvironmentFile 后再降权到 User=lvyou）。本 unit 0644 可公开，
 # argv/Environment= 里永不出现密码（原版 P0-3 的修复点）。
-# 新装可留空 BMUIPASS，启动后从 <BMDB>.setup-code 读取设置码在网页设置。
+# 新装可留空 BMUIPASS，默认网页向导设置；仅带码模式读取 <BMDB>.setup-code。
 # 如预设初始密码，BMUIPASS 只在首次
 # 初始化（DB 无口令哈希）时生效；之后改密走 UI / POST /api/change-password，
 # 改 env 里的 BMUIPASS 不会改已初始化的口令。改端口/其他 BM* 改 env 后

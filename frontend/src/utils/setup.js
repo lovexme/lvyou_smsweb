@@ -30,6 +30,15 @@ export function portExample(deployment, raw) {
 // Legacy servers omit code_required and still require a code.
 export function setupRequiresCode(status) { return status?.code_required !== false }
 
+// Display-only classification. Older servers have no mode; keep the original
+// code_required handling and do not infer policy from a missing field.
+export function setupModeLabel(mode) {
+  if (mode === 'open') return '开放首设'
+  if (mode === 'lan') return '内网保护首设'
+  if (mode === 'code') return '设置码保护首设'
+  return ''
+}
+
 export function setupPayload(code, password) {
   return {
     ...(typeof code === 'string' && code.length ? { code } : {}),

@@ -182,7 +182,7 @@ chmod 0644 "$UNIT_DEST"
 echo "已生成 unit: $UNIT_DEST"
 
 # ---- env：已有则保留（升级不覆盖配置/口令），仅收紧权限并体检；
-# 首次从模板生成，BMUIPASS 留空，新库可通过设置码初始化。
+# 首次从模板生成，BMUIPASS 留空，新库默认网页向导初始化。
 # BMDB 写成本布局实际路径；BMSTATIC 仅 --static 覆盖时写入。先以 0600 建临时文件再 mv，
 # 无"先写后 chmod"的可读窗口。----
 if [ -f "$ENV_FILE" ]; then
@@ -230,8 +230,9 @@ fi
 echo "下一步（人工执行，本脚本未启用任何服务）:"
 echo "  1. 核对 $ENV_FILE（保持 0600）和数据目录。已有登录数据的 Rust 库升级建议设 BMREQUIREDB=1。"
 echo "     新装可预设 BMUIPASS 强口令。已有密码在网页中修改。"
-echo "     全新空库未预设密码时，启动后读取 $DATA_DIR/data.db.setup-code 并在内网网页设置密码。"
-echo "     若修改了 BMDB，请读取对应的 <BMDB>.setup-code。设置完成前重启会换码，请勿分享。"
+echo "     全新空库未预设密码时，默认打开管理台网页向导设置密码；请立即完成首设。"
+echo "     仅带码模式需读取 <BMDB>.setup-code（重启换码）；已有待设置库的保护模式默认保留。
+     已有管理员不得重新初始化；如升级后仍显示首设，先核对实际运行版本、数据库路径及首设模式。"
 if [ "$SYSTEM_LAYOUT" = 1 ]; then
     echo "  2. useradd --system --home-dir /var/lib/lvyou-smsweb --shell /usr/sbin/nologin lvyou  # 已存在则跳过"
     echo "     chown lvyou:lvyou /var/lib/lvyou-smsweb"

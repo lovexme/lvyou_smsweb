@@ -5,13 +5,13 @@ import { useNoticeStore } from '../stores/notice'
 import { useTheme } from '../composables/useTheme'
 import { completeSetup, getSetupStatus, inspectSetup } from '../api/setup'
 import { errText } from '../api/client'
-import { passwordFeedback } from '../utils/setup'
+import { passwordFeedback, setupModeLabel } from '../utils/setup'
 import AppIcon from '../components/AppIcon.vue'
 import SetupAccess from '../components/SetupAccess.vue'
 import SetupPort from '../components/SetupPort.vue'
 import SetupDiagnostics from '../components/SetupDiagnostics.vue'
 
-const props = defineProps({ version: { type: String, default: '' }, codeRequired: { type: Boolean, default: true } })
+const props = defineProps({ version: { type: String, default: '' }, codeRequired: { type: Boolean, default: true }, mode: { type: String, default: null } })
 const emit = defineEmits(['closed', 'recheck'])
 const auth = useAuthStore()
 const notice = useNoticeStore()
@@ -34,6 +34,7 @@ const confirmField = ref(null)
 const formTitle = ref(null)
 const warning = ref(null)
 const lanDenied = ref(false)
+const modeLabel = computed(() => setupModeLabel(props.mode))
 const setupHint = '请使用当前管理台地址重新打开设置页面后重试。'
 // 仅当前页面持有，不写入路由、Pinia 或浏览器存储。
 let verifiedCode = ''
@@ -192,11 +193,13 @@ async function finish() {
             <div>
               <h2 id="setup-auto-title">首次设置</h2>
               <p>设置管理员密码后即可使用绿邮。</p>
+              <p v-if="modeLabel" class="note">{{ modeLabel }}</p>
             </div>
           </div>
           <p v-if="busy" role="status"><span class="spinner spinner-sm" aria-hidden="true"></span> 正在检查部署环境…</p>
           <template v-else>
             <p v-if="message" class="error alert" role="alert">{{ message }}</p>
+            <p v-if="lanDenied && mode === 'lan'" class="note">此实例保留内网首设保护。若为你管理且确认尚未初始化的实例，请核对部署配置；请勿删除数据库。</p>
             <button class="primary-action" type="button" @click="emit('recheck')">{{ lanDenied ? '检查访问状态' : '重新检查' }}</button>
           </template>
         </section>
@@ -208,7 +211,8 @@ async function finish() {
             <div>
               <h2 id="account-title" ref="formTitle" tabindex="-1">设置管理员密码</h2>
               <p>完成设置后自动进入设备管理。</p>
-              <p v-if="!codeRequired" class="note">请立即完成设置。初始化前，任何能访问面板的人都可能先设置管理员密码。</p>
+              <p v-if="modeLabel" class="note">{{ modeLabel }}</p>
+              <p v-if="!codeRequired && mode !== 'lan'" class="note">请立即完成设置。初始化前，任何能访问面板的人都可能先设置管理员密码。</p>
             </div>
           </div>
           <form id="setup-form" novalidate @submit.prevent="finish">

@@ -68,7 +68,7 @@ watch([() => auth.status, attempts], async ([status], _, onCleanup) => {
     <div v-if="checking" class="login-container" role="status">
       <span class="spinner" aria-label="正在检查服务状态"></span>
     </div>
-    <component v-else-if="setup" :is="setupView" :version="setup.version" :code-required="setupRequiresCode(setup)" @recheck="attempts++" @closed="setup = null" />
+    <component v-else-if="setup" :is="setupView" :version="setup.version" :code-required="setupRequiresCode(setup)" :mode="setup.mode" @recheck="attempts++" @closed="setup = null" />
     <LoginView v-else>
       <div v-if="unavailable" class="setup-retry" role="status">
         <span>暂时无法检查首次设置，已有账户可直接登录。</span>

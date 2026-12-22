@@ -26,6 +26,8 @@ pub struct Config {
     /// 首次安装默认直接引导，可选择内网直连或设置码模式。
     pub setup_code_required: bool,
     pub setup_lan_only: bool,
+    /// Distinguish an operator explicitly selecting open from the fresh-install default.
+    pub setup_explicit_open: bool,
     pub scan_cidr: String,
     /// BMSTATIC 外部静态目录覆盖；None=用二进制内嵌前端（阶段3）。
     pub static_dir: Option<PathBuf>,
@@ -248,10 +250,11 @@ impl Config {
         if !matches!(cookie_samesite.as_str(), "lax" | "strict" | "none") {
             cookie_samesite = "lax".to_string();
         }
-        let (setup_code_required, setup_lan_only) = match get("BMSETUPMODE").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "" | "open" => (false, false),
-            "lan" => (false, true),
-            "code" => (true, false),
+        let (setup_code_required, setup_lan_only, setup_explicit_open) = match get("BMSETUPMODE").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "" => (false, false, false),
+            "open" => (false, false, true),
+            "lan" => (false, true, false),
+            "code" => (true, false, false),
             _ => return Err(ConfigError("BMSETUPMODE 只支持 open、lan 或 code".into())),
         };
         let cfg = Config {
@@ -263,6 +266,7 @@ impl Config {
             .map_err(ConfigError)?,
             setup_code_required,
             setup_lan_only,
+            setup_explicit_open,
             scan_cidr: get("BMSCANCIDR").unwrap_or_default(),
             db_path: PathBuf::from(
                 get("BMDB").unwrap_or_else(|| "/opt/board-manager/data/data.db".to_string()),
@@ -451,6 +455,11 @@ mod tests {
         let mut map = HashMap::new();
         assert!(!Config::from_map(&map).unwrap().setup_code_required);
         assert!(!Config::from_map(&map).unwrap().setup_lan_only);
+        assert!(!Config::from_map(&map).unwrap().setup_explicit_open);
+        map.insert("BMSETUPMODE".into(), " ".into());
+        assert!(!Config::from_map(&map).unwrap().setup_explicit_open);
+        map.insert("BMSETUPMODE".into(), "open".into());
+        assert!(Config::from_map(&map).unwrap().setup_explicit_open);
         map.insert("BMSETUPMODE".into(), "lan".into());
         assert!(Config::from_map(&map).unwrap().setup_lan_only);
         map.insert("BMSETUPMODE".into(), "code".into());

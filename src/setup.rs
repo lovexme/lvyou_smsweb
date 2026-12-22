@@ -130,15 +130,24 @@ pub(crate) fn credentials(config: &Config, db: &Db) -> Result<(String, String), 
     };
     let pending = pending(&tx).map_err(|e| e.to_string())?;
     let marker = read(KEY)?;
-    // Never widen a previously protected pending setup on restart. Explicit lan
-    // tightens a fresh open wizard; a signed code never becomes code-less.
-    let lan = pending && !config.setup_code_required && (marker.as_deref() == Some(LAN) || (config.setup_lan_only && marker.as_deref() == Some(OPEN)));
-    let open = pending && !config.setup_code_required && !config.setup_lan_only && marker.as_deref() == Some(OPEN);
+    // A missing/blank configuration must never widen a protected pending setup.
+    // Only a deliberate local operator configuration can change an unused LAN
+    // marker to the open policy. Issued codes and established credentials stay protected.
+    let switch_lan = pending && !config.require_existing_db && needs_code(config)
+        && config.setup_explicit_open && !config.setup_code_required
+        && !config.setup_lan_only && marker.as_deref() == Some(LAN);
+    let lan = pending && !config.setup_code_required && !switch_lan
+        && (marker.as_deref() == Some(LAN)
+            || (config.setup_lan_only && marker.as_deref() == Some(OPEN)));
+    let open = pending && !config.setup_code_required && !config.setup_lan_only
+        && (marker.as_deref() == Some(OPEN) || switch_lan);
     let hash = match read(auth::SETTING_PASSWORD_HASH)? {
         Some(h) if !h.is_empty() => h,
         None if pending && needs_code(config) && !config.require_existing_db => {
             if lan {
                 save(KEY, LAN)?;
+            } else if switch_lan {
+                save(KEY, OPEN)?;
             } else if !open {
                 save(KEY, &issue_code(&config.db_path)?)?;
             }
@@ -194,9 +203,17 @@ pub(crate) fn credentials(config: &Config, db: &Db) -> Result<(String, String), 
 
 pub(crate) async fn status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let required = state.setup_required.load(Ordering::Acquire);
-    // DB error must fail secure (the UI will not assume LAN access).
-    let code_required = required && !matches!(state.db.get_setting(KEY).ok().flatten().as_deref(), Some(LAN | OPEN));
-    Json(json!({"ok":true,"required":required,"code_required":code_required,"version":routes::VERSION}))
+    // Report only the effective public policy, never the marker/hash or credential.
+    // An unavailable or unrecognized marker must not appear code-less.
+    let marker = if required { state.db.get_setting(KEY).ok().flatten() } else { None };
+    let mode = match marker.as_deref() {
+        Some(OPEN) => Some("open"),
+        Some(LAN) => Some("lan"),
+        Some(hash) if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => Some("code"),
+        _ => None,
+    };
+    let code_required = required && !matches!(mode, Some("lan" | "open"));
+    Json(json!({"ok":true,"required":required,"code_required":code_required,"mode":mode,"version":routes::VERSION}))
 }
 
 fn finished() -> ApiError {
@@ -420,7 +437,7 @@ fn verify(state: &AppState, addr: SocketAddr, local: Option<SocketAddr>, headers
     }
     if expected == LAN {
         if !direct_lan_setup(addr, local, headers) {
-            return Err(ApiError::forbidden("请从可信内网用 NAS 的 IPv4 或同链路 IPv6 地址及端口直接打开管理台完成首次设置（不经反代；IPv6 容器须能确认该网段）。"));
+            return Err(ApiError::forbidden("当前为内网保护首设模式，请从可信内网直接打开管理台完成首次设置（不经反代）。"));
         }
         let _ = platform::rate_release_one(state, "setup_ip", &ip);
         return Ok(LAN.to_owned());

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { passwordFeedback, portExample, setupRequiresCode, setupPayload } from '../src/utils/setup.js'
+import { passwordFeedback, portExample, setupRequiresCode, setupPayload, setupModeLabel } from '../src/utils/setup.js'
 
 test('password feedback counts Unicode characters without trimming user data', () => {
   for (const s of ['', '        ', '短口令', '🔑'.repeat(7)]) assert.ok(passwordFeedback(s).error)
@@ -30,4 +30,12 @@ test('direct setup omits code while code setup retains both code and original pa
   assert.deepEqual(setupPayload('', ' secret '), { password: ' secret ' })
   assert.deepEqual(setupPayload('local-code'), { code: 'local-code' })
   assert.deepEqual(setupPayload('local-code', ' secret '), { code: 'local-code', password: ' secret ' })
+})
+
+test('effective setup mode is a display-only label, unknown legacy data is neutral', () => {
+  assert.equal(setupModeLabel('open'), '开放首设')
+  assert.equal(setupModeLabel('lan'), '内网保护首设')
+  assert.equal(setupModeLabel('code'), '设置码保护首设')
+  for (const mode of [null, undefined, '', 'bad', '__proto__']) assert.equal(setupModeLabel(mode), '')
+  assert.equal(setupRequiresCode({mode:'lan',code_required:true}),true)
 })

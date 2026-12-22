@@ -26,13 +26,17 @@ impl Volume {
     }
 
     fn config(&self) -> Config {
+        self.mode_config("code")
+    }
+
+    fn mode_config(&self, mode: &str) -> Config {
         Config::from_map(&HashMap::from([
             (
                 "BMDB".into(),
                 self.0.join("panel.db").to_string_lossy().into_owned(),
             ),
             ("BMUIUSER".into(), USER.into()),
-            ("BMSETUPMODE".into(), "code".into()),
+            ("BMSETUPMODE".into(), mode.into()),
             ("SERVER_PORT".into(), "18080".into()),
         ]))
         .unwrap()
@@ -161,7 +165,7 @@ async fn pending_is_private_and_rotates_on_restart() {
     status.private();
     assert_eq!(
         status.body,
-        json!({"ok":true,"required":true,"code_required":true,"version":env!("CARGO_PKG_VERSION")})
+        json!({"ok":true,"required":true,"code_required":true,"mode":"code","version":env!("CARGO_PKG_VERSION")})
     );
     for path in [
         "/api/me",
@@ -574,9 +578,9 @@ async fn explicit_lan_wizard_requires_no_code_and_rejects_nonlocal_or_cross_orig
 async fn old_pending_code_mode_never_silently_downgrades_on_upgrade() {
     let volume = Volume::new();
     drop(volume.start()); // code-mode pending from an earlier deployment
-    let mut config = volume.config();
-    config.setup_code_required = false;
+    let config = volume.mode_config("open");
     let app = build_app(upgrade::start(config).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["mode"], "code");
     assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], true);
     assert!(volume.code_file().exists());
     assert_eq!(lan_post(&app, COMPLETE, json!({"password": PASS}), "192.168.10.2:12345", "192.168.10.3:18080", Some("http://192.168.10.3:18080"), false).await.status, StatusCode::FORBIDDEN);
@@ -589,6 +593,7 @@ async fn fresh_open_wizard_accepts_domain_https_and_proxy_then_closes() {
     cfg.setup_code_required = false;
     let app = build_app(upgrade::start(cfg.clone()).unwrap());
     assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], false);
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["mode"], "open");
     assert!(!volume.code_file().exists());
     let remote = "203.0.113.9:12345";
     let host = "nas.example.test";
@@ -608,12 +613,9 @@ async fn fresh_open_wizard_accepts_domain_https_and_proxy_then_closes() {
 #[tokio::test]
 async fn old_pending_lan_mode_stays_protected_when_default_changes() {
     let volume = Volume::new();
-    let mut cfg = volume.config();
-    cfg.setup_code_required = false;
-    cfg.setup_lan_only = true;
-    drop(build_app(upgrade::start(cfg.clone()).unwrap()));
-    cfg.setup_lan_only = false;
-    let app = build_app(upgrade::start(cfg).unwrap());
+    drop(build_app(upgrade::start(volume.mode_config("lan")).unwrap()));
+    let app = build_app(upgrade::start(volume.mode_config(" ")).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["mode"], "lan");
     assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], false);
     assert_eq!(lan_post(&app, INSPECT, json!({}), "203.0.113.9:12345", "nas.example.test", Some("https://nas.example.test"), true).await.status, StatusCode::FORBIDDEN);
     lan_post(&app, INSPECT, json!({}), "192.168.10.2:12345", "192.168.10.3:18080", Some("http://192.168.10.3:18080"), false).await.ok();
@@ -632,4 +634,74 @@ async fn fresh_open_pending_can_be_tightened_to_code_without_later_downgrade() {
     let app = build_app(upgrade::start(cfg).unwrap());
     assert_eq!(request(&app, STATUS, Value::Null).await.body["code_required"], true);
     assert_eq!(lan_post(&app, INSPECT, json!({}), "203.0.113.9:12345", "nas.example.test", Some("https://nas.example.test"), true).await.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn operator_selected_mode_migrates_only_pending_lan_and_preserves_initialized_login() {
+    let volume = Volume::new();
+    drop(build_app(upgrade::start(volume.mode_config("lan")).unwrap()));
+    let mut guarded = volume.mode_config("open");
+    guarded.require_existing_db = true;
+    assert!(upgrade::start(guarded).is_err());
+    let app = build_app(upgrade::start(volume.mode_config("lan")).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["mode"], "lan");
+    drop(app);
+
+    // This explicit server-side choice is distinct from a missing/blank variable.
+    let app = build_app(upgrade::start(volume.mode_config("open")).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["mode"], "open");
+    assert!(!volume.code_file().exists());
+    drop(app);
+    let app = build_app(upgrade::start(volume.mode_config("")).unwrap());
+    let status = request(&app, STATUS, Value::Null).await;
+    status.private();
+    assert_eq!(status.body["mode"], "open");
+    assert_eq!(status.body["code_required"], false);
+    let remote = "203.0.113.9:12345";
+    let host = "nas.example.test";
+    let origin = Some("https://nas.example.test");
+    assert_eq!(lan_post(&app, INSPECT, json!({}), remote, host, Some("https://other.example.test"), true).await.status, StatusCode::FORBIDDEN);
+    for (addr, origin) in [("192.0.2.1:12345", ("192.0.2.2:18080", "http://192.0.2.2:18080")), ("[2001:db8::1]:12345", ("[2001:db8::2]:18080", "http://[2001:db8::2]:18080"))] {
+        lan_post(&app, INSPECT, json!({}), addr, origin.0, Some(origin.1), false).await.ok();
+    }
+    lan_post(&app, INSPECT, json!({}), remote, host, origin, true).await.ok();
+    lan_post(&app, COMPLETE, json!({"password":PASS}), remote, host, origin, true).await.ok();
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["mode"], Value::Null);
+    assert_eq!(lan_post(&app, COMPLETE, json!({"password":"Other-long-password"}), remote, host, origin, true).await.status, StatusCode::CONFLICT);
+    drop(app);
+
+    for mode in ["", "open", "lan", "code"] {
+        let app = build_app(upgrade::start(volume.mode_config(mode)).unwrap());
+        let status = request(&app, STATUS, Value::Null).await;
+        assert_eq!(status.body["required"], false);
+        assert_eq!(status.body["mode"], Value::Null);
+        assert_eq!(login(&app, PASS).await, StatusCode::OK);
+        assert!(!volume.code_file().exists());
+    }
+}
+
+#[tokio::test]
+async fn explicit_code_tightens_old_lan_and_cannot_be_widened_by_open() {
+    let volume = Volume::new();
+    drop(build_app(upgrade::start(volume.mode_config("lan")).unwrap()));
+    let app = build_app(upgrade::start(volume.mode_config("code")).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["mode"], "code");
+    let previous = volume.code();
+    drop(app);
+    let app = build_app(upgrade::start(volume.mode_config("open")).unwrap());
+    assert_eq!(request(&app, STATUS, Value::Null).await.body["mode"], "code");
+    assert_ne!(volume.code(), previous);
+    assert_eq!(complete(&app, &previous, PASS).await.status, StatusCode::FORBIDDEN);
+    complete(&app, &volume.code(), PASS).await.ok();
+}
+
+#[test]
+fn explicit_open_refuses_old_lan_marker_with_existing_devices() {
+    let volume = Volume::new();
+    drop(build_app(upgrade::start(volume.mode_config("lan")).unwrap()));
+    let db = rusqlite::Connection::open(volume.mode_config("").db_path).unwrap();
+    db.execute("INSERT INTO devices(devId,ip) VALUES('fixture','192.0.2.1')", []).unwrap();
+    assert!(upgrade::start(volume.mode_config("open")).is_err());
+    assert_eq!(db.query_row("SELECT value FROM settings WHERE key='lvyou_setup_code_hash'", [], |r| r.get::<_,String>(0)).unwrap(), "pending-lan");
+    assert_eq!(db.query_row("SELECT count(*) FROM devices", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
 }
