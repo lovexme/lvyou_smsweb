@@ -43,6 +43,7 @@
                 </span>
                 <span v-else-if="isPending(r)" class="version-pending">
                   结果未确认{{ r.newVer ? '（目标 ' + r.newVer + '）' : '' }}：{{ pendingText(r) }}{{ r.error ? ' · ' + r.error : '' }}
+                  <button v-if="r.pending_claim && r.currentVer && r.instance_id" type="button" class="btn-preview" :disabled="loading || upgrading" @click="emit('resolve', r)">核实后解除保护</button>
                 </span>
                 <span v-else-if="canUpgrade(r)">
                   <span class="version-current">{{ r.currentVer || '-' }}</span>
@@ -88,7 +89,7 @@ const props = defineProps({
   upgradeLaunched: { type: Boolean, default: false }
 })
 
-const emit = defineEmits(['check', 'upgrade', 'close'])
+const emit = defineEmits(['check', 'upgrade', 'resolve', 'close'])
 
 function isFailed(r) {
   return !r.ok && !isPending(r) && r.status !== 'latest'

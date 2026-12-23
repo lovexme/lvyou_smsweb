@@ -99,9 +99,26 @@ verify_setup() {
   verify_login
 }
 
+# Fresh preseeded password: no wizard or setup code; test the password-only
+# login, then recreate with a different environment password and same volume.
+printf '%s\n' "$BMUIPASS" > "$workdir/password"
 verify_panel volume
 curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$SERVER_PORT/api/setup/status" |
+  jq -e '.ok and .required == false and .code_required == false'
+docker exec "$project" test ! -e /var/lib/lvyou-smsweb/data.db.setup-code
+verify_login
+"${compose[@]}" stop
+"${compose[@]}" rm --force
+BMUIPASS=$(openssl rand -hex 24)
+BMREQUIREDB=1 verify_panel volume
+curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$SERVER_PORT/api/setup/status" |
   jq -e '.ok and .required == false'
+verify_login
+# The replacement env value must not replace the already-set UI password.
+denied=$(printf '%s\n' "$BMUIPASS" | jq -Rnc '{password:input}' |
+  curl --noproxy '*' -sS --max-time 60 -o /dev/null -w '%{http_code}' \
+    -H 'Content-Type: application/json' --data-binary @- "http://127.0.0.1:$SERVER_PORT/api/login")
+[[ "$denied" == 401 ]]
 "${compose[@]}" down --timeout 3 --volumes
 sudo install -d -m 0700 -o 1000 -g 1000 "$workdir/data"
 cat >> "$workdir/panel.yml" <<YAML

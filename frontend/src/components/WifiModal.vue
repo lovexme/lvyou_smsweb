@@ -10,7 +10,7 @@
         <input :value="password" class="form-input" type="password" placeholder="WiFi 密码（8-63位，开放网络留空）" autocomplete="off" @input="emit('update:password', $event.target.value)" />
         <p class="modal-hint">
           先预览确认设备集与目标 WiFi，再执行；表单或选择变更后预览失效，需重新预览。
-          密码首尾空格不会被去除。
+          SSID 区分大小写，SSID 和密码首尾空格不会被去除。
         </p>
         <p v-if="previewStale" class="modal-hint stale-hint" role="status">表单或选择已变更，当前预览已失效，请重新预览。</p>
 
@@ -34,7 +34,7 @@
             <div v-for="result in applyResults" :key="result.id" class="preview-item">
               <span class="preview-ip">{{ result.ip || ('#' + result.id) }}</span>
               <span v-if="result.ok" class="preview-status ok">
-                成功{{ result.verified ? '（已回读验证）' : '' }}{{ result.ssid ? '：' + result.ssid : '' }}
+                {{ result.verified ? '成功（已验证）' : '设备已受理（密码生效未验证）' }}{{ result.ssid ? '：' + result.ssid : '' }}
               </span>
               <span v-else class="preview-status err">{{ result.error || '配置失败' }}</span>
             </div>

@@ -212,11 +212,11 @@ impl DeviceRecord {
     }
 
     pub fn derived_status(&self, now: i64) -> &'static str {
-        derived_status(self.last_seen, now)
+        self.derived_status_window(now, ONLINE_WINDOW_SECS)
     }
 
     pub fn derived_status_window(&self, now: i64, window_secs: i64) -> &'static str {
-        derived_status_with_window(self.last_seen, now, window_secs)
+        if self.ip.starts_with("__stale_") { "offline" } else { derived_status_with_window(self.last_seen, now, window_secs) }
     }
 
     /// 转 ctrl 层目标。user/passwd 为空时回落原版默认 admin/admin
@@ -438,6 +438,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 /// 敏感键名（小写匹配，长键优先，避免 access_token 只匹配到 token）。
 const SENSITIVE_KEYS: &[&str] = &[
+    "authorization",
     "access_token",
     "refresh_token",
     "api_key",
@@ -453,12 +454,14 @@ const SENSITIVE_KEYS: &[&str] = &[
 ];
 
 fn is_sensitive_key(key: &str) -> bool {
-    let k = key.trim().to_ascii_lowercase();
+    let k = key.trim().to_ascii_lowercase().replace('-', "_");
     SENSITIVE_KEYS.contains(&k.as_str())
         || k.ends_with("_token")
         || k.ends_with("password")
         || k.ends_with("_secret")
         || k.ends_with("_key")
+        || k.ends_with("token")
+        || k.ends_with("secret")
 }
 
 /// 文本脱敏：打码 URL query / 表单 / JSON 风格的敏感参数值
@@ -466,11 +469,14 @@ fn is_sensitive_key(key: &str) -> bool {
 /// 用于 http-log 返回内容、错误 detail、审计 detail。
 /// 例：`http://x/cb?token=abc&ok=1` -> `http://x/cb?token=***&ok=1`；
 /// `{"password":"abc"}` -> `{"password":"***"}`。
-pub fn redact_sensitive_text(input: &str) -> String {
+/// The exact byte ranges masked by the text redactor, also used by config
+/// preview guards so changes to a hidden credential can never slip through
+/// when redaction rules evolve. Ranges are ordered and nonoverlapping.
+pub(crate) fn sensitive_text_spans(input: &str) -> Vec<(String, std::ops::Range<usize>)> {
     let bytes = input.as_bytes();
     let lower = input.to_ascii_lowercase();
     let lb = lower.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut spans = Vec::new();
     let mut i = 0usize;
     while i < input.len() {
         // Bearer <token>
@@ -484,8 +490,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
                 j += 1;
             }
             if j > start {
-                out.push_str(&input[i..start]);
-                out.push_str("***");
+                spans.push(("bearer".to_owned(), start..j));
                 i = j;
                 continue;
             }
@@ -493,49 +498,57 @@ pub fn redact_sensitive_text(input: &str) -> String {
         // 敏感键名 + (=|:) + 值
         let mut matched = false;
         if i == 0 || !is_word_byte(lb[i - 1]) {
-            for key in SENSITIVE_KEYS {
-                if !lb[i..].starts_with(key.as_bytes()) {
-                    continue;
-                }
-                let mut j = i + key.len();
-                // 键后允许引号/空白，再跟 = 或 :
-                let mut k = j;
-                while k < input.len() && matches!(bytes[k], b'"' | b'\'' | b' ' | b'\t') {
+            // Match the complete key, including compound keys handled by
+            // structured redaction. Never match a substring inside a word.
+            let mut key_end = i;
+            while key_end < bytes.len()
+                && (is_word_byte(bytes[key_end]) || bytes[key_end] == b'-')
+            {
+                key_end += 1;
+            }
+            if key_end > i && is_sensitive_key(&input[i..key_end]) {
+                let mut k = key_end;
+                while k < bytes.len() && matches!(bytes[k], b'"' | b'\'' | b' ' | b'\t') {
                     k += 1;
                 }
-                if k >= input.len() || !matches!(bytes[k], b'=' | b':') {
-                    continue;
-                }
-                k += 1;
-                while k < input.len() && matches!(bytes[k], b' ' | b'\t') {
+                if k < bytes.len() && matches!(bytes[k], b'=' | b':') {
                     k += 1;
-                }
-                // 值可带引号
-                let quote = if k < input.len() && matches!(bytes[k], b'"' | b'\'') {
-                    let q = bytes[k];
-                    k += 1;
-                    Some(q)
-                } else {
-                    None
-                };
-                let start = k;
-                while k < input.len() {
-                    let b = bytes[k];
-                    if Some(b) == quote || is_value_delim(b) {
-                        break;
+                    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                        k += 1;
                     }
-                    k += 1;
+                    let quote = if k < bytes.len() && matches!(bytes[k], b'"' | b'\'') {
+                        let q = bytes[k];
+                        k += 1;
+                        Some(q)
+                    } else { None };
+                    let authorization = input[i..key_end].eq_ignore_ascii_case("authorization");
+                    // Preserve the Bearer scheme for diagnostics, but redact all
+                    // token material. Digest/Basic credentials are redacted entirely.
+                    if authorization && quote.is_none() && lb[k..].starts_with(b"bearer ") {
+                        k += 7;
+                    }
+                    let start = k;
+                    while k < bytes.len() {
+                        let b = bytes[k];
+                        if let Some(q) = quote {
+                            if b == q { break; }
+                            if b == b'\\' && k + 1 < bytes.len() {
+                                k += 2;
+                                continue;
+                            }
+                        } else if authorization {
+                            if matches!(b, b'\r' | b'\n') { break; }
+                        } else if is_value_delim(b) {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if k > start {
+                        spans.push((input[i..key_end].to_ascii_lowercase(), start..k));
+                        i = k;
+                        matched = true;
+                    }
                 }
-                if k == start {
-                    continue; // 空值不打码（如 token=&x=1）
-                }
-                out.push_str(&input[i..start]);
-                out.push_str("***");
-                i = k;
-                j = k;
-                let _ = j;
-                matched = true;
-                break;
             }
         }
         if matched {
@@ -543,14 +556,25 @@ pub fn redact_sensitive_text(input: &str) -> String {
         }
         // 按 char 推进，避免切碎多字节字符
         let ch_len = input[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        out.push_str(&input[i..i + ch_len]);
         i += ch_len;
     }
+    spans
+}
+
+pub fn redact_sensitive_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    for (_, span) in sensitive_text_spans(input) {
+        out.push_str(&input[pos..span.start]);
+        out.push_str("***");
+        pos = span.end;
+    }
+    out.push_str(&input[pos..]);
     out
 }
 
 fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
 }
 
 fn is_value_delim(b: u8) -> bool {

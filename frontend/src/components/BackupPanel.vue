@@ -46,12 +46,17 @@
   </section>
 </template>
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { api, errText } from '../api/client'
 import { fetchDevicesPage } from '../api/endpoints'
 import { useDialogStore } from '../stores'
+import { registerSessionReset } from '../utils/sessionReset'
 
 const dialog = useDialogStore()
+let generation = 0
+const active = seq => generation === seq
+const unregisterReset = registerSessionReset(() => { generation++ })
+onUnmounted(() => { generation++; unregisterReset() })
 const diff = ref(null)
 const changes = { added:'新增', removed:'删除', modified:'修改' }
 const templates = { added:'新增', removed:'将删除当前模板', modified:'替换', same:'无变化' }
@@ -61,15 +66,19 @@ const versionStatus = r => ({
 })[r.status] || '状态未知'
 async function compare(row) {
   if (busy.value || !confirmed.value || !row.restorable) return
+  const seq = generation
   busy.value = '正在读取设备并比较配置…'
   error.value = notice.value = ''
   diff.value = null
   try {
     const data = await post('compare', { snapshot_id:row.id })
+    if (!active(seq)) return
     diff.value = { ...data, id:row.id }
   } catch (e) {
+    if (!active(seq)) return
+    invalidateSelection(e)
     error.value = errText(e, '对比失败，请重试')
-  } finally { busy.value = '' }
+  } finally { if (active(seq)) busy.value = '' }
 }
 const devices = ref([]), deviceId = ref(0), rows = ref([])
 const page = ref(1), pages = ref(0), q = ref(''), more = ref(false)
@@ -77,16 +86,31 @@ const busy = ref(''), error = ref(''), notice = ref(''), confirmed = ref(false)
 const label = d => [d.alias || d.devId, d.ip].filter(Boolean).join(' · ')
 const time = r => new Date(r.ts * 1000).toLocaleString('zh-CN', { hour12: false })
 const kind = r => ({manual:'手动备份', restore:'恢复前自动备份', write:'写入前自动备份'})[r.kind]
-const post = (action, args) => api.post('/api/config/backups/' + action,
-  { device_id: deviceId.value, ...args }, { timeout: 120000 }).then(resp => resp.data)
+// The device list snapshot is authoritative for this selection, including
+// when a background scan has replaced the row since this panel was opened.
+const post = (action, args) => {
+  const selected = devices.value.find(d => d.id === deviceId.value)
+  if (!selected?.instance_id) return Promise.reject(new Error('缺少设备身份，请重新查找设备'))
+  return api.post('/api/config/backups/' + action,
+    { device_id: selected.id, expected_instance_id: selected.instance_id, ...args },
+    { timeout: 120000 }).then(resp => resp.data)
+}
+function invalidateSelection(e) {
+  if (e?.response?.status !== 409) return
+  rows.value = []
+  diff.value = null
+  more.value = confirmed.value = false
+}
 
 async function search(n) {
   if (busy.value) return
+  const seq = generation
   diff.value = null
   busy.value = '正在查找设备…'
   error.value = notice.value = ''
   try {
     const data = await fetchDevicesPage({ page:n, pageSize:50, q:q.value.trim() })
+    if (!active(seq)) return
     devices.value = data.items
     pages.value = data.pages
     page.value = data.page
@@ -94,8 +118,8 @@ async function search(n) {
     rows.value = []
     more.value = confirmed.value = false
   } catch (e) {
-    error.value = errText(e, '设备列表加载失败')
-  } finally { busy.value = '' }
+    if (active(seq)) error.value = errText(e, '设备列表加载失败')
+  } finally { if (active(seq)) busy.value = '' }
 }
 
 function changeDevice() {
@@ -104,6 +128,7 @@ function changeDevice() {
 }
 
 async function load(append) {
+  const seq = generation
   error.value = ''
   if (!append) {
     diff.value = null
@@ -114,16 +139,20 @@ async function load(append) {
   busy.value = '正在读取版本…'
   try {
     const data = await post('list', append ? { before:rows.value.at(-1).id } : {})
+    if (!active(seq)) return
     rows.value = [...rows.value, ...data.items]
     confirmed.value = data.confirmed
     more.value = data.more
   } catch (e) {
-    error.value = errText(e, '读取版本失败，请刷新')
-  } finally { busy.value = '' }
+    if (!active(seq)) return
+    invalidateSelection(e)
+    error.value = errText(e, '读取版本失败，请重新查找设备')
+  } finally { if (active(seq)) busy.value = '' }
 }
 
 async function run(row) {
   if (busy.value || !confirmed.value) return
+  const seq = generation
   busy.value = '等待确认…'
   notice.value = error.value = ''
   try {
@@ -135,18 +164,23 @@ async function run(row) {
         message:label(device) + ' 将恢复至 ' + time(row) + ' 的配置。' + (diff.value.templates === 'removed' ? '当前消息模板将被删除。' : '') + '当前配置会先备份。网络和消息转发设置可能改变，设备可能离线。'
       })) return
     }
+    if (!active(seq)) return
     busy.value = row ? '正在恢复并回读验证…' : '正在读取并备份配置…'
     const result = row ? await post('restore', { snapshot_id:row.id, confirm:true, revision:diff.value.revision }) : await post('create', {})
+    if (!active(seq)) return
     notice.value = !row ? '已保存版本 #' + result.snapshot_id
       : result.changed ? '已恢复并验证。恢复前的版本为 #' + result.snapshot_id : '配置相同，无需恢复。'
     await load(false)
   } catch (e) {
+    if (!active(seq)) return
+    invalidateSelection(e)
     const msg = errText(e, '操作结果未确认，请刷新版本并核对设备配置')
     if (row && e.response?.status === 502) await load(false)
+    if (!active(seq)) return
     const backup = e.response?.data?.snapshot_id
     diff.value = null
     error.value = msg + (backup ? '。恢复前版本 #' + backup : '')
-  } finally { busy.value = '' }
+  } finally { if (active(seq)) busy.value = '' }
 }
 onMounted(() => search(1))
 </script>

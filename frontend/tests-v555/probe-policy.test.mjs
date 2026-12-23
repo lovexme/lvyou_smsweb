@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { asProbePolicy, probeChoice, probeLoad } from '../src/utils/probePolicy.js'
+import { asProbePolicy, probeChoice, probeLoad, probeRoundRisk } from '../src/utils/probePolicy.js'
 
 const policy = { minimum_interval_seconds: 300, offline_window_seconds: 2700 }
 
@@ -24,4 +24,15 @@ test('load estimate and stored settings are not mistaken for one another', () =>
   assert.equal(probeLoad(120, 2400), 180)
   assert.equal(probeLoad(120, 600), 720)
   assert.equal(probeLoad(120, 0), null)
+})
+
+
+test('measured probe overrun reports actual refresh cadence risk', () => {
+  const current = {...policy,effective_interval_seconds:2400,last_round:{duration_ms:2400000}}
+  assert.equal(probeRoundRisk(current).mayAppearOffline,true)
+  assert.equal(probeRoundRisk({...current,last_round:{duration_ms:2399000}}).overrun,false)
+  assert.equal(probeRoundRisk({...current,last_round:{duration_ms:2399000}}).mayAppearOffline,true)
+  assert.equal(probeRoundRisk({...current,last_round:{duration_ms:299000}}),null)
+  assert.equal(probeRoundRisk({...current,effective_interval_seconds:0}),null)
+  assert.equal(probeRoundRisk({...current,offline_window_seconds:4801}).mayAppearOffline,false)
 })

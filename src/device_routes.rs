@@ -203,13 +203,13 @@ pub(crate) fn wifi_store_ssids(value: &Value) -> Option<Vec<String>> {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     match item {
-                        Value::String(s) if !s.trim().is_empty() => out.push(s.trim().to_string()),
+                        Value::String(s) if !s.is_empty() => out.push(s.to_string()),
                         Value::Object(map) => {
                             let ssid = ["ssid", "name", "WIFI_NAME", "wifiName"]
                                 .iter()
                                 .find_map(|k| map.get(*k).and_then(|v| v.as_str()))
-                                .filter(|s| !s.trim().is_empty())?;
-                            out.push(ssid.trim().to_string());
+                                .filter(|s| !s.is_empty())?;
+                            out.push(ssid.to_string());
                         }
                         _ => return None,
                     }
@@ -225,8 +225,8 @@ pub(crate) fn wifi_store_ssids(value: &Value) -> Option<Vec<String>> {
                 let ssid = ["ssid", "name", "WIFI_NAME", "wifiName"]
                     .iter()
                     .find_map(|k| map.get(*k).and_then(|v| v.as_str()))
-                    .filter(|s| !s.trim().is_empty())?;
-                Some(vec![ssid.trim().to_string()])
+                    .filter(|s| !s.is_empty())?;
+                Some(vec![ssid.to_string()])
             }
             Value::String(s) => {
                 let t = s.trim();
@@ -505,6 +505,15 @@ async fn tel_hangup(
         ));
     }
     crate::comm_routes::verify_instance(&dev, &body)?;
+    // Hangup is a stop action, so do not require the online/available flag;
+    // however a supplied SIM number must still be the current slot number.
+    if let Some(expected) = body.get("expected_number") {
+        let current = get_device_or_404(&state, device_id)?;
+        let number = if slot == 1 { &current.sim1number } else { &current.sim2number };
+        if number.trim().is_empty() || expected.as_str().map(str::trim) != Some(number.trim()) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "所选卡槽号码已变化，请重新选择"));
+        }
+    }
     let slot_s = slot.to_string();
     // v5.1.1（03）：受理≠完成，透传设备 type 并按 status 语义返回。
     match state
@@ -637,8 +646,8 @@ async fn wifi_delete(
         return Err(e);
     }
     let ssid = match body.get("ssid") {
-        Some(Value::String(s)) if !s.trim().is_empty() && s.chars().count() <= 128 => {
-            s.trim().to_string()
+        Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 128 => {
+            s.to_string()
         }
         Some(Value::String(_)) => return Err(ApiError::bad_request("ssid 不能为空且不得过长")),
         Some(_) => return Err(ApiError::bad_request("请求体格式错误")),
@@ -661,19 +670,34 @@ async fn wifi_delete(
             "设备已变化，操作未下发，请重新确认",
         ));
     }
-    // v5.2.1（P1-6）：删前基线——删前 askwfstore 形态正常且含目标，
-    // 删后空列表才可判 verified；基线读失败/形态不明不阻断删除，
-    // 但删后空列表只能标 unconfirmed（无法区分真空与形态异常）。
-    let pre_present = match state.ctrl.call(&dev.to_target(), "askwfstore", &[]).await {
-        Ok(pre) => wifi_store_ssids(&pre.value)
-            .map(|ssids| ssids.iter().any(|x| x.eq_ignore_ascii_case(&ssid)))
-            .unwrap_or(false),
-        Err(_) => false,
+    // Require an exact target to still exist in the stored-network list.
+    // Some firmware may fold SSID case when deleting: if a distinct name
+    // differs only in case, refusing is safer than risking both networks.
+    let before = match state.ctrl.call(&dev.to_target(), "askwfstore", &[]).await {
+        Ok(pre) => wifi_store_ssids(&pre.value),
+        Err(_) => None,
     };
     // The baseline query awaits the device. Recheck the endpoint after that wait.
     if !crate::comm_routes::same_target(&state, &dev) {
         return Err(ApiError::new(StatusCode::CONFLICT, TARGET_CHANGED));
     }
+    let reason = match &before {
+        Some(ssids) if !ssids.iter().any(|x| x == &ssid) =>
+            Some("删前未证实目标 SSID 存在，请刷新列表，操作未下发"),
+        Some(ssids) if ssids.iter().any(|x| x != &ssid && x.eq_ignore_ascii_case(&ssid)) =>
+            Some("存在仅大小写不同的 SSID，设备删除匹配规则未确认，操作未下发"),
+        Some(_) => None,
+        None => Some("无法读取删除前的 WiFi 列表，操作未下发"),
+    };
+    if let Some(reason) = reason {
+        audit(&state, "wifi_delete", Some(id), &ip, reason);
+        return Ok((StatusCode::BAD_GATEWAY, Json(json!({
+            "ok":false,"status":"unconfirmed","unconfirmed":true,"verified":false,
+            "not_dispatched":true,"device_id":id,"deviceId":id,"ssid":ssid,
+            "error":reason,"detail":reason,
+        }))).into_response());
+    }
+    let pre_present = true;
     match state
         .ctrl
         .call_typed(&dev.to_target(), "delwf", &[&ssid])
@@ -682,21 +706,15 @@ async fn wifi_delete(
         Ok(outcome) => {
             let _ = state.db.touch_instance(&dev, now_ts(), "probe");
             // 删除后回读核对：形态正常且目标消失才 verified；
-            // 仍存在/回读失败/形态不明/空列表无基线一律 unconfirmed。
+            // 仍存在/回读失败/形态不明一律 unconfirmed。
             let readback = state.ctrl.call(&dev.to_target(), "askwfstore", &[]).await;
             let (ok, status, verified, error) = match &readback {
                 Ok(rb) => match wifi_store_ssids(&rb.value) {
-                    Some(ssids) if ssids.iter().any(|x| x.eq_ignore_ascii_case(&ssid)) => (
+                    Some(ssids) if ssids.iter().any(|x| x == &ssid) => (
                         false,
                         "unconfirmed",
                         false,
                         Some("删除后回读仍存在该 SSID，结果未确认"),
-                    ),
-                    Some(ssids) if ssids.is_empty() && !pre_present => (
-                        false,
-                        "unconfirmed",
-                        false,
-                        Some("删除后回读为空列表且删前未证实目标存在，结果未确认"),
                     ),
                     Some(_) => (true, "ok", true, None),
                     None => (

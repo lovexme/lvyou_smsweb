@@ -1,12 +1,13 @@
 <template>
-  <div class="sender-select" ref="rootRef">
+  <div class="sender-select" ref="rootRef" @keydown="onKeydown" @focusout="onFocusout">
     <button
-      type="button"
+      ref="triggerRef" type="button"
       class="select-trigger"
       :disabled="disabled"
       :class="{ open: isOpen }"
       aria-haspopup="listbox"
       :aria-expanded="isOpen"
+      :aria-controls="isOpen ? listId : undefined"
       @click="toggle"
     >
       <span class="select-value">{{ selectedLabel || '选择发送卡号' }}</span>
@@ -17,15 +18,15 @@
         ref="searchRef"
         v-model="keyword"
         class="form-input sender-search"
+        aria-label="搜索发送卡"
         placeholder="搜索号码 / 设备 / IP（服务端搜索）"
         @input="onKeywordInput"
-        @keydown.esc="isOpen = false"
       />
-      <div class="sender-list" role="listbox">
+      <div class="sender-list" :id="listId" role="listbox" aria-label="发送卡">
         <div
           class="select-option"
           :class="{ active: !value }"
-          role="option"
+          role="option" tabindex="-1"
           :aria-selected="!value"
           @click="select(null)"
         >
@@ -36,12 +37,14 @@
           :key="opt.value"
           class="select-option"
           :class="{ active: value === opt.value }"
-          role="option"
+          role="option" tabindex="-1"
           :aria-selected="value === opt.value"
           @click="select(opt)"
         >
           {{ opt.label }}
         </div>
+      </div>
+      <div class="sender-status" aria-live="polite">
         <p v-if="loading" class="sender-hint">搜索中...</p>
         <p v-else-if="error" class="sender-hint sender-error">{{ error }}</p>
         <p v-else-if="loaded && options.length === 0" class="sender-hint">
@@ -50,6 +53,7 @@
         <p v-if="hiddenUnavailable > 0" class="sender-hint">
           本页已隐藏 {{ hiddenUnavailable }} 个无卡/不可用号码
         </p>
+      </div>
         <button
           v-if="hasMore"
           type="button"
@@ -59,7 +63,6 @@
         >
           加载更多（第 {{ page }} / {{ pages }} 页，共 {{ total }} 个）
         </button>
-      </div>
     </div>
   </div>
 </template>
@@ -68,7 +71,7 @@
 // v5.1.1 发送卡选择器：服务端搜索（号码 API keyword + 分页，输入防抖
 // 300ms），不再一次取前 1000 个号码。available=false（无卡）不进
 // 发送候选；历史号码仍在号码列表保留展示并打不可用标记。
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 
 import { apiErrorText, fetchNumbersPage } from '../api/endpoints'
 import { isNumberAvailable } from '../utils/v511'
@@ -85,6 +88,8 @@ const emit = defineEmits(['update:value'])
 const PAGE_SIZE = 50
 const isOpen = ref(false)
 const rootRef = ref(null)
+const triggerRef = ref(null)
+const listId = useId()
 const searchRef = ref(null)
 const keyword = ref('')
 const options = ref([])
@@ -198,28 +203,83 @@ function loadMore() {
   fetchPage(page.value + 1, true)
 }
 
-async function toggle() {
-  isOpen.value = !isOpen.value
+function close(restore = false) {
+  if (!isOpen.value) return
+  isOpen.value = false
   resetChoices()
-  if (isOpen.value) {
-    fetchPage(1, false)
-    await nextTick()
-    if (searchRef.value) searchRef.value.focus()
+  if (restore) triggerRef.value?.focus()
+}
+
+async function toggle() {
+  if (props.disabled) return
+  if (isOpen.value) return close(true)
+  isOpen.value = true
+  resetChoices()
+  fetchPage(1, false)
+  await nextTick()
+  if (isOpen.value) searchRef.value?.focus()
+}
+
+function onKeydown(e) {
+  if (props.disabled || e.isComposing || e.keyCode === 229) return
+  if (!isOpen.value) {
+    if (e.target === triggerRef.value && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
+      e.preventDefault()
+      toggle()
+    }
+    return
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    close(true)
+    return
+  }
+  const choices = [...(rootRef.value?.querySelectorAll('[role="option"]') || [])]
+  const idx = choices.indexOf(e.target)
+  if (idx < 0 && e.target !== searchRef.value) return
+  switch (e.key) {
+    case 'ArrowDown':
+      e.preventDefault()
+      choices[Math.min(idx + 1, choices.length - 1)]?.focus()
+      break
+    case 'ArrowUp':
+      e.preventDefault()
+      if (idx === 0) searchRef.value?.focus()
+      else choices[idx < 0 ? choices.length - 1 : idx - 1]?.focus()
+      break
+    case 'Home':
+    case 'End':
+      if (idx < 0) break // keep native caret navigation in search
+      e.preventDefault()
+      choices[e.key === 'Home' ? 0 : choices.length - 1]?.focus()
+      break
+    case 'Enter':
+    case ' ':
+      if (idx < 0) break
+      e.preventDefault()
+      select(idx === 0 ? null : options.value[idx - 1])
+      break
   }
 }
+
+function onFocusout(e) {
+  if (e.relatedTarget && !rootRef.value?.contains(e.relatedTarget)) close()
+}
+
+watch(() => props.disabled, disabled => { if (disabled) close() })
+
 
 function select(opt) {
   if (props.disabled) return
   if (opt) rememberSenderLabel(opt.value, opt.label)
   emit('update:value', opt ? opt.value : '')
-  isOpen.value = false
-  resetChoices()
+  close(true)
 }
 
 function handleClickOutside(e) {
   if (isOpen.value && rootRef.value && !rootRef.value.contains(e.target)) {
-    isOpen.value = false
-    resetChoices()
+    close()
   }
 }
 
@@ -292,6 +352,7 @@ onBeforeUnmount(() => {
   color: var(--text-primary, #f1f5f9);
   border-radius: 6px;
 }
+.select-option:focus-visible { outline: 2px solid var(--primary, #3b82f6); outline-offset: -2px; }
 .select-option:hover {
   background: var(--bg-card-hover, #243050);
 }

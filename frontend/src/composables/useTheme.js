@@ -4,6 +4,7 @@ const STORAGE_KEY = 'theme-preference'
 const DARK_CLASS = 'dark-theme'
 
 const isDark = ref(true)
+let loaded = false
 
 function _storageGet() {
   try {
@@ -34,8 +35,10 @@ function applyTheme(dark) {
 
 // main.js 在 mount 前调用，避免浅色刷新先闪深色（原版无首帧处理）。
 export function loadTheme() {
+  if (loaded) return // route remounts must preserve the current in-memory selection
+  loaded = true
   const saved = _storageGet()
-  if (saved) {
+  if (saved === 'dark' || saved === 'light') {
     isDark.value = saved === 'dark'
   } else {
     isDark.value = window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -44,6 +47,7 @@ export function loadTheme() {
 }
 
 export function toggleTheme() {
+  loadTheme()
   isDark.value = !isDark.value
   applyTheme(isDark.value)
 }

@@ -87,6 +87,7 @@ pub const BATCH_DELETE_MAX: usize = 64;
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/scan/start", post(scan_start))
+        .route("/api/scan/active", get(scan_active))
         .route("/api/scan/status/{scan_id}", get(scan_status))
         .route("/api/scan/cancel/{scan_id}", post(scan_cancel))
         .route("/api/devices/groups", get(device_groups))
@@ -98,6 +99,10 @@ pub fn router() -> Router<Arc<AppState>> {
 }
 
 // ---------- 通用 helper（风格对齐 device_routes.rs） ----------
+
+fn db_err(_: rusqlite::Error) -> ApiError {
+    ApiError::internal("服务器内部错误")
+}
 
 fn json_ok(body: Value) -> Response {
     (StatusCode::OK, Json(body)).into_response()
@@ -1474,7 +1479,7 @@ async fn scan_start(
     let group = match opt_string(&body, "group")? {
         Some(g) => {
             let g = g.trim().to_string();
-            if g.chars().count() > 64 || has_control(&g) {
+            if g.chars().count() > 64 || has_control(&g) || g == "all" {
                 return Err(ApiError::bad_request("group 过长或含非法字符"));
             }
             if g.is_empty() {
@@ -1652,6 +1657,22 @@ async fn scan_status(
     let job =
         get_job(&state, scan_id.trim())?.ok_or_else(|| ApiError::not_found("扫描任务不存在"))?;
     Ok(json_ok(job_to_json(&job)))
+}
+
+/// Restore the single active scan after reload, including the saving phase.
+async fn scan_active(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
+    let conn = db_lock(&state)?;
+    ensure_scan_table(&conn).map_err(|_| ApiError::internal("服务器内部错误"))?;
+    cleanup_scan_jobs(&conn);
+    let job = conn
+        .query_row(
+            &format!("SELECT {JOB_COLS} FROM scan_jobs WHERE status IN ('running','saving') ORDER BY created_at DESC LIMIT 1"),
+            [],
+            row_to_job,
+        )
+        .optional()
+        .map_err(db_err)?;
+    Ok(json_ok(json!({"ok": true, "job": job.as_ref().map(job_to_json)})))
 }
 
 // The progress snapshot must be committed with the device row. If cleanup
@@ -1872,7 +1893,8 @@ async fn numbers(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<Resp
             |r| {
                 let slot_status = r.get::<_, String>(9)?;
                 let last_seen = r.get::<_, i64>(11)?;
-                let online = derived_status_with_window(
+                let ip: String = r.get(2)?;
+                let online = !ip.starts_with("__stale_") && derived_status_with_window(
                     last_seen,
                     now_ts(),
                     state.config.heartbeat_window_secs,
@@ -1916,15 +1938,25 @@ async fn numbers(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<Resp
 
 // ---------- alias / group / delete ----------
 
-fn get_device_ip_or_404(state: &AppState, id: i64) -> ApiResult<String> {
+// Bind metadata writes to the selected device, not a reusable numeric row id.
+async fn write_metadata(
+    state: &AppState,
+    id: i64,
+    expected: &str,
+    value: &str,
+    sql: &str,
+) -> ApiResult<String> {
+    let _guard = crate::db::device_write_lock(id).lock_owned().await;
     let conn = db_lock(state)?;
-    conn.query_row("SELECT ip FROM devices WHERE id=?1", params![id], |r| {
-        r.get::<_, String>(0)
-    })
-    .optional()
-    .map_err(|_| ApiError::internal("服务器内部错误"))?
-    // 原版 alias/group/delete 404 文案，保持对等
-    .ok_or_else(|| ApiError::not_found("Device not found"))
+    let updated = conn.query_row(sql, params![id, expected, value], |r| r.get(0))
+        .optional().map_err(db_err)?;
+    if let Some(ip) = updated { return Ok(ip); }
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)", [id], |r| r.get(0)).map_err(db_err)?;
+    if exists {
+        Err(ApiError::new(StatusCode::CONFLICT, "设备身份已变化，未更新，请刷新并重新选择"))
+    } else {
+        Err(ApiError::not_found("Device not found"))
+    }
 }
 
 /// POST /api/devices/{id}/alias {alias}（原版：strip 后 ≤24 字符，
@@ -1947,19 +1979,9 @@ async fn set_alias(
     if has_control(&alias) {
         return Err(ApiError::bad_request("alias 含非法字符"));
     }
-    let ip = get_device_ip_or_404(&state, id)?;
-    {
-        let conn = db_lock(&state)?;
-        let changed = conn
-            .execute(
-                "UPDATE devices SET alias=?2 WHERE id=?1",
-                params![id, alias],
-            )
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
-        if changed == 0 {
-            return Err(ApiError::not_found("Device not found"));
-        }
-    }
+    let expected = expected_instance(body.get("expected_instance_id").and_then(Value::as_str))?;
+    let ip = write_metadata(&state, id, expected, &alias,
+        "UPDATE devices SET alias=?3 WHERE id=?1 AND instance_id=?2 RETURNING ip").await?;
     audit(
         &state,
         "device_alias",
@@ -1995,16 +2017,12 @@ async fn set_group(
     } else {
         group_raw
     };
-    let ip = get_device_ip_or_404(&state, id)?;
-    {
-        let conn = db_lock(&state)?;
-        let changed = conn
-            .execute("UPDATE devices SET grp=?2 WHERE id=?1", params![id, group])
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
-        if changed == 0 {
-            return Err(ApiError::not_found("Device not found"));
-        }
+    if group == "all" {
+        return Err(ApiError::bad_request("all 为全部分组保留名称，请使用其他名称"));
     }
+    let expected = expected_instance(body.get("expected_instance_id").and_then(Value::as_str))?;
+    let ip = write_metadata(&state, id, expected, &group,
+        "UPDATE devices SET grp=?3 WHERE id=?1 AND instance_id=?2 RETURNING ip").await?;
     audit(
         &state,
         "device_group",

@@ -41,6 +41,7 @@
           </button>
         </div>
         <div class="setting-desc" aria-live="polite">
+          <p v-if="capacityWarning" class="probe-warning" role="status">{{ capacityWarning }}</p>
           <p v-if="attemptWarning">{{ attemptWarning }}<span v-if="lastRound"> 下方保留最近一轮完整统计。</span></p>
           <template v-if="lastRound">
             <p>{{ prettyTime(lastRound.finished_ts) }} 完成，耗时 {{ elapsed }}。</p>
@@ -62,7 +63,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { prettyTime } from '../utils/format'
 import { api, ensureOk, errText, unwrap } from '../api/client'
-import { asProbePolicy, probeChoice, probeLoad, PROBE_PRESET_MINUTES } from '../utils/probePolicy'
+import { asProbePolicy, probeChoice, probeLoad, probeRoundRisk, PROBE_PRESET_MINUTES } from '../utils/probePolicy'
 
 const endpoint = '/api/probe-policy'
 const policy = ref(null)
@@ -81,6 +82,14 @@ const attemptWarning = computed(() => {
   if (attempt.list_status === 'partial') return `${at} 未能读取完整设备列表，本轮只探测了部分设备。`
   if (attempt.storage_failed || attempt.task_failed) return `${at} 有设备状态未能保存或探活任务异常。`
   return ''
+})
+const capacityWarning = computed(() => {
+  const risk = probeRoundRisk(policy.value)
+  if (!risk) return ''
+  const duration = `最近完整探活轮次耗时约 ${Math.ceil(risk.duration / 60)} 分钟。`
+  const schedule = risk.overrun ? ' 已达到设定间隔；系统不会并行启动下一轮，而会在结束后等待设定间隔。' : ''
+  const caution = risk.mayAppearOffline ? ' 当设备在两轮中的刷新时刻不一致时，实际刷新间隔可能超过在线窗口。建议先排查超时设备或调整设备容量，不要盲目缩短探活间隔。' : ''
+  return duration + schedule + caution
 })
 const elapsed = computed(() => {
   const ms = lastRound.value?.duration_ms
@@ -177,7 +186,7 @@ onMounted(load)
 .probe-card { display: grid; min-width: 0; gap: 12px; }
 .probe-form { grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .probe-form .form-select, .probe-form .form-input { width: 100%; min-width: 0; }
-.probe-form .probe-warning { color: var(--text-secondary); font-weight: 500; }
+.probe-warning { color: var(--text-secondary); font-weight: 500; }
 .probe-card > .btn-cancel { justify-self: start; }
 .probe-summary { border-top: 1px solid var(--border); padding-top: 12px; }
 .probe-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }

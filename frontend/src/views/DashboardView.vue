@@ -158,6 +158,7 @@
       :upgrade-launched="otaUpgradeLaunched"
       @check="checkOta"
       @upgrade="upgradeOta"
+      @resolve="resolvePending"
       @close="closeOtaModal"
     />
 
@@ -278,7 +279,8 @@
     <!-- 增强转发（v1.2 C路）：预览绑定确认集后逐台下发 -->
     <EnhancedForwardModal
       v-if="showEnhancedForward"
-      :device-ids="selectedIds"
+      :device-ids="enhancedSelection.ids"
+      :expected-instances="enhancedSelection.instances"
       @close="showEnhancedForward = false"
     />
 
@@ -373,6 +375,7 @@ const {
   applySimBatch,
   showForwardModal,
   forwardTargetCount,
+  forwardSelectionSnapshot,
   forwardUrlInput,
   notifyUrlInput,
   forwardResults,
@@ -428,6 +431,7 @@ const {
   openOtaModal,
   closeOtaModal,
   checkOta,
+  resolvePending,
   upgradeOta
 } = useOta()
 const { showConfigModal, configBusy, openConfigModal } = useConfigBatch()
@@ -438,7 +442,9 @@ const batchSlot = ref(1)
 // 增强转发入口：从普通转发弹窗切换（同一批已选设备），
 // 普通转发=基础 forwardUrl/notifyUrl，增强=全 method 分支+预览绑定。
 const showEnhancedForward = ref(false)
+const enhancedSelection = ref({ ids: [], instances: {} })
 function openEnhancedForward() {
+  enhancedSelection.value = forwardSelectionSnapshot()
   closeForwardModal()
   showEnhancedForward.value = true
 }
@@ -473,6 +479,7 @@ const _unregisterSessionReset = registerSessionReset(() => {
   probeGeneration++
   probeTotal.value = 0
   showEnhancedForward.value = false
+  enhancedSelection.value = { ids: [], instances: {} }
   activeTab.value = 'devices'
   batchSlot.value = 1
 })
@@ -546,6 +553,7 @@ onMounted(async () => {
   // 不销毁会话、不踢登录，提示后仍尝试拉数据核对。
   const ok = await authStore.restore()
   if (ok) {
+    void scanStore.restore()
     const current = router.currentRoute.value
     const { deviceId, ...rest } = current.query
     // 告警定位使用数据库主键。列表筛选、重名和分页都不影响详情。

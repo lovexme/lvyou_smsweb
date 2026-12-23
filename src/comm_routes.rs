@@ -133,6 +133,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/devices/batch/sim", post(sim_batch))
         .route("/api/devices/batch/ota/check", post(ota_check))
         .route("/api/devices/batch/ota/upgrade", post(ota_upgrade))
+        .route("/api/devices/batch/ota/resolve", post(ota_resolve))
         // 字面量 batch 路由在上，{id} 参数路由在后（原版同序防吞 batch）
         .route("/api/devices/{id}/sim", post(sim_one))
 }
@@ -334,6 +335,12 @@ fn ensure_tables(state: &AppState) -> Result<(), String> {
              expires_ts INTEGER NOT NULL,
              identities_json TEXT NOT NULL DEFAULT ''
          );
+         CREATE TABLE IF NOT EXISTS comm_ota_pending (
+             instance_id TEXT PRIMARY KEY,
+             device_id INTEGER NOT NULL,
+             candidate TEXT NOT NULL,
+             created_ts INTEGER NOT NULL
+         );
          CREATE INDEX IF NOT EXISTS idx_comm_sms_fingerprint
              ON comm_sms_requests(fingerprint, status);",
     )
@@ -364,6 +371,20 @@ fn ensure_tables(state: &AppState) -> Result<(), String> {
             Err(e) if e.to_string().contains("duplicate column") => {}
             Err(e) => return Err(e.to_string()),
         }
+    }
+    // Persist the bound request fingerprint with the ledger, beyond cache retention.
+    let has_binding = {
+        let mut stmt = conn.prepare("PRAGMA table_info(sms_sent)").map_err(|e|e.to_string())?;
+        let cols = stmt.query_map([], |r|r.get::<_,String>(1)).map_err(|e|e.to_string())?;
+        let mut found = false;
+        for col in cols {
+            if col.map_err(|e|e.to_string())? == "request_fingerprint" { found = true; }
+        }
+        found
+    };
+    if !has_binding {
+        conn.execute("ALTER TABLE sms_sent ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''", [])
+            .map_err(|e|e.to_string())?;
     }
     Ok(())
 }
@@ -945,7 +966,7 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
     // 仍在 claim 的 DB 锁内；查询失败不能当作「没有历史记录」。
     if let Some(key) = claim.key.strip_prefix("cid:") {
         let row = conn.query_row(
-            "SELECT device_id,slot,phone,content,status,created_ts FROM sms_sent WHERE request_key=?1",
+            "SELECT device_id,slot,phone,content,status,created_ts,request_fingerprint FROM sms_sent WHERE request_key=?1",
             [key],
             |r| {
                 Ok((
@@ -955,12 +976,14 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             },
         );
         match row {
-            Ok((id, slot, phone, content, status, created)) => {
-                if sha256_hex(&format!("{id}|{slot}|{phone}|{content}")) != claim.fingerprint {
+            Ok((id, slot, phone, content, status, created, binding)) => {
+                let recorded = if binding.is_empty() { sha256_hex(&format!("{id}|{slot}|{phone}|{content}")) } else { binding };
+                if recorded != claim.fingerprint {
                     return Ok(ClaimOutcome::Conflict);
                 }
                 let status = ledger_status(&status, created, now.saturating_sub(lease));
@@ -1117,12 +1140,13 @@ fn sms_sent_insert_dispatched(
     slot: i64,
     phone: &str,
     content: &str,
+    fingerprint: &str,
 ) -> bool {
     matches!(db_exec(
         state,
-        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts,instance_id,dev_id_text)
-         VALUES(?1,?2,?3,?4,?5,'dispatched','已下发设备，等待受理确认',?6,?6,?7,?8)",
-        &[&request_key,&dev.id,&slot,&phone,&content,&now_ts(),&dev.instance_id,&dev.dev_id],
+        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts,instance_id,dev_id_text,request_fingerprint)
+         VALUES(?1,?2,?3,?4,?5,'dispatched','已下发设备，等待受理确认',?6,?6,?7,?8,?9)",
+        &[&request_key,&dev.id,&slot,&phone,&content,&now_ts(),&dev.instance_id,&dev.dev_id,&fingerprint],
     ), Ok(1))
 }
 
@@ -1275,7 +1299,12 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
     };
     ensure_tables(&state).map_err(|_| ApiError::internal("服务器内部错误"))?;
     // 指纹只存哈希，不落号码/内容原文
-    let fingerprint = sha256_hex(&format!("{device_id}|{slot}|{phone}|{content}"));
+    let fingerprint = if body.get("expected_instance_id").is_some() || body.get("expected_number").is_some() {
+        sha256_hex(&json!(["sender-v2", device_id, slot, phone, content,
+            body.get("expected_instance_id"), body.get("expected_number")]).to_string())
+    } else {
+        sha256_hex(&format!("{device_id}|{slot}|{phone}|{content}"))
+    };
     let claim = match &client_request_id {
         Some(id) => SmsClaim {
             key: format!("cid:{id}"),
@@ -1299,8 +1328,8 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
         // or writing to the ledger; a later receipt can still settle it.
         let cutoff = now_ts().saturating_sub(sms_pending_lease_secs(&state));
         let status = match conn.query_row(
-            "SELECT status, created_ts FROM sms_sent WHERE request_key=?1 AND device_id=?2 AND slot=?3 AND phone=?4 AND content=?5",
-            rusqlite::params![key, device_id, slot, phone, content],
+            "SELECT status, created_ts FROM sms_sent WHERE request_key=?1 AND device_id=?2 AND slot=?3 AND phone=?4 AND content=?5 AND (request_fingerprint=?6 OR (request_fingerprint='' AND ?7))",
+            rusqlite::params![key, device_id, slot, phone, content, claim.fingerprint, body.get("expected_instance_id").is_none() && body.get("expected_number").is_none()],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
         ) {
             Ok((s, created)) => ledger_status(&s, created, cutoff).to_string(),
@@ -1407,7 +1436,7 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
     // v1.2 B 路：真正下发前落发送记录（dispatched）。限流/设备不存在
     // 等未下发拒绝不建行；幂等重放已在上方回放、不重复建行。
     let sent_request_key = sms_sent_request_key(&client_request_id, &claim.fingerprint);
-    if !sms_sent_insert_dispatched(&state, &sent_request_key, &dev, slot, &phone, &content) {
+    if !sms_sent_insert_dispatched(&state, &sent_request_key, &dev, slot, &phone, &content, &claim.fingerprint) {
         sms_release(&state, &claim);
         audit(
             &state,
@@ -1453,6 +1482,13 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
                 "设备返回异常，无法确认发送结果".to_string(),
             ),
         },
+        Ok((status, _)) if (500..600).contains(&status) => (
+            502,
+            json!({"ok": false, "detail": format!("设备返回服务错误 (HTTP {status})，发送结果未确认"),
+                   "request_key": sent_request_key, "status": "unknown"}),
+            "unknown",
+            format!("设备返回服务错误 (HTTP {status})，发送结果未确认"),
+        ),
         Ok((status, _)) => (
             502,
             json!({"ok": false, "detail": format!("设备通信失败 (HTTP {status})"),
@@ -1710,7 +1746,7 @@ async fn tel_dial(
 
 fn parse_wifi_fields(body: &Value) -> ApiResult<(String, String)> {
     let ssid = match body.get("ssid") {
-        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::String(s)) => s.clone(),
         _ => return Err(ApiError::bad_request("ssid required")),
     };
     if ssid.is_empty() || ssid.len() > 32 || ssid.chars().any(|c| c.is_control()) {
@@ -1750,6 +1786,7 @@ async fn wifi_preview(
     ensure_tables(&state).map_err(|_| ApiError::internal("服务器内部错误"))?;
 
     let slots = resolve_slots(&state, &ids)?;
+    verify_batch_instances(&slots, &body)?;
     // v5.1.1（01）：预览保存每台身份（instance_id+dev_id/mac），执行前整批核对。
     let identities: Vec<DeviceIdentity> = slots
         .iter()
@@ -1906,8 +1943,15 @@ async fn wifi_apply_one(
             digest_req(&state, &dev, "GET", &uri, None, ctrl_timeout(&state)).await?;
         check_write_response(status, &text)?;
         let _ = state.db.touch_instance(&dev, now_ts(), "probe");
-        // 写后回读：askwfstore 列表须含目标 ssid（大小写不敏感，
-        // 设备可能小写化 ssid，mock 同此形态，待真机校准）
+        // 仅明确正面应答可认定设备受理；列表只证明 SSID 存在，
+        // 尤其同名网络已存在时，不能证明密码已经更新。
+        let acknowledged = parse_json_body(&text).is_some_and(|v| {
+            v.get("success") == Some(&Value::Bool(true))
+                || v.get("code").and_then(Value::as_i64) == Some(0)
+        });
+        if !acknowledged {
+            return Err(CtrlError::UnknownOutcome("WiFi 下发应答未明确受理；密码是否更新未确认".into()));
+        }
         let outcome = state
             .ctrl
             .call(&dev.to_target(), "askwfstore", &[])
@@ -1919,9 +1963,9 @@ async fn wifi_apply_one(
                 ))
             })?;
         // v5.2.1（P1-6 同口径）：askwfstore 形态不明不报 verified；
-        // 形态正常且含目标 SSID（大小写不敏感）才算回读确认。
+        // 形态正常且含精确目标 SSID 才算存在回读确认。
         match wifi_store_ssids(&outcome.value) {
-            Some(ssids) if ssids.iter().any(|s| s.eq_ignore_ascii_case(&ssid)) => Ok(()),
+            Some(ssids) if ssids.iter().any(|s| s == &ssid) => Ok(()),
             Some(_) => Err(CtrlError::UnknownOutcome(
                 "WiFi 下发后回读未发现目标 SSID，结果未确认".into(),
             )),
@@ -1938,10 +1982,11 @@ async fn wifi_apply_one(
                 "wifi_batch",
                 Some(dev.id),
                 &client_ip,
-                &format!("ssid={ssid} ok verified"),
+                &format!("ssid={ssid} accepted, SSID present; credential unverified"),
             );
-            json!({"id": dev.id, "ip": dev.ip, "ok": true, "verified": true,
-                   "status": "verified", "ssid": ssid})
+            json!({"id": dev.id, "ip": dev.ip, "ok": true, "verified": false,
+                   "ssid_present": true, "status": "accepted", "ssid": ssid,
+                   "detail": "设备已受理，回读存在该 SSID；密码是否生效未验证"})
         }
         Err(e) => {
             let detail = ctrl_error_detail(&e);
@@ -2434,6 +2479,25 @@ async fn ota_check_device(
     })
 }
 
+// A version-confirmed result is the only read-side evidence for clearing a pending OTA.
+fn ota_pending_candidate(state: &AppState, dev: &DeviceRecord, current: &str) -> Result<Option<(String,i64)>, String> {
+    let conn = state.db.lock_conn();
+    conn.execute("DELETE FROM comm_ota_pending WHERE instance_id=?1 AND candidate=?2",
+        rusqlite::params![dev.instance_id, current]).map_err(|e| e.to_string())?;
+    match conn.query_row("SELECT candidate,created_ts FROM comm_ota_pending WHERE instance_id=?1",
+        [&dev.instance_id], |r| Ok((r.get::<_, String>(0)?,r.get::<_,i64>(1)?))) {
+        Ok(candidate) => Ok(Some(candidate)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn ota_clear_claim(state: &AppState, dev: &DeviceRecord, candidate: &str) -> bool {
+    matches!(db_exec(state,
+        "DELETE FROM comm_ota_pending WHERE instance_id=?1 AND candidate=?2",
+        &[&dev.instance_id, &candidate]), Ok(1))
+}
+
 fn ota_rate_gate(state: &AppState, client_ip: &str) -> ApiResult<()> {
     let key = if client_ip.is_empty() {
         "ota:unknown".to_string()
@@ -2459,7 +2523,9 @@ async fn ota_check(
     let body = parse_body(&body)?;
     let ids = parse_batch_ids(&body)?;
     ota_rate_gate(&state, &ip)?;
+    ensure_tables(&state).map_err(|_| ApiError::internal("无法读取升级状态"))?;
     let slots = resolve_slots(&state, &ids)?;
+    verify_batch_instances(&slots, &body)?;
     for slot in &slots {
         if let Slot::Missing(id) = slot {
             audit(&state, "ota_check", Some(*id), &ip, "failed: 设备不存在");
@@ -2479,8 +2545,22 @@ async fn ota_check(
             let state = state2.clone();
             let ip = ip.clone();
             async move {
+                let _guard = crate::db::device_write_lock(dev.id).lock_owned().await;
                 match ota_check_device(&state, &dev, ctrl_timeout(&state)).await {
                     Ok(info) => {
+                        match ota_pending_candidate(&state, &dev, &info.current) {
+                            Ok(Some((candidate,claim_ts))) => return json!({
+                                "id": dev.id, "ip": dev.ip, "instance_id": dev.instance_id,
+                                "ok":false, "hasUpdate":false, "status":"pending", "pending":true,
+                                "currentVer":info.current, "newVer":candidate, "pending_claim":claim_ts.to_string(),
+                                "error":"此前升级结果尚未确认，已阻止重复升级；请核实设备版本",
+                                "check_status":"ok","upgrade_status":"unknown","readback_status":"pending",
+                                "upgrade_triggered":false,"upgrade_may_have_triggered":true
+                            }),
+                            Err(_) => return json!({"id":dev.id,"ip":dev.ip,"ok":false,"status":"error",
+                                "error":"无法读取升级状态，请检查数据库"}),
+                            Ok(None) => {}
+                        }
                         audit(
                             &state,
                             "ota_check",
@@ -2582,6 +2662,18 @@ async fn ota_upgrade_one(
             );
         }
     };
+    match ota_pending_candidate(&state, &dev, &info.current) {
+        Ok(Some((candidate,_))) => return finish(
+            json!({"ok":false,"status":"pending","pending":true,"currentVer":info.current,
+                "newVer":candidate,"error":"此前升级结果尚未确认，已阻止重复下发",
+                "check_status":"ok","upgrade_status":"unknown","readback_status":"pending",
+                "upgrade_triggered":false,"upgrade_may_have_triggered":true}),
+            "previous upgrade unresolved; duplicate blocked".into()),
+        Err(_) => return finish(
+            json!({"ok":false,"status":"error","pending":false,"error":"无法读取升级状态，未触发升级"}),
+            "upgrade ledger read failed".into()),
+        Ok(None) => {}
+    }
     if expected.as_ref().is_some_and(|v| v != &info.new) {
         return finish(
             json!({"ok": false, "status": "error", "pending": false,
@@ -2604,7 +2696,17 @@ async fn ota_upgrade_one(
             format!("latest current={}", info.current),
         );
     }
-    match digest_req(
+    // Nanosecond timestamp distinguishes successive claims for the same candidate.
+    // Serialize as text on JSON interfaces to avoid JS integer rounding.
+    let claim_ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .ok().and_then(|d| i64::try_from(d.as_nanos()).ok()).unwrap_or(0);
+    if claim_ts == 0 || !matches!(db_exec(&state,
+        "INSERT INTO comm_ota_pending(instance_id,device_id,candidate,created_ts) VALUES(?1,?2,?3,?4)",
+        &[&dev.instance_id,&dev.id,&info.new,&claim_ts]), Ok(1)) {
+        return finish(json!({"ok":false,"status":"error","pending":false,
+            "error":"无法保存升级占位，未触发升级"}), "upgrade ledger claim failed".into());
+    }
+    let trigger_ack = match digest_req(
         &state,
         &dev,
         "GET",
@@ -2614,7 +2716,7 @@ async fn ota_upgrade_one(
     )
     .await
     {
-        Ok((status, _)) if (500..600).contains(&status) => {
+        Ok((status, _)) if status != 200 && !matches!(status, 401 | 403 | 404) => {
             return finish(
                 json!({"ok":false, "status":"unknown", "pending":true,
                     "currentVer":info.current, "newVer":info.new,
@@ -2628,6 +2730,10 @@ async fn ota_upgrade_one(
         Ok((status, text)) => {
             if let Err(e) = check_write_response(status, &text) {
                 let detail = ctrl_error_detail(&e);
+                if !ota_clear_claim(&state, &dev, &info.new) {
+                    return finish(json!({"ok":false,"status":"pending","pending":true,
+                        "error":"升级拒绝但无法清除占位，请检查数据库"}), "upgrade ledger cleanup failed".into());
+                }
                 return finish(
                     json!({
                         "ok": false, "status": "error", "pending": false,
@@ -2642,8 +2748,12 @@ async fn ota_upgrade_one(
                     ),
                 );
             }
+            parse_json_body(&text).is_some_and(|v| {
+                v.get("success") == Some(&Value::Bool(true))
+                    || v.get("code").and_then(Value::as_i64) == Some(0)
+            })
         }
-        Err(e @ (CtrlError::Timeout | CtrlError::Connect(_) | CtrlError::UnknownOutcome(_))) => {
+        Err(e @ (CtrlError::Timeout | CtrlError::Connect(_) | CtrlError::UnknownOutcome(_) | CtrlError::Malformed(_))) => {
             let detail = ctrl_error_detail(&e);
             return finish(
                 json!({
@@ -2662,6 +2772,10 @@ async fn ota_upgrade_one(
         }
         Err(e) => {
             let detail = ctrl_error_detail(&e);
+            if !ota_clear_claim(&state, &dev, &info.new) {
+                return finish(json!({"ok":false,"status":"pending","pending":true,
+                    "error":"无法清除升级占位，请检查数据库"}), "upgrade ledger cleanup failed".into());
+            }
             return finish(
                 json!({
                     "ok": false, "status": "error", "pending": false,
@@ -2676,7 +2790,7 @@ async fn ota_upgrade_one(
                 ),
             );
         }
-    }
+    };
     // 升级后版本回读：短超时轮询 3 次（设备重启窗口内不可达属正常）
     let poll_timeout = ctrl_timeout(&state).min(Duration::from_secs(2));
     let mut last_current = info.current.clone();
@@ -2687,6 +2801,11 @@ async fn ota_upgrade_one(
         if let Ok(after) = ota_check_device(&state, &dev, poll_timeout).await {
             last_current = after.current.clone();
             if after.current == info.new {
+                if !ota_clear_claim(&state, &dev, &info.new) {
+                    return finish(json!({"ok":false,"status":"pending","pending":true,
+                        "currentVer":after.current,"newVer": info.new,
+                        "error":"版本已确认但升级状态保存失败，请重新检查"}), "upgrade ledger cleanup failed".into());
+                }
                 return finish(
                     json!({
                         "ok": true, "status": "upgraded", "pending": false,
@@ -2702,18 +2821,61 @@ async fn ota_upgrade_one(
     }
     finish(
         json!({
-            "ok": false, "status": "pending", "pending": true,
+            "ok": false, "status": if trigger_ack { "pending" } else { "unknown" }, "pending": true,
             "verified": false,
             "currentVer": last_current, "newVer": info.new,
-            "error": "升级已触发但版本回读未确认，设备可能仍在重启，请稍后重新检查版本",
-            "check_status": "ok", "upgrade_status": "triggered",
-            "readback_status": "pending", "upgrade_triggered": true
+            "error": if trigger_ack { "设备明确受理但版本回读未确认，请稍后重新检查版本" }
+                else { "设备应答未明确受理且版本回读未确认，勿重复升级" },
+            "check_status": "ok", "upgrade_status": if trigger_ack { "triggered" } else { "unknown" },
+            "readback_status": "pending", "upgrade_triggered": trigger_ack,
+            "upgrade_may_have_triggered": !trigger_ack
         }),
         format!(
             "upgrade pending current={} new={} last_read={}",
             info.current, info.new, last_current
         ),
     )
+}
+
+/// Clear only an explicitly inspected, still-current unresolved claim after
+/// the operator confirms independently that the device is no longer upgrading.
+/// Never dispatch a firmware command here; a new check+confirmation is required.
+async fn ota_resolve(
+    State(state): State<Arc<AppState>>,
+    addr: ClientIp,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let body = parse_body(&body)?;
+    require_confirm(&body)?;
+    let id = parse_device_id(&body)?;
+    let expected_instance = body.get("expected_instance_id").and_then(Value::as_str)
+        .filter(|s| !s.is_empty()).ok_or_else(|| ApiError::bad_request("缺少设备身份"))?;
+    let candidate = body.get("expected_candidate").and_then(Value::as_str)
+        .filter(|s| !s.is_empty()).ok_or_else(|| ApiError::bad_request("缺少待确认版本"))?;
+    let current = body.get("expected_current").and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != candidate).ok_or_else(|| ApiError::bad_request("缺少当前版本"))?;
+    let claim_ts = body.get("pending_claim").and_then(Value::as_str)
+        .and_then(|s| s.parse::<i64>().ok()).filter(|n| *n > 0)
+        .ok_or_else(|| ApiError::bad_request("缺少升级占位标识"))?;
+    ota_rate_gate(&state, &addr.0)?;
+    ensure_tables(&state).map_err(|_|ApiError::internal("无法读取升级状态"))?;
+    let _guard = crate::db::device_write_lock(id).lock_owned().await;
+    let dev = get_device_or_404(&state, id, "设备不存在")?;
+    if dev.instance_id != expected_instance {
+        return Err(ApiError::new(StatusCode::CONFLICT,"设备身份已变化，请重新检查"));
+    }
+    let info = ota_check_device(&state, &dev, ctrl_timeout(&state)).await
+        .map_err(|_| ApiError::new(StatusCode::CONFLICT,"无法确认设备当前版本，未清除升级占位"))?;
+    if info.current != current {
+        return Err(ApiError::new(StatusCode::CONFLICT,"当前版本已变化，请重新检查"));
+    }
+    if !matches!(db_exec(&state,
+        "DELETE FROM comm_ota_pending WHERE instance_id=?1 AND candidate=?2 AND created_ts=?3",
+        &[&dev.instance_id,&candidate,&claim_ts]), Ok(1)) {
+        return Err(ApiError::new(StatusCode::CONFLICT,"升级占位已变化或保存失败，请重新检查"));
+    }
+    audit(&state,"ota_resolve",Some(id),&addr.0,&format!("operator confirmed unresolved upgrade; current={current} candidate={candidate}; no firmware command"));
+    Ok(json_ok(json!({"ok":true,"status":"resolved","deviceId":id})))
 }
 
 /// POST /api/devices/batch/ota/upgrade {device_ids, confirm:true}
@@ -2752,6 +2914,7 @@ async fn ota_upgrade(
         }
     }
     ota_rate_gate(&state, &ip)?;
+    ensure_tables(&state).map_err(|_| ApiError::internal("无法读取升级状态"))?;
     let slots = resolve_slots(&state, &ids)?;
     verify_batch_instances(&slots, &body)?;
     for slot in &slots {

@@ -9,8 +9,8 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
-import { errText, ensureOk } from '../api/client'
-import { checkAuth, clearStoredAuth } from '../api/auth'
+import { errText, requireOk, unwrap, advanceSessionGeneration, setCsrfCookieName } from '../api/client'
+import { checkAuth, clearStoredAuth, hasPendingLogout, setPendingLogout } from '../api/auth'
 import { loginApi, logoutApi } from '../api/endpoints'
 import { useDevicesStore } from './devices'
 import { useDialogStore } from './dialog'
@@ -26,6 +26,7 @@ export const useAuthStore = defineStore('auth', () => {
   const status = ref('unknown')
   const authed = computed(() => status.value === 'authed')
   const username = ref('')
+  const logoutPending = ref(hasPendingLogout())
   const loading = ref(false)
   let restorePromise = null
   let endingSession = false
@@ -61,6 +62,7 @@ export const useAuthStore = defineStore('auth', () => {
   // 已失效状态，不会重复触发。返回是否发生了状态迁移。
   function _becomeGuest() {
     authSeq++
+    advanceSessionGeneration()
     restorePromise = null
     const wasGuest = status.value === 'guest'
     status.value = 'guest'
@@ -100,31 +102,41 @@ export const useAuthStore = defineStore('auth', () => {
       notice.set('请输入密码', 'err')
       return false
     }
+    if (endingSession || loading.value) return false
+    // Invalidate old requests at login start, not just at login completion.
+    const seq = ++authSeq
+    advanceSessionGeneration()
+    restorePromise = null
     loading.value = true
     notice.clear()
     try {
-      const data = ensureOk(await loginApi(password), '登录失败')
+      requireOk(await loginApi(password), '登录结果未确认')
+      if (seq !== authSeq) return false
+      // Confirm the browser actually received a usable session cookie.
+      const result = await checkAuth()
+      if (seq !== authSeq) return false
+      if (!result.ok) throw new Error('登录会话未确认，请检查浏览器 Cookie 和代理配置')
       authSeq++
+      advanceSessionGeneration()
       restorePromise = null
-      // P1-14 双保险：进入新会话前再清一遍旧会话残留（正常路径
-      // 已在 _becomeGuest 清过），重登不见上一账号明文/缓存。
       _clearSessionData()
+      setCsrfCookieName(result.csrfCookieName)
       status.value = 'authed'
-      username.value = (data && data.username) || ''
+      username.value = result.username
+      setPendingLogout(false)
+      logoutPending.value = false
       notice.set('登录成功', 'ok')
       return true
     } catch (e) {
-      authSeq++
-      restorePromise = null
-      status.value = 'guest'
-      clearStoredAuth()
+      if (seq !== authSeq) return false
+      _becomeGuest()
       const code = e && e.response && e.response.status
       if (code === 429) {
         notice.set(errText(e, '登录尝试过于频繁，请稍后再试'), 'err')
       } else if (code === 401) {
         notice.set(errText(e, '密码错误'), 'err')
       } else {
-        notice.set(errText(e, '连接失败，请检查服务是否运行'), 'err')
+        notice.set(errText(e, '登录会话未确认，请检查服务及浏览器 Cookie'), 'err')
       }
       return false
     } finally {
@@ -132,20 +144,34 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  async function logout(showMsg = false) {
+  async function logout(showMsg = false, retry = false) {
+    if (endingSession || loading.value) return false
     const notice = useNoticeStore()
-    // F1：先同步置 guest + 清数据，再发 logout 请求；请求本身即使
-    // 401 也被拦截器排除，不可能递归。
+    // Persist before the request; a tab closed mid-request is unconfirmed too.
+    setPendingLogout(true)
+    logoutPending.value = true
+    endingSession = true
     _becomeGuest()
+    // Keep csrfCookieName untouched until logout uses it.
     try {
-      await logoutApi()
+      if (retry) {
+        // Reload lost the negotiated cookie name. Probe without restoring UI
+        // state, then use the currently authenticated session just to revoke it.
+        const result = await checkAuth()
+        if (result.ok) setCsrfCookieName(result.csrfCookieName)
+        else if (!result.unauthorized) throw new Error('退出结果未确认')
+      }
+      requireOk(unwrap(await logoutApi()), '退出结果未确认')
+      setPendingLogout(false)
+      logoutPending.value = false
+      if (showMsg) notice.set('已退出登录', 'info')
+      else notice.clear()
+      return true
     } catch {
-      // 会话可能已过期，本地状态已清，忽略
-    }
-    if (showMsg) {
-      notice.set('已退出登录', 'info')
-    } else {
-      notice.clear()
+      notice.set('已退出本地界面，但服务器会话未确认注销，请重试注销。', 'warn')
+      return false
+    } finally {
+      endingSession = false
     }
   }
 
@@ -154,6 +180,12 @@ export const useAuthStore = defineStore('auth', () => {
   // 网络错误：保持 unknown（原 authed 不降级），返回当前是否 authed，
   // 绝不 logout 销毁会话（删原版 health 失败即 logout）。
   function restore(force = false) {
+    if (endingSession || loading.value) return Promise.resolve(false)
+    if (hasPendingLogout()) {
+      logoutPending.value = true
+      if (status.value !== 'guest') _becomeGuest()
+      return Promise.resolve(false)
+    }
     if (restorePromise) return restorePromise
     if (!force && status.value === 'authed') return Promise.resolve(true)
     if (!force && status.value === 'guest') return Promise.resolve(false)
@@ -164,6 +196,8 @@ export const useAuthStore = defineStore('auth', () => {
       if (seq !== authSeq) return status.value === 'authed'
       if (r.ok) {
         authSeq++
+        if (status.value !== 'authed') advanceSessionGeneration()
+        setCsrfCookieName(r.csrfCookieName)
         status.value = 'authed'
         username.value = r.username || username.value
         return true
@@ -187,6 +221,7 @@ export const useAuthStore = defineStore('auth', () => {
     authed,
     username,
     loading,
+    logoutPending,
     login,
     logout,
     restore,

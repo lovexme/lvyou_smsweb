@@ -1,6 +1,6 @@
 <template>
   <div v-if="confirmState" class="modal-overlay" @click.self="cancel">
-    <div class="modal modal-sm" role="alertdialog" aria-modal="true" :aria-label="confirmState.title">
+    <div ref="dialogRef" class="modal modal-sm" role="alertdialog" tabindex="-1" aria-modal="true" :aria-label="confirmState.title">
       <div class="modal-header">
         <h3>{{ confirmState.title }}</h3>
         <button type="button" class="modal-close" aria-label="关闭" @click="cancel">×</button>
@@ -11,7 +11,7 @@
       <div class="modal-footer">
         <button ref="cancelBtnRef" type="button" class="btn-cancel" @click="cancel">{{ confirmState.cancelText }}</button>
         <button
-          ref="confirmBtnRef"
+          ref="confirmBtnRef" type="button"
           :class="confirmState.danger ? 'btn-confirm danger-btn' : 'btn-confirm'"
           @click="confirm"
         >{{ confirmState.confirmText }}</button>
@@ -28,20 +28,32 @@ import { useDialogStore } from '../stores/dialog'
 
 const dialogStore = useDialogStore()
 const { confirmState } = storeToRefs(dialogStore)
+const dialogRef = ref(null)
 const confirmBtnRef = ref(null)
 const cancelBtnRef = ref(null)
+let previousFocus = null
 
-watch(confirmState, next => {
+watch(confirmState, (next, previous) => {
   if (next) {
-    // FIX(P2#6): focus the primary button when the dialog opens so
-    // Enter accepts and Esc / overlay click cancels -- closest we can
-    // get to native confirm() ergonomics without a focus trap library.
-    // danger 确认焦点给「取消」：Enter 默认不触发破坏性动作，
-    // 与普通确认（焦点给主按钮）区分。
-    const target = next.danger ? cancelBtnRef.value : confirmBtnRef.value
-    nextTick(() => target && target.focus())
+    if (!previous) previousFocus = document.activeElement
+    nextTick(() => {
+      // v-if renders the new buttons after the watch callback. Don't
+      // capture a null ref (or focus a replaced dialog) before that render.
+      if (confirmState.value !== next) return
+      const target = next.danger ? cancelBtnRef.value : confirmBtnRef.value
+      ;(target || dialogRef.value)?.focus()
+    })
+  } else {
+    const target = previousFocus
+    previousFocus = null
+    nextTick(() => {
+      // An action can open a prompt or navigate to another view. Never
+      // steal focus from that prompt/view or a detached opener.
+      if (!dialogStore.isDialogOpen && target?.isConnected &&
+          document.activeElement === document.body) target.focus()
+    })
   }
-})
+}, { immediate: true })
 
 function confirm() {
   dialogStore._resolveConfirm(true)
@@ -62,7 +74,19 @@ function onKeydown(e) {
   if (!confirmState.value) return
   if (e.key === 'Escape') {
     e.preventDefault()
+    e.stopPropagation()
     cancel()
+    return
+  }
+  if (e.key !== 'Tab' || !dialogRef.value) return
+  const buttons = [...dialogRef.value.querySelectorAll('button:not([disabled])')]
+  const focused = buttons.indexOf(document.activeElement)
+  if (!buttons.length) {
+    e.preventDefault()
+    dialogRef.value.focus()
+  } else if (focused === -1 || (e.shiftKey ? focused === 0 : focused === buttons.length - 1)) {
+    e.preventDefault()
+    buttons[e.shiftKey ? buttons.length - 1 : 0].focus()
   }
 }
 

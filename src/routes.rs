@@ -74,18 +74,21 @@ fn append_cookie(resp: &mut Response, cookie: String) {
 }
 
 fn clear_auth_cookies(state: &AppState, resp: &mut Response) {
-    append_cookie(resp, auth::clear_cookie(&state.config.auth_cookie_name));
-    append_cookie(resp, auth::clear_cookie(&state.config.csrf_cookie_name));
+    let cfg = &state.config;
+    // Prefix-restricted cookies (__Host-/__Secure-/__Http-) also require
+    // their original security attributes on the expiry Set-Cookie.
+    append_cookie(resp, auth::auth_cookie(&cfg.auth_cookie_name, "", 0,
+        cfg.cookie_secure, &cfg.cookie_samesite));
+    append_cookie(resp, auth::csrf_cookie(&cfg.csrf_cookie_name, "", 0,
+        cfg.cookie_secure, &cfg.cookie_samesite));
 }
 
 /// 包括框架拒绝的请求在内，设置与会话接口不允许代理或浏览器缓存。
 pub(crate) async fn no_store(req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    let sensitive = path.starts_with("/api/setup/")
-        || matches!(
-            path,
-            "/api/deployment" | "/api/login" | "/api/logout" | "/api/me" | "/api/change-password"
-        );
+    // API responses may contain device credentials, phone numbers and messages.
+    // Static hashed assets retain their existing cache policy.
+    let sensitive = path.starts_with("/api/");
     let mut resp = next.run(req).await;
     if sensitive {
         resp.headers_mut()
@@ -387,6 +390,7 @@ pub(crate) fn session_response(
         "ok": true,
         "username": username,
         "expiresIn": state.config.token_ttl_seconds,
+        "csrf_cookie_name": &state.config.csrf_cookie_name,
     }));
     let cfg = &state.config;
     append_cookie(
@@ -432,6 +436,7 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
         "ok": true,
         "username": username,
         "expiresIn": (exp - now_ts()).max(0),
+        "csrf_cookie_name": &state.config.csrf_cookie_name,
     })))
 }
 
@@ -475,7 +480,9 @@ pub async fn logout(
                 // 会话不存在：保持原逻辑，允许清 cookie
             }
         }
-        let _ = state.db.delete_session(&token_hash);
+        // Do not confirm revocation if the durable delete failed.
+        state.db.delete_session(&token_hash)
+            .map_err(|_| ApiError::internal("服务器内部错误"))?;
     }
     let client_ip = ctx.map(|Extension(c)| c.client_ip).unwrap_or_default();
     platform::record_audit_as(&state, &audit_user, "logout", None, &client_ip, "result=ok");

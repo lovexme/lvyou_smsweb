@@ -5,6 +5,20 @@
 - 两种请求共享单管理员失败限流（每 IP 5/60 秒，管理员 10/600 秒），既有口令哈希、会话/CSRF、数据保留不变；改密将哈希、CSRF 密钥和所有会话撤销合并为单一事务，与并发登录互斥。
 - `/api/me`、登录成功响应、首设 inspect/complete 的 `username` 兼容字段仍保留；新网页不再展示或要求该字段输入。以下历史章节的原版登录描述以本节为准。
 
+# 5.8.0 主支审查修复（版本号不变）
+
+本节覆盖以下历史行为说明。保持既有密码、SQLite 数据和默认免码首设规则。
+
+- 登录、首设成功及 `GET /api/me` 返回实际 `csrf_cookie_name`（非密钥），前端按实际名称读取 CSRF Cookie。认证和 CSRF Cookie 名必须为不同且合法的 HTTP token。会话未确认注销时不显示成功、不自动恢复旧会话；API 响应禁止缓存。
+- `POST /api/devices/{id}/alias|group` 须携带 `expected_instance_id`。基础转发 `POST /api/devices/batch/forward` 须传覆盖全部目标的 `expected_instances` 对象，键为设备 ID、值为选择时的实例标识，缺失/不完整 400、身份变化 409。配置读取、正则/预设预览和增强转发预览也支持此映射；网页默认携带。
+- `POST /api/config/backups/list|create|compare|restore` 全部要求 `device_id` 与选择时的 `expected_instance_id`。失效选择须重新选择并确认，不自动套用更换后的设备。
+- 正则/预设预览以实际原文候选计算并校验，仍只展示脱敏原文、结果及差异。若可见预览与实际操作不一致、敏感配置将变化或 JSON 有重复键，拒绝该目标。写入重新核对原文与候选摘要、设备身份及端点，旧版未执行的预览需要重新生成。
+- `POST /api/sms/send-direct` 的设备 HTTP 5xx 是下发结果未知而非明确失败；带发送卡实例/号码的客户端请求标识与发送台账绑定，同一标识不得换发送卡重用。使用原请求参数查询结果，禁止盲目重发。确切回执须校验提供的卡槽/对端号码，已送达分段不得回退为待定。挂机可传 `expected_number`。
+- OTA 触发前持久登记设备实例和目标版本；未确认或受理后阻止重复触发，直至回读明确目标版本或明确拒绝。设备回读错误不能伪装成已升级。请先核对设备状态，不以重复点击解决待确认。
+- WiFi SSID 按大小写及空格精确匹配；明确受理并回读发现 SSID 仅表示设备存在该网络，不证明密码已经更新（`status:accepted`, `verified:false`, `ssid_present:true`）。设备空白/HTML 应答不视为确认。
+- 数据库快照校验业务表、关键列、凭据形态和 SQLite 完整性，复制过程核对源库表/列；无效快照不得触发删除历史备份。历史版本迁移仍按旧版结构校验。备份保留设置与清理互斥。
+- 登录后 `GET /api/scan/active` 可恢复运行/保存中的扫描；已被替换的 DHCP 地址不再被标为在线或提供可用号码。未绑定通话事件按来源隔离；毫秒时间戳统一折算为秒。
+
 # 5.6.4 首次设置
 
 全新空库未预设 `BMUIPASS` 时，默认允许浏览器直接设置管理员密码（含域名/反代，首次可被抢占），可设 `BMSETUPMODE=lan` 限制内网直连，或显式设置 `BMSETUPMODE=code`，通过数据目录的 `<BMDB>.setup-code` 读取一次性设置码。已签发设置码但尚未完成初始化的旧库继续带码，重启换码。已初始化的数据库沿用原密码。`BMREQUIREDB=1` 时拒绝空库和未完成设置的数据库。
@@ -61,6 +75,15 @@
 - `GET /api/operations` 默认返回当前实例的时间线，`archived=true` 查询归档记录。归档包含旧版未绑定记录及已替换、已移除设备的记录。
 - 收件、发送、事件及通话列表按 `device_id` 筛选时仅返回当前实例。无筛选时保留历史记录。短信的 `instance_id` 和 `current_instance` 用于区分当前、历史及未绑定记录。
 - HTTP 日志开关、数量与明细读取成功会更新对应实例最近在线时间。读取失败或等待期间设备被替换不会刷新新设备。
+
+# 5.8.0 运维修复接口补充
+
+- OTA 检查与 WiFi 预览支持 `expected_instances` 完整设备 ID → 实例标识映射。网页在选择时保存并提交，旧脚本省略时仍兼容。
+- OTA 升级在 SQLite 留下未确认占位，超时、服务错误或版本回读未确认时跨重启保留并阻止重复下发。检查成功但占位未确认的行返回 `pending:true`、`status:"pending"`、`currentVer`、`newVer`、`instance_id`、`pending_claim`。后者是字符串，不应转为 JS 数字。
+- `POST /api/devices/batch/ota/resolve` 仅用于人工核实设备已停止升级后解除未确认占位，要求登录/CSRF、`confirm:true`、`deviceId`、`expected_instance_id`、`expected_current`、`expected_candidate`、`pending_claim`，所有字段取自刚刚检查的该行。服务端再次读取设备当前版本并比对占位；冲突拒绝。成功返回 `ok:true,status:"resolved"`，不下发升级；须重新检查并确认后再升级。
+- WiFi 下发回读存在目标 SSID 且设备明确受理时返回 `ok:true,status:"accepted",ssid_present:true,verified:false`，不声称密码生效。SSID 大小写和首尾空格精确保留。
+- 短信新客户端提交 `expected_instance_id` 与 `expected_number` 时，这两项均纳入发送请求指纹；同请求号的结果查询需要原条件。旧客户端仍支持无绑定的查询。设备 HTTP 5xx 标记结果未知，后续回执可继续推进原台账。
+- 挂机同样支持 `expected_number`，用于拒绝卡槽号码已变化的旧确认。
 
 # 5.5.6 接口补充
 
@@ -736,3 +759,6 @@ health 去 db_error；校验错误统一 400。
 ### 在线探活设置
 - 登录后 `GET /api/probe-policy` 返回部署间隔、网页保存的设置、生效间隔、在线窗口、最小间隔、设备数及并发上限，间隔及窗口使用秒。
 - 登录后 `POST /api/probe-policy` 接收 `{"mode":"deployment"}`（跟随部署）或 `{"mode":"custom","interval_seconds":1200}`（网页覆盖；0 为关闭）。自定义间隔须为至少 5 分钟的整数分钟且小于在线窗口，否则返回 400。设置持久化到数据库，已开始的探活轮次不会被中断。
+
+- 设备别名及分组写入须传读取时的 `expected_instance_id`，缺失返回 400，设备身份变化返回 409；`all` 为全部分组保留名，不接受作为新的分组名称。历史同名分组可重新命名。
+- 登录后 `GET /api/scan/active` 返回 `{ok:true,job:null或当前任务}`；前端刷新后恢复活动任务，并在轮询异常时保留标识及取消入口。DHCP 地址被其他设备占用的历史记录（`__stale_`）即使仍有最近心跳也显示离线、号码不可用。

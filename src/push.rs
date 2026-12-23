@@ -384,6 +384,7 @@ fn handle_push(
         &raw_json,
         &source_ip_text,
         &parsed.parse_status,
+        device_id.is_some(),
     );
     let insert = PushEventInsert {
         dedupe_key,
@@ -833,6 +834,7 @@ fn dedupe_key(
     raw_json: &str,
     source_ip: &str,
     parse_status: &str,
+    resolved: bool,
 ) -> String {
     if parse_status == "unparsed" {
         return format!(
@@ -840,6 +842,13 @@ fn dedupe_key(
             sha256_hex(&format!("{source_ip}|{raw_json}"))
         );
     }
+    // With no device identifier, otherwise identical events from separate
+    // devices must not collapse before their projections even run.
+    let source_scope;
+    let dev_id_text = if !resolved || dev_id_text.is_empty() {
+        source_scope = format!("source:{}:{}:{}", source_ip, dev_id_text.len(), dev_id_text);
+        source_scope.as_str()
+    } else { dev_id_text };
     if msg_type == Some(501) {
         let md5 = get_string(fields, &["smsMD5", "md5", "smsMd5"]).to_ascii_lowercase();
         return format!(
@@ -1206,6 +1215,7 @@ mod tests {
                 "{}",
                 "192.168.1.10",
                 "ok",
+                true,
             )
         };
         let a = base("10086", 1, 1_700_000_000);
@@ -1213,6 +1223,17 @@ mod tests {
         assert_ne!(a, base("95588", 1, 1_700_000_000), "异号码不吞");
         assert_ne!(a, base("10086", 2, 1_700_000_000), "异卡槽不吞");
         assert_ne!(a, base("10086", 1, 1_700_003_600), "不同时间不吞");
+    }
+
+    #[test]
+    fn dedupe_without_device_id_preserves_distinct_sources() {
+        let fields = Map::new();
+        for msg_type in [501, 601, 603] {
+            let key = |source| dedupe_key(&fields, Some(msg_type), None, None, "",
+                Some(1), "", "", 1_700_000_000, "{}", source, "ok", false);
+            assert_eq!(key("192.168.1.2"), key("192.168.1.2"));
+            assert_ne!(key("192.168.1.2"), key("192.168.1.3"));
+        }
     }
 
     #[test]

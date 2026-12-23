@@ -644,3 +644,34 @@ async fn http_log_reads_refresh_only_successful_responses_for_same_instance() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(device().last_seen, 0);
 }
+
+#[tokio::test]
+async fn hangup_rejects_a_sim_replaced_after_selection() {
+    let fx = fixture().await;
+    let instance = fx.state.db.get_device(fx.device_id).unwrap().unwrap().instance_id;
+    fx.state.db.lock_conn().execute("UPDATE devices SET sim1number='13800000002' WHERE id=?1", [fx.device_id]).unwrap();
+    let (status, _, raw) = fx.post("/api/tel/hangup", serde_json::json!({
+        "deviceId":fx.device_id,"slot":1,"expected_instance_id":instance,
+        "expected_number":"13800000001"
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{raw}");
+    assert!(!fx.mock_received_cmd("telhangup"));
+}
+
+#[tokio::test]
+async fn wifi_delete_refuses_case_ambiguous_networks() {
+    let fx = fixture().await;
+    let instance = fx.state.db.get_device(fx.device_id).unwrap().unwrap().instance_id;
+    *fx.mock.wifi_store.lock().unwrap() = vec![
+        ("Home".into(),"fixture-secret".into()),
+        ("home".into(),"other-secret".into()),
+    ];
+    let (status,v,raw) = fx.post(
+        &format!("/api/devices/{}/wifi/delete",fx.device_id),
+        serde_json::json!({"ssid":"Home","confirm":true,"expected_instance_id":instance})
+    ).await;
+    assert_eq!(status,StatusCode::BAD_GATEWAY,"{raw}");
+    assert_eq!(v["not_dispatched"],true);
+    assert!(!fx.mock_received_cmd("delwf"));
+    assert_eq!(fx.mock.wifi_store.lock().unwrap().len(),2);
+}

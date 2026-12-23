@@ -306,6 +306,7 @@ onUnmounted(() => {
 onMounted(async () => {
   const ok = await authStore.restore()
   if (ok) {
+    void scanStore.restore()
     await reload()
   } else if (authStore.status === 'guest') {
     router.push('/login')

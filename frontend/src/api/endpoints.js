@@ -133,12 +133,12 @@ export function fetchDeviceDetail(deviceId) {
   return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/detail', T_COMM)
 }
 
-export function setDeviceAlias(deviceId, alias) {
-  return api.post('/api/devices/' + encodeURIComponent(deviceId) + '/alias', { alias }, T_NORMAL)
+export function setDeviceAlias(deviceId, alias, expectedInstanceId) {
+  return api.post('/api/devices/' + encodeURIComponent(deviceId) + '/alias', { alias, expected_instance_id: expectedInstanceId }, T_NORMAL)
 }
 
-export function setDeviceGroup(deviceId, group) {
-  return api.post('/api/devices/' + encodeURIComponent(deviceId) + '/group', { group }, T_NORMAL)
+export function setDeviceGroup(deviceId, group, expectedInstanceId) {
+  return api.post('/api/devices/' + encodeURIComponent(deviceId) + '/group', { group, expected_instance_id: expectedInstanceId }, T_NORMAL)
 }
 
 export function deleteDeviceById(deviceId, expectedInstanceId) {
@@ -170,6 +170,10 @@ export function startScan(payload = {}) {
 
 // 响应含真实计数 total/probed/found/failed（+ scanned/total_ips 兼容字段）、
 // status: running|done|cancelled|error、progress、cidr、devices。
+export function getActiveScan() {
+  return api.get('/api/scan/active', T_NORMAL)
+}
+
 export function getScanStatus(scanId) {
   return api.get('/api/scan/status/' + encodeURIComponent(scanId), T_NORMAL)
 }
@@ -199,7 +203,7 @@ export function dialDevice(payload) {
 export function hangupDevice(deviceId, slot) {
   const payload =
     deviceId && typeof deviceId === 'object'
-      ? { deviceId: deviceId.deviceId, slot: deviceId.slot, expected_instance_id: deviceId.expected_instance_id }
+      ? { deviceId: deviceId.deviceId, slot: deviceId.slot, expected_instance_id: deviceId.expected_instance_id, expected_number: deviceId.expected_number }
       : { deviceId, slot }
   if (payload.slot === undefined || payload.slot === null) delete payload.slot
   return api.post('/api/tel/hangup', payload, T_COMM)
@@ -308,8 +312,8 @@ export function writeConfigPreset(deviceIds, preset, previewId) {
 
 // ---------- OTA ----------
 
-export function checkOtaBatch(deviceIds) {
-  return api.post('/api/devices/batch/ota/check', { device_ids: deviceIds }, T_BATCH)
+export function checkOtaBatch(deviceIds, expectedInstances) {
+  return api.post('/api/devices/batch/ota/check', { device_ids: deviceIds, expected_instances: expectedInstances }, T_BATCH)
 }
 
 // 调用方必须先经用户确认弹窗；此处带 confirm:true（后端无 confirm 整批 400）。
@@ -321,6 +325,10 @@ export function upgradeOtaBatch(deviceIds, expectedVersions, expectedInstances) 
     { device_ids: deviceIds, confirm: true, expected_versions: expectedVersions, expected_instances: expectedInstances },
     T_BATCH
   )
+}
+
+export function resolveOtaPending(payload) {
+  return api.post('/api/devices/batch/ota/resolve', { ...payload, confirm: true }, T_BATCH)
 }
 
 // ---------- Top5：WiFi 回读/删除、重启、stat/card/ping、http-log ----------

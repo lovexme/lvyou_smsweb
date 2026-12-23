@@ -602,7 +602,9 @@ async fn fresh_open_wizard_accepts_domain_https_and_proxy_then_closes() {
     }
     let origin = Some("https://nas.example.test");
     lan_post(&app, INSPECT, json!({}), remote, host, origin, true).await.ok();
-    lan_post(&app, COMPLETE, json!({"password": PASS}), remote, host, origin, true).await.ok();
+    let completed = lan_post(&app, COMPLETE, json!({"password": PASS}), remote, host, origin, true).await;
+    completed.ok();
+    assert_eq!(completed.body["csrf_cookie_name"], "board_mgr_csrf");
     assert_eq!(lan_post(&app, COMPLETE, json!({"password": "Other-long-password"}), remote, host, origin, true).await.status, StatusCode::CONFLICT);
     drop(app);
     let reopened = build_app(upgrade::start(cfg).unwrap());

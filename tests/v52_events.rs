@@ -1044,3 +1044,26 @@ fn replacement_call_with_identical_start_and_slot_is_separate() {
     assert_eq!((rows[0].1.as_str(), rows[0].3), ("ringing", 0));
     assert_eq!((rows[1].1.as_str(), rows[1].3), ("ended", 10));
 }
+
+#[test]
+fn unbound_calls_are_grouped_by_source_and_normalize_ms_timestamps() {
+    let state = make_state();
+    for source in ["192.168.1.30", "192.168.1.31"] {
+        let mut e = ev(601, 0, "", 1, T0, json!({"telStartTs": T0 * 1000}));
+        e.device_id = None;
+        e.source_ip = source.into();
+        push(&state, e);
+    }
+    let mut ended = ev(603, 0, "", 1, T0+10, json!({
+        "telStartTs": T0*1000, "telConnectedTs": (T0+3)*1000, "telEndTs": (T0+10)*1000
+    }));
+    ended.device_id = None;
+    ended.source_ip = "192.168.1.30".into();
+    push(&state, ended);
+    let rows = calls(&state);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].1, "ended");
+    assert_eq!(rows[0].3, 7);
+    assert_eq!(rows[1].1, "ringing");
+    assert_eq!(rows[0].4, T0);
+}

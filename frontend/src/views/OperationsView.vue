@@ -17,6 +17,9 @@ const route = useRoute(), router = useRouter()
 const tabs = { overview: '运行概览', alerts: '设备告警', tasks: '批量任务', backups: '配置备份', database:'数据库备份', timeline:'设备时间线' }
 const tabIcons = { overview: 'chart', alerts: 'bell', tasks: 'tasks', backups: 'archive', database: 'database', timeline: 'clock' }
 const tab = computed(() => Object.hasOwn(tabs, route.query.tab) ? route.query.tab : 'overview')
+// 任务、配置备份和数据库备份各有独立请求、忙状态及刷新按钮。
+// 不用概览的刷新按钮冒充独立面板刷新。
+const hasOverviewRefresh = computed(() => !['tasks', 'backups', 'database'].includes(tab.value))
 const ops = useOperationsStore()
 const { busy, report, error, notice, notify, notifyHelp, prompting } = storeToRefs(ops)
 const { load, toggleNotify } = ops
@@ -51,7 +54,7 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
 
 <template>
   <div class="page-shell">
-    <AppHeader :show-scan="false" :loading="busy" :is-dark="isDark" @refresh="load"
+    <AppHeader :show-scan="false" :show-refresh="hasOverviewRefresh" :loading="busy" :is-dark="isDark" @refresh="load"
       @open-settings="router.push('/settings')" @toggle-theme="toggleTheme" @logout="logout" />
     <nav class="ops-tabs" aria-label="运维子导航">
       <router-link v-for="(name,key) in tabs" :key="key" :to="{path:'/operations',query:{tab:key}}"

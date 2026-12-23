@@ -500,6 +500,9 @@ async fn mgr_get(
                 mask_phone(&phone),
                 content.chars().count()
             ));
+            if endpoint_fault(&st, "sendsms-after-dispatch-503").await {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             Json(json!({"success": true})).into_response()
         }
         // 无 a：D1 探测（既有行为不变）
@@ -523,6 +526,9 @@ async fn ap_get(State(st): State<MockState>, headers: HeaderMap, uri: axum::http
             Json(json!({"success": false, "note": "unknown a"})),
         )
             .into_response();
+    }
+    if endpoint_fault(&st, "apadd-empty-200").await {
+        return StatusCode::OK.into_response();
     }
     if endpoint_fault(&st, "apadd").await {
         return Json(json!({"success": false, "note": "mock injected failure"})).into_response();

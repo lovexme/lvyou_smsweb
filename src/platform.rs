@@ -44,7 +44,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -209,10 +209,25 @@ fn insert_audit(
     let conn = lock_db(state);
     ensure_audit_schema(&conn)?;
     let detail = truncate_chars(&redact_sensitive_text(detail), 512);
+    let now = now_ts();
+    // The rate-limited endpoint is unauthenticated. Retain an audit sample
+    // per block reason per minute, not a disk row per rejected HTTP request.
+    // note_login_failure still counts every rejection in metrics. Scope is
+    // global rather than keyed by attacker-controlled user/IP cardinality.
+    if action == "login_blocked" {
+        let recent: Option<i64> = conn.query_row(
+            "SELECT ts FROM audit_log WHERE action='login_blocked' AND detail=?1 ORDER BY id DESC LIMIT 1",
+            [&detail],
+            |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        if recent.is_some_and(|ts| now.saturating_sub(ts) < 60) {
+            return Ok(());
+        }
+    }
     conn.execute(
         "INSERT INTO audit_log(ts,action,device_id,ip,detail,user) VALUES(?1,?2,?3,?4,?5,?6)",
         params![
-            now_ts(),
+            now,
             truncate_chars(action, 64),
             device_id,
             truncate_chars(client_ip.trim(), 64),
@@ -469,8 +484,8 @@ async fn list_audit(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<R
 }
 
 /// GET /metrics：见模块头。指标口径：
-/// - bm_devices_total / bm_devices_online：online 按 lastSeen
-///   300s 窗口派生（与设备列表一致；原版按 status 列计数，该列
+/// - bm_devices_total / bm_devices_online：online 按有效设备端点和 lastSeen
+///   配置窗口派生（与设备列表一致；原版按 status 列计数，该列
 ///   永不写 offline 已失真，属刻意偏离）。
 /// - bm_audit_events_total：audit_log 行数（只增不删时为 counter）。
 /// - bm_login_failures_total{reason}：进程内计数，重启归零。
@@ -506,7 +521,7 @@ async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Resp
             };
         let (total, online): (i64, i64) = conn
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN lastSeen>0 AND lastSeen>=?1 \
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN substr(ip,1,8)<>'__stale_' AND lastSeen>0 AND lastSeen>=?1 \
                  THEN 1 ELSE 0 END),0) FROM devices",
                 params![cutoff],
                 |r| Ok((r.get(0)?, r.get(1)?)),

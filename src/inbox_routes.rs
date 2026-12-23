@@ -559,6 +559,10 @@ fn record_sent_mr(
 }
 
 /// 使用消息产生时间限定候选。网络积压不能把匹配窗口延长到接收时刻。
+fn epoch_seconds(ts: i64) -> i64 {
+    if ts > 10_000_000_000 { ts / 1000 } else { ts }
+}
+
 fn event_anchor(input: &SmsPushInput, now: i64) -> i64 {
     // 503 的 msgTs 是设备上报时间。离线积压后的上报可能跨过 MR 的复用周期。
     let ts = if input.msg_type == 503 {
@@ -569,6 +573,7 @@ fn event_anchor(input: &SmsPushInput, now: i64) -> i64 {
     } else {
         input.event_ts
     };
+    let ts = epoch_seconds(ts);
     if ts > 0 {
         ts.min(now)
     } else {
@@ -710,21 +715,23 @@ fn match_by_request_key(
         for candidate in [k.clone(), format!("cid:{k}")] {
             let row = conn
                 .query_row(
-                    "SELECT id,device_id,status,COALESCE(instance_id,'') FROM sms_sent WHERE request_key=?1",
+                    "SELECT id,device_id,status,COALESCE(instance_id,''),slot,phone FROM sms_sent WHERE request_key=?1",
                     rusqlite::params![candidate],
                     |r| {
                         Ok((SentRow {
                             id: r.get(0)?,
                             device_id: r.get(1)?,
                             status: r.get(2)?,
-                        }, r.get::<_, String>(3)?))
+                        }, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?))
                     },
                 )
                 .optional().map_err(|e| e.to_string())?;
-            if let Some((row, sent_instance)) = row {
+            if let Some((row, sent_instance, sent_slot, sent_phone)) = row {
                 // A reused numeric ID or an unbound legacy row cannot identify hardware.
                 if device_id != Some(row.device_id) || sent_instance.is_empty()
                     || sent_instance != input.instance_id
+                    || input.slot.is_some_and(|slot|slot != sent_slot)
+                    || (!input.peer.trim().is_empty() && normalize_phone(&input.peer) != normalize_phone(&sent_phone))
                 {
                     key_device_mismatch = true;
                     continue;
@@ -1000,16 +1007,19 @@ fn apply_receipt_tx(
                         } else {
                             now
                         });
+                    let ts = epoch_seconds(ts);
                     conn.execute(
                         "INSERT INTO sms_part_receipts(sent_id,mr,sms_st,event_ts) VALUES(?1,?2,?3,?4)
                          ON CONFLICT(sent_id,mr) DO UPDATE SET sms_st=excluded.sms_st,event_ts=excluded.event_ts
-                         WHERE excluded.event_ts>=sms_part_receipts.event_ts",
+                         WHERE sms_part_receipts.sms_st!=0 AND excluded.event_ts>=sms_part_receipts.event_ts",
                         rusqlite::params![row.id,mr,st,ts]
                     ).map_err(|e|e.to_string())?;
                     let parts = sent_parts(conn, row.id)?;
                     let done = parts.iter().filter(|p| p["status"] == "delivered").count();
                     let failed = parts.iter().filter(|p| p["status"] == "failed").count();
-                    new_status = if failed > 0 {
+                    new_status = if row.status == STATUS_DELIVERED {
+                        STATUS_DELIVERED
+                    } else if failed > 0 {
                         STATUS_FAILED
                     } else if done == parts.len() {
                         STATUS_DELIVERED
@@ -1305,7 +1315,7 @@ async fn list_inbox(
     })))
 }
 
-fn unread_count_now(state: &AppState, device_id: Option<i64>) -> i64 {
+fn unread_count_now(state: &AppState, device_id: Option<i64>) -> ApiResult<i64> {
     let conn = state.db.lock_conn();
     match device_id {
         Some(d) => conn.query_row(
@@ -1318,7 +1328,7 @@ fn unread_count_now(state: &AppState, device_id: Option<i64>) -> i64 {
             r.get(0)
         }),
     }
-    .unwrap_or(0)
+    .map_err(|_| internal())
 }
 
 /// POST /api/inbox/{id}/read -> {ok, unread_count}
@@ -1337,7 +1347,7 @@ async fn mark_read(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> A
     }
     Ok(json_ok(json!({
         "ok": true,
-        "unread_count": unread_count_now(&state, None),
+        "unread_count": unread_count_now(&state, None)?,
     })))
 }
 
@@ -1349,10 +1359,13 @@ async fn mark_all_read(State(state): State<Arc<AppState>>, body: Bytes) -> ApiRe
     } else {
         let v: Value =
             serde_json::from_slice(&body).map_err(|_| ApiError::bad_request("请求体格式错误"))?;
+        if !v.is_object() {
+            return Err(ApiError::bad_request("请求体必须为对象"));
+        }
         match v.get("device_id").or_else(|| v.get("deviceId")) {
             None | Some(Value::Null) => None,
             Some(Value::Number(n)) => Some(
-                n.as_i64()
+                n.as_i64().filter(|id| *id > 0)
                     .ok_or_else(|| ApiError::bad_request("device_id 不合法"))?,
             ),
             Some(_) => return Err(ApiError::bad_request("device_id 不合法")),
@@ -1373,7 +1386,7 @@ async fn mark_all_read(State(state): State<Arc<AppState>>, body: Bytes) -> ApiRe
     Ok(json_ok(json!({
         "ok": true,
         "updated": updated,
-        "unread_count": unread_count_now(&state, device_id),
+        "unread_count": unread_count_now(&state, device_id)?,
     })))
 }
 

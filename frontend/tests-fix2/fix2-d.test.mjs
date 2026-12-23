@@ -96,14 +96,22 @@ test('auth restore() ignores stale checkAuth results after login or logout', asy
   assert.ok(start >= 0, 'authSeq missing in stores/auth.js')
 
   let pendingResolve = null
+  let checkCount = 0
   const notice = { set() {}, clear() {} }
   const ctx = {
     defineStore: (_id, factory) => factory,
     ref: (v) => ({ value: v }),
     computed: (fn) => ({ get value() { return fn() } }),
     errText: (_e, fb) => fb,
-    ensureOk: (d) => d,
-    checkAuth: () => new Promise(resolve => { pendingResolve = resolve }),
+    requireOk: (d) => d,
+    unwrap: (d) => d,
+    advanceSessionGeneration() {},
+    setCsrfCookieName() {},
+    hasPendingLogout: () => false,
+    setPendingLogout() {},
+    checkAuth: () => ++checkCount === 2
+      ? Promise.resolve({ ok: true, username: 'admin' })
+      : new Promise(resolve => { pendingResolve = resolve }),
     clearStoredAuth() {},
     loginApi: async (password) => { assert.equal(password, 'secret'); return { ok: true, username: 'admin' } },
     logoutApi: async () => ({ ok: true }),
@@ -150,4 +158,16 @@ test('_readCookie tolerates malformed percent sequences without throwing URIErro
 
   ctx.document.cookie = 'other=1'
   assert.equal(ctx._readCookie('board_mgr_csrf'), '')
+})
+
+
+test('WiFi delete not_dispatched refreshes but must not report success', async () => {
+  const ctx = makeWifiCtx({
+    deleteError: {response:{status:502,data:{ok:false,unconfirmed:true,not_dispatched:true,detail:'操作未下发'}}},
+    rereadOk:true, afterList:[]
+  })
+  await ctx.deleteWifiAction('CorpWiFi')
+  assert.equal(ctx.refreshCalls, 1)
+  assert.equal(ctx.notices.at(-1).type,'warn')
+  assert.match(ctx.notices.at(-1).msg,/未下发/)
 })

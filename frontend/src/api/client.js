@@ -11,6 +11,22 @@ export const TOKEN_KEY = 'board_mgr_token'
 export const TOKEN_EXPIRES_KEY = 'board_mgr_token_expires'
 export const CSRF_COOKIE_NAME = 'board_mgr_csrf'
 export const CSRF_HEADER_NAME = 'X-CSRF-Token'
+let csrfCookieName = CSRF_COOKIE_NAME
+let sessionGeneration = 0
+
+export function setCsrfCookieName(name) {
+  // Legacy servers omit the advertised name. Only valid cookie names are accepted.
+  csrfCookieName = typeof name === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)
+    ? name : CSRF_COOKIE_NAME
+}
+
+export function advanceSessionGeneration() {
+  return ++sessionGeneration
+}
+
+export function currentSessionGeneration() {
+  return sessionGeneration
+}
 
 export function setToken(_token) {
   // No-op：token 在 httpOnly cookie，JS 不接触。
@@ -35,15 +51,16 @@ function _readCookie(name) {
 const _CSRF_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 api.interceptors.request.use((config) => {
+  config.sessionGeneration = sessionGeneration
   const method = (config.method || 'get').toUpperCase()
   if (_CSRF_SAFE_METHODS.has(method)) return config
-  const csrf = _readCookie(CSRF_COOKIE_NAME)
+  const csrf = _readCookie(csrfCookieName)
   if (csrf) {
     config.headers = config.headers || {}
     config.headers[CSRF_HEADER_NAME] = csrf
   }
   return config
-})
+}, error => { throw error }, { synchronous: true })
 
 // ---- F1：401 拦截不递归 ----
 // 排除端点：login（密码错 401）、logout（过期登出 401）、me（探活 401
@@ -78,7 +95,8 @@ api.interceptors.response.use(
   response => response,
   error => {
     const status = error && error.response && error.response.status
-    if (status === 401 && _unauthorizedHandler && !_UNAUTHORIZED_EXEMPT.has(_requestPath(error))) {
+    if (status === 401 && error.config?.sessionGeneration === sessionGeneration
+      && _unauthorizedHandler && !_UNAUTHORIZED_EXEMPT.has(_requestPath(error))) {
       try {
         _unauthorizedHandler(error)
       } catch {
@@ -127,6 +145,16 @@ export function ensureOk(data, fallback) {
     )
     err.data = data
     throw err
+  }
+  return data
+}
+
+// Auth responses must explicitly confirm success; HTTP 200 alone may be a
+// reverse proxy fallback HTML page, malformed JSON or an unrelated payload.
+export function requireOk(data, fallback = '未能确认操作成功') {
+  ensureOk(data, fallback)
+  if (!data || typeof data !== 'object' || Array.isArray(data) || data.ok !== true) {
+    throw new Error(fallback)
   }
   return data
 }

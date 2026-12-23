@@ -424,7 +424,8 @@ async fn wifi_preview_bind_execute_and_readback() {
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["results"][0]["ok"], true, "{raw}");
-    assert_eq!(v["results"][0]["verified"], true, "{raw}");
+    assert_eq!(v["results"][0]["verified"], false, "{raw}");
+    assert_eq!(v["results"][0]["ssid_present"], true, "{raw}");
     assert_eq!(v["results"][1]["ok"], false);
     assert_eq!(v["results"][1]["error"], "设备不存在");
     assert!(!raw.contains("password123"), "密码回显: {raw}");
@@ -786,6 +787,15 @@ async fn ota_device_503_is_unknown_not_rejected() {
     assert_eq!(row["pending"], true);
     assert_eq!(row["upgrade_may_have_triggered"], true);
     assert_eq!(row["upgrade_triggered"], false);
+    let count = fx.mock_requests().iter().filter(|r|r.contains("updOtaOnline")).count();
+    let (_, retry, raw) = fx.post("/api/devices/batch/ota/upgrade", serde_json::json!({"device_ids":[id],"confirm":true})).await;
+    assert_eq!(retry["results"][0]["status"], "pending", "{raw}");
+    assert_eq!(fx.mock_requests().iter().filter(|r|r.contains("updOtaOnline")).count(), count);
+    let (_, check, _) = fx.post("/api/devices/batch/ota/check", serde_json::json!({"device_ids":[id]})).await;
+    assert_eq!(check["results"][0]["status"], "pending");
+    fx.mock.set_ota_versions("1.1.0","1.2.0");
+    let (_, check, _) = fx.post("/api/devices/batch/ota/check", serde_json::json!({"device_ids":[id]})).await;
+    assert_eq!(check["results"][0]["hasUpdate"], true);
 }
 
 #[tokio::test]
@@ -801,4 +811,93 @@ async fn ota_without_flag_accepts_complete_differing_versions() {
     let row = &response["results"][0];
     assert_eq!(row["ok"], true, "{row}");
     assert_eq!(row["hasUpdate"], true);
+}
+
+
+#[tokio::test]
+async fn sms_service_error_after_dispatch_is_unknown_and_replay_only() {
+    let fx=fixture().await;
+    let body=serde_json::json!({"deviceId":fx.device_id,"slot":1,"phone":"10086","content":"fixture","client_request_id":"after-dispatch"});
+    fx.mock.fail_next_endpoint("sendsms-after-dispatch-503");
+    let (_, response, raw)=fx.post("/api/sms/send-direct",body.clone()).await;
+    assert_eq!(response["status"],"unknown","{raw}");
+    let count=fx.mock_requests().len();
+    let (_, retry, raw)=fx.post("/api/sms/send-direct",body).await;
+    assert_eq!(retry["status"],"unknown","{raw}");
+    assert_eq!(fx.mock_requests().len(),count);
+    let instance = fx.state.db.get_device(fx.device_id).unwrap().unwrap().instance_id;
+    lvyou_smsweb_rust::inbox_routes::apply_sms_push_input(&fx.state, &lvyou_smsweb_rust::inbox_routes::SmsPushInput {
+        event_id: 1, msg_type: 502, device_id: Some(fx.device_id), dev_id_text: "mockdev00001".into(),
+        instance_id: instance, slot: Some(1), peer: "10086".into(), event_ts: lvyou_smsweb_rust::db::now_ts(),
+        raw: serde_json::json!({"tid":"after-dispatch","smsSendMr":[17]})
+    }).unwrap();
+    let (_, replay, raw)=fx.post("/api/sms/send-direct",serde_json::json!({"deviceId":fx.device_id,
+        "slot":1,"phone":"10086","content":"fixture","client_request_id":"after-dispatch","replay_only":true})).await;
+    assert_eq!(replay["status"],"sent","{raw}");
+}
+
+#[tokio::test]
+async fn sms_bound_request_id_rejects_sender_change_even_after_cache_cleanup() {
+    let fx=fixture().await;
+    let id=fx.device_id;
+    fx.state.db.lock_conn().execute("UPDATE devices SET sim1number='10010',sim1_status='OK',lastSeen=?1 WHERE id=?2",
+        rusqlite::params![lvyou_smsweb_rust::db::now_ts(),id]).unwrap();
+    let dev=fx.state.db.get_device(id).unwrap().unwrap();
+    let body=serde_json::json!({"deviceId":id,"slot":1,"phone":"10086","content":"fixture","client_request_id":"bound",
+        "expected_instance_id":dev.instance_id,"expected_number":"10010"});
+    let (status, _, raw)=fx.post("/api/sms/send-direct",body.clone()).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    fx.state.db.lock_conn().execute("DELETE FROM comm_sms_requests WHERE request_key='cid:bound'",[]).unwrap();
+    let count=fx.mock_requests().len();
+    let (_, replay,raw)=fx.post("/api/sms/send-direct",body.clone()).await;
+    assert_eq!(replay["deduplicated"],true,"{raw}");
+    fx.state.db.lock_conn().execute("UPDATE devices SET sim1number='10011' WHERE id=?1",[id]).unwrap();
+    let mut changed=body;
+    changed["expected_number"]=serde_json::json!("10011");
+    let (status,_,raw)=fx.post("/api/sms/send-direct",changed).await;
+    assert_eq!(status,StatusCode::CONFLICT,"{raw}");
+    assert_eq!(fx.mock_requests().len(),count);
+}
+
+#[tokio::test]
+async fn wifi_empty_200_same_ssid_is_not_verified() {
+    let fx=fixture().await;
+    let body=serde_json::json!({"device_ids":[fx.device_id],"ssid":"mockwifi","pwd":"password123"});
+    let (_, preview,_)=fx.post("/api/devices/batch/wifi/preview",body.clone()).await;
+    let mut apply=body;
+    apply["preview_id"]=preview["preview_id"].clone();
+    fx.mock.fail_next_endpoint("apadd-empty-200");
+    let (_, result,raw)=fx.post("/api/devices/batch/wifi",apply).await;
+    assert_eq!(result["results"][0]["status"],"unconfirmed","{raw}");
+    assert_eq!(result["results"][0]["verified"],false);
+}
+
+#[tokio::test]
+async fn ota_unresolved_claim_survives_reopen_and_manual_resolution_never_dispatches() {
+    let fx=fixture().await;
+    let id=fx.device_id;
+    fx.mock.fail_next_endpoint("updOtaOnline-http-503");
+    let (_, initial,raw)=fx.post("/api/devices/batch/ota/upgrade",serde_json::json!({"device_ids":[id],"confirm":true})).await;
+    assert_eq!(initial["results"][0]["status"],"unknown","{raw}");
+    let reopen=AppState::new(fx.state.config.clone()).unwrap();
+    let app=build_app(reopen);
+    let call=|uri:&str, body:serde_json::Value| req(Method::POST,uri,Some(body.to_string()),Some(&fx.cookie),Some(&fx.csrf));
+    let (status,_,raw)=send(&app,call("/api/devices/batch/ota/check",serde_json::json!({"device_ids":[id]}))).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    let v:serde_json::Value=serde_json::from_str(&raw).unwrap();
+    let row=&v["results"][0];
+    assert_eq!(row["status"],"pending","{raw}");
+    let mut resolve=serde_json::json!({"deviceId":id,"expected_instance_id":row["instance_id"],
+      "expected_current":row["currentVer"],"expected_candidate":row["newVer"],"pending_claim":row["pending_claim"]});
+    let count=fx.mock_requests().iter().filter(|r|r.contains("updOtaOnline")).count();
+    let (status,_,raw)=send(&app,call("/api/devices/batch/ota/resolve",resolve.clone())).await;
+    assert_eq!(status,StatusCode::BAD_REQUEST,"{raw}");
+    resolve["confirm"]=serde_json::json!(true);
+    let (status,_,raw)=send(&app,call("/api/devices/batch/ota/resolve",resolve)).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(fx.mock_requests().iter().filter(|r|r.contains("updOtaOnline")).count(),count);
+    let (status,_,raw)=send(&app,call("/api/devices/batch/ota/check",serde_json::json!({"device_ids":[id]}))).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    let v:serde_json::Value=serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["results"][0]["hasUpdate"],true,"{raw}");
 }

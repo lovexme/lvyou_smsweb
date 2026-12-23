@@ -12,6 +12,10 @@
           {{ checking ? '检测中...' : '重新检测' }}
         </button>
       </div>
+      <div v-if="authStore.logoutPending" class="login-offline" role="status">
+        <span>服务器会话尚未确认注销，请重试注销。</span>
+        <button type="button" class="login-retry" :disabled="checking || loading" @click="retryLogout">重试注销</button>
+      </div>
       <form class="login-form" @submit.prevent="handleLogin">
         <!-- F5：密码不 trim，首尾空格原样提交 -->
         <label class="sr-only" for="login-password">密码</label>
@@ -23,7 +27,7 @@
           placeholder="请输入 UI 密码"
           autocomplete="current-password"
         />
-        <button type="submit" class="login-button" :disabled="loading">
+        <button type="submit" class="login-button" :disabled="loading || checking">
           <span v-if="loading" class="login-loading"><span class="spinner"></span> 验证中...</span>
           <span v-else>登 录</span>
         </button>
@@ -63,8 +67,18 @@ async function recheck() {
   }
 }
 
+async function retryLogout() {
+  if (checking.value || loading.value) return
+  checking.value = true
+  try {
+    await authStore.logout(true, true)
+  } finally {
+    checking.value = false
+  }
+}
+
 async function handleLogin() {
-  if (loading.value) return
+  if (loading.value || checking.value) return
   loading.value = true
   try {
     // 密码原样透传不 trim；失败保留输入不清空（F5/F7）

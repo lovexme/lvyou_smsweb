@@ -271,6 +271,7 @@ async fn sim_batch_confirm_gate_zero_device_request() {
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["results"][0]["ok"], true, "{raw}");
     assert_eq!(v["results"][0]["status"], "verified", "{raw}");
+    assert_eq!(v["results"][0]["verified"], true, "{raw}");
     assert_eq!(
         *fx.mock().sim_numbers.lock().unwrap(),
         ("13700137000".to_string(), "13600136000".to_string())
@@ -341,7 +342,8 @@ async fn wifi_batch_per_device_identity_recheck_blocks_replaced() {
     assert_eq!(status, StatusCode::OK, "{raw}");
     for i in 0..4 {
         assert_eq!(v["results"][i]["ok"], true, "第{}台应成功: {raw}", i + 1);
-        assert_eq!(v["results"][i]["status"], "verified", "{raw}");
+        assert_eq!(v["results"][i]["status"], "accepted", "{raw}");
+        assert_eq!(v["results"][i]["verified"], false, "{raw}");
     }
     // 第 5 台逐台复核拦截：未下发、identity_changed
     assert_eq!(v["results"][4]["ok"], false, "{raw}");

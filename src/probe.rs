@@ -70,6 +70,7 @@ enum ProbeResult {
 }
 
 async fn probe_device(state: Arc<AppState>, dev: crate::devices::DeviceRecord) -> ProbeResult {
+    if dev.ip.starts_with("__stale_") { return ProbeResult::NoResponse; }
     let target = dev.to_target();
     match ping_with_retry(|| state.ctrl.call(&target, "ping", &[]), PROBE_RETRY_DELAY).await {
         Ok(_) => {}
@@ -218,7 +219,7 @@ async fn recheck(state: Arc<AppState>, item: Recheck) -> bool {
     let Ok(Some(dev)) = state.db.get_device(item.id) else {
         return false;
     };
-    if dev.instance_id != item.instance || dev.last_seen != item.last_seen {
+    if dev.ip.starts_with("__stale_") || dev.instance_id != item.instance || dev.last_seen != item.last_seen {
         return false;
     }
     state.ctrl.call(&dev.to_target(), "ping", &[]).await.is_ok()

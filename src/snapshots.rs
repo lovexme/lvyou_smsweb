@@ -5,9 +5,10 @@ use crate::{
     AppState,
 };
 use axum::{extract::State, Json};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -137,20 +138,183 @@ fn status(path: &Path) -> Health {
         .map_or(Health::Unchecked, |(_, _, result)| *result)
 }
 
-pub(crate) fn validate_copy(path: &Path, allow_legacy: bool) -> rusqlite::Result<bool> {
+// The application creates its core tables on startup; other module tables
+// (e.g. configuration snapshots and OTA ledgers) may be created lazily.
+// Compare the copy against a source inventory as well as the known required
+// schema, so an omitted lazily-created table/column cannot silently disappear.
+type Schema = BTreeMap<String, BTreeSet<String>>;
+fn schema(conn: &Connection) -> rusqlite::Result<Schema> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'",
+    )?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut tables = Schema::new();
+    for name in names {
+        let mut stmt = conn.prepare("SELECT lower(name) FROM pragma_table_xinfo(?1)")?;
+        let columns = stmt
+            .query_map([&name], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        tables.insert(name.to_ascii_lowercase(), columns);
+    }
+    Ok(tables)
+}
+
+fn has(schema: &Schema, table: &str, columns: &str) -> bool {
+    schema.get(table).is_some_and(|existing| {
+        columns
+            .split_whitespace()
+            .all(|name| existing.contains(name))
+    })
+}
+
+fn primary_key(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT count(*)=1 AND coalesce(max(lower(name)=?2),0)=1
+         FROM pragma_table_info(?1) WHERE pk>0",
+        [table, column],
+        |r| r.get(0),
+    )
+}
+
+const PUSH_TABLES: &[(&str, &str)] = &[
+    ("push_events", "id dedupe_key msg_type sub_type code device_id dev_id_text slot peer summary raw_json parse_status source_ip received_ts event_ts"),
+    ("sms_inbox", "id event_id device_id dev_id_text slot peer content received_ts event_ts is_read"),
+    ("sms_sent", "id request_key device_id dev_id_text slot phone content status detail created_ts updated_ts last_event_id"),
+    ("call_records", "id call_key device_id dev_id_text direction slot peer state started_ts answered_ts ended_ts duration_secs last_event_id updated_ts"),
+];
+
+const CURRENT_TABLES: &[(&str, &str)] = &[
+    ("devices", "id devid grp ip port mac user passwd status lastseen sim1number sim1operator sim1signal sim1_status sim1_plmn sim2number sim2operator sim2signal sim2_status sim2_plmn token model firmware_version current_wifi wifi_signal instance_id last_seen_source last_heartbeat_ts identity_unconfirmed alias created"),
+    ("sessions", "token_hash username exp"),
+    ("rate_events", "id scope rkey ts"),
+    ("audit_log", "id ts action device_id ip detail"),
+    ("ops_expired_incoming", "day total"),
+    ("expired_sms_keys", "dedupe_key event_id expires_ts"),
+    ("fleet_samples", "ts total online signal_sum signal_n"),
+    ("fleet_history", "device_id ts online issues signal change instance_id"),
+];
+
+const LAZY_TABLES: &[(&str, &str)] = &[
+    ("sms_push_links", "event_id sent_id msg_type device_id slot peer event_ts detail updated_ts"),
+    ("sms_sent_mr", "sent_id device_id slot peer_norm mr created_ts updated_ts"),
+    ("sms_part_receipts", "sent_id mr sms_st event_ts"),
+    ("comm_ota_pending", "instance_id device_id candidate created_ts"),
+    ("comm_sms_requests", "request_key fingerprint device_id status http_status response_json created_ts updated_ts"),
+    ("comm_wifi_previews", "preview_id device_ids_json ssid pwd_hash used created_ts expires_ts identities_json"),
+    ("config_previews", "preview_id created_ts expires_ts kind device_ids pattern replacement flags preset binding_hash items consumed"),
+    ("config_snapshots", "id ts preview_id device_id ip original_config original_hash replaced_hash status binding"),
+    ("enhanced_forward_previews", "preview_id created_ts expires_ts method device_ids identities payload_hash consumed"),
+    ("batch_jobs", "id owner kind start_ms end_ms run results"),
+    ("scan_jobs", "scan_id status progress cidr total probed found failed save_failed devices_json cancel_requested created_at finished_at failure_reasons_json"),
+];
+
+fn valid_credentials(conn: &Connection, upgrade: bool) -> rusqlite::Result<bool> {
+    let hash = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key=?1",
+            [crate::auth::SETTING_PASSWORD_HASH],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    match hash.as_deref() {
+        Some(hash) if !hash.is_empty() => {
+            use argon2::password_hash::PasswordHash;
+            Ok(PasswordHash::new(hash).ok().is_some_and(|parsed| {
+                matches!(
+                    parsed.algorithm.as_str(),
+                    "argon2id" | "argon2i" | "argon2d"
+                ) && matches!(parsed.version, None | Some(16 | 19))
+                    && parsed.salt.is_some()
+                    && parsed.hash.is_some()
+                    && argon2::Params::try_from(&parsed).is_ok()
+            }))
+        }
+        // Upgrade backups can legitimately predate the login configuration.
+        _ if upgrade => Ok(true),
+        _ => crate::setup::pending(conn),
+    }
+}
+
+fn valid_schema(conn: &Connection, tables: &Schema, upgrade: bool) -> rusqlite::Result<bool> {
+    // Only the startup migration path may accept the historical device-only
+    // database. The rest of the old schemas can also predate newer columns.
+    if upgrade && crate::upgrade::is_legacy_device_db(conn)? {
+        return primary_key(conn, "devices", "id");
+    }
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let device_columns = if upgrade && version < 3 {
+        // Earlier settings-bearing databases may omit optional device columns
+        // that migrate_devices explicitly supplies. Keep the originals intact.
+        "id ip"
+    } else {
+        "id devid grp ip user passwd sim1number sim2number lastseen"
+    };
+    if !has(tables, "settings", "key value")
+        || !has(tables, "devices", device_columns)
+        || !primary_key(conn, "settings", "key")?
+        || !primary_key(conn, "devices", "id")?
+        || !valid_credentials(conn, upgrade)?
+    {
+        return Ok(false);
+    }
+    if upgrade {
+        // The v3 migration introduced these four tables. Older databases may
+        // lack them but cannot contain structurally incomplete copies of them.
+        return Ok(PUSH_TABLES.iter().all(|(table, columns)| {
+            (version < 3 && !tables.contains_key(*table)) || has(tables, table, columns)
+        }));
+    }
+    for (table, key) in [
+        ("sessions", "token_hash"),
+        ("rate_events", "id"),
+        ("audit_log", "id"),
+        ("ops_expired_incoming", "day"),
+        ("expired_sms_keys", "dedupe_key"),
+        ("fleet_samples", "ts"),
+        ("push_events", "id"),
+        ("sms_inbox", "id"),
+        ("sms_sent", "id"),
+        ("call_records", "id"),
+    ] {
+        if !primary_key(conn, table, key)? {
+            return Ok(false);
+        }
+    }
+    Ok(CURRENT_TABLES.iter().all(|(t, c)| has(tables, t, c))
+        && PUSH_TABLES
+            .iter()
+            .all(|(t, c)| has(tables, t, c) && has(tables, t, "instance_id"))
+        && has(tables, "call_records", "started_estimated")
+        && LAZY_TABLES
+            .iter()
+            .all(|(t, c)| !tables.contains_key(*t) || has(tables, t, c)))
+}
+
+fn validate_copy_against(
+    path: &Path,
+    upgrade: bool,
+    source: Option<&Schema>,
+) -> rusqlite::Result<bool> {
     let check = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    let tables: i64 = check.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('settings','devices')",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(
-        (tables == 2 || (allow_legacy && crate::upgrade::is_legacy_device_db(&check)?))
-            && check.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok",
-    )
+    let tables = schema(&check)?;
+    Ok(valid_schema(&check, &tables, upgrade)?
+        && source.is_none_or(|source| {
+            source.iter().all(|(table, columns)| {
+                tables
+                    .get(table)
+                    .is_some_and(|actual| columns.is_subset(actual))
+            })
+        })
+        && check.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok")
+}
+
+pub(crate) fn validate_copy(path: &Path, allow_legacy: bool) -> rusqlite::Result<bool> {
+    validate_copy_against(path, allow_legacy, None)
 }
 
 fn inspect(path: &Path) -> Health {
@@ -227,13 +391,8 @@ pub(crate) fn write_copy(db: &Path, name: &str, allow_legacy: bool) -> ResultBox
 }
 
 /// The caller must hold the source database's exclusive write reservation.
-pub(crate) fn write_upgrade_copy(
-    db: &Path,
-    name: &str,
-    part_name: &str,
-    allow_legacy: bool,
-) -> ResultBox<()> {
-    write_copy_with_part(db, name, part_name, allow_legacy, true)
+pub(crate) fn write_upgrade_copy(db: &Path, name: &str, part_name: &str) -> ResultBox<()> {
+    write_copy_with_part(db, name, part_name, true, true)
 }
 
 fn write_copy_with_part(
@@ -283,11 +442,12 @@ fn write_copy_with_part(
     let result = (|| -> ResultBox<()> {
         let source = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         source.busy_timeout(Duration::from_secs(5))?;
+        let source_schema = schema(&source)?;
         source.execute("VACUUM INTO ?1", [part.to_str().ok_or("无法识别备份路径")?])?;
         drop(source);
         file.sync_all()?;
         drop(file);
-        if !validate_copy(&part, allow_legacy)? {
+        if !validate_copy_against(&part, allow_legacy, Some(&source_schema))? {
             return Err("备份校验失败".into());
         }
         fs::rename(&part, &dest)?;
@@ -301,7 +461,9 @@ fn write_copy_with_part(
         let _ = fs::remove_file(part);
     }
     result?;
-    remember(&dest, stamp(&dest)?, Health::Verified);
+    if !allow_legacy {
+        remember(&dest, stamp(&dest)?, Health::Verified);
+    }
     Ok(())
 }
 
@@ -378,8 +540,23 @@ pub async fn save(State(s): State<Arc<AppState>>, Json(p): Json<Policy>) -> ApiR
     if !p.valid() {
         return Err(ApiError::bad_request("备份周期或份数不正确"));
     }
-    s.db.set_setting(KEY, &serde_json::to_string(&p).map_err(failure)?)
-        .map_err(failure)?;
+    // Serialize the persisted policy with the scheduler's read, copy and
+    // prune operation. Never acknowledge a new retention rule during pruning.
+    let state = s.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = LOCK.try_lock().map_err(|_| {
+            ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "备份或校验正在进行，请稍后保存策略",
+            )
+        })?;
+        state
+            .db
+            .set_setting(KEY, &serde_json::to_string(&p).map_err(failure)?)
+            .map_err(failure)
+    })
+    .await
+    .map_err(failure)??;
     report(s, false).await
 }
 pub fn start(s: Arc<AppState>) {
@@ -435,6 +612,14 @@ mod tests {
         let Json(view) = index(State(state.clone())).await?;
         assert_eq!(view["policy_invalid"], true);
         assert_eq!(view["policy"]["hours"], 0);
+        {
+            let _scheduler = LOCK.lock().unwrap();
+            let err = save(State(state.clone()), Json(DISABLED))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+            assert!(policy(&state).is_err()); // Unacknowledged rule was not persisted.
+        }
         let Json(repaired) = save(State(state.clone()), Json(DISABLED)).await?;
         assert_eq!(repaired["policy_invalid"], false);
         let Json(created) = manual(State(state.clone())).await?;
@@ -477,6 +662,14 @@ mod tests {
             .execute_batch("CREATE TABLE settings(x); CREATE TABLE devices(id);")?;
         let copy = fs::read(&path)?;
         assert_eq!(status(&path), Health::Unchecked);
+        assert_eq!(inspect(&path), Health::Invalid);
+        assert_eq!(status(&path), Health::Invalid);
+        assert_eq!(fs::read(&path)?, copy);
+        // A real application schema verifies, not merely two matching names.
+        fs::remove_file(&path)?;
+        drop(fixture_state(&path));
+        let copy = fs::read(&path)?;
+        assert_eq!(status(&path), Health::Unchecked);
         assert_eq!(inspect(&path), Health::Verified);
         assert_eq!(status(&path), Health::Verified);
         assert_eq!(fs::read(&path)?, copy);
@@ -496,14 +689,89 @@ mod tests {
         fs::remove_dir_all(dir)?;
         Ok(())
     }
+    fn fixture_state(path: &Path) -> Arc<AppState> {
+        let args = std::collections::HashMap::from([
+            ("BMDB".into(), path.to_string_lossy().into_owned()),
+            ("BMUIPASS".into(), "backup-fixture-pass".into()),
+        ]);
+        AppState::new(crate::config::Config::from_map(&args).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn copy_requires_optional_source_schema_and_columns() -> ResultBox<()> {
+        let dir = std::env::temp_dir().join(format!("lv58-optional-{}", crate::auth::new_token()?));
+        fs::create_dir(&dir)?;
+        let db = dir.join("data.sqlite");
+        let state = fixture_state(&db);
+        {
+            let conn = state.db.lock_conn();
+            conn.execute_batch("CREATE TABLE lazy_fixture(id INTEGER, ledger TEXT)")?;
+        }
+        write_copy(&db, "manual-1.sqlite", false)?;
+        let saved = directory(&db).join("manual-1.sqlite");
+        let inventory = schema(&state.db.lock_conn())?;
+        assert!(validate_copy_against(&saved, false, Some(&inventory))?);
+        {
+            let conn = Connection::open(&saved)?;
+            conn.execute_batch("DROP TABLE lazy_fixture; CREATE TABLE lazy_fixture(id INTEGER)")?;
+        }
+        assert!(!validate_copy_against(&saved, false, Some(&inventory))?);
+        Connection::open(&saved)?.execute_batch("DROP TABLE lazy_fixture")?;
+        assert!(!validate_copy_against(&saved, false, Some(&inventory))?);
+        Connection::open(&saved)?
+            .execute_batch("UPDATE settings SET value='invalid' WHERE key='ui_password_hash'")?;
+        assert!(!validate_copy(&saved, false)?);
+        drop(state);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn historical_upgrade_validation_does_not_relax_current_snapshots() -> ResultBox<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lv58-historical-{}", crate::auth::new_token()?));
+        fs::create_dir(&dir)?;
+        let path = dir.join("old.sqlite");
+        drop(fixture_state(&path));
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(
+            "PRAGMA user_version=2; DROP TABLE sms_inbox; DROP TABLE sms_sent;
+            DROP TABLE push_events; DROP TABLE call_records;",
+        )?;
+        // Older versions genuinely predate the SMS/push schema, but their
+        // upgrade copy must not be considered a current operational snapshot.
+        assert!(validate_copy(&path, true)?);
+        assert!(!validate_copy(&path, false)?);
+        write_upgrade_copy(&path, "upgrade-test.sqlite", "upgrade-test.part")?;
+        let old = directory(&path).join("upgrade-test.sqlite");
+        assert!(validate_copy(&old, true)?);
+        assert!(!validate_copy(&old, false)?);
+        // A version that already promised those tables cannot omit them.
+        conn.execute_batch("PRAGMA user_version=4;")?;
+        assert!(!validate_copy(&path, true)?);
+        // The v0 migration supported settings-bearing devices with missing
+        // optional device metadata. Preserve that valid upgrade path.
+        conn.execute_batch(
+            "PRAGMA user_version=0; DROP TABLE devices;
+            CREATE TABLE devices(id INTEGER PRIMARY KEY, ip TEXT UNIQUE);
+            INSERT INTO devices(id,ip) VALUES(42,'192.0.2.1');",
+        )?;
+        assert!(validate_copy(&path, true)?);
+        assert!(!validate_copy(&path, false)?);
+        drop(conn);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn online_wal_and_pruning() -> ResultBox<()> {
         let root = std::env::temp_dir().join(format!("lv55-{}-{}", std::process::id(), now_ts()));
         fs::create_dir(&root)?;
         let db = root.join("demo.db");
+        drop(fixture_state(&db));
         let conn = Connection::open(&db)?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; CREATE TABLE settings(x); CREATE TABLE devices(id); INSERT INTO settings VALUES(42);",
+            "PRAGMA journal_mode=WAL; INSERT INTO settings(key,value) VALUES('sentinel','42');",
         )?;
         let p = Policy { hours: 6, keep: 1 };
         create(&db, false, p, 100)?;
@@ -523,21 +791,29 @@ mod tests {
         assert!(dir.join("auto-101.sqlite").exists());
         // A new candidate that fails validation must leave prior recoverable
         // copies in place and leave no incomplete artifact behind.
-        conn.execute_batch("DROP TABLE devices;")?;
+        let inbox_schema: String = conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='sms_inbox'",
+            [],
+            |r| r.get(0),
+        )?;
+        conn.execute_batch("DROP TABLE sms_inbox;")?;
         assert!(create(&db, true, p, 30101).is_err());
         assert!(dir.join("auto-107.sqlite").is_file());
         assert!(dir.join("auto-101.sqlite").is_file());
         assert!(!dir.join("auto-30101.sqlite.part").exists());
         assert!(!dir.join("auto-30101.sqlite").exists());
-        conn.execute_batch("CREATE TABLE devices(id);")?;
+        conn.execute_batch(&inbox_schema)?;
         create(&db, true, p, 30101)?;
         assert_eq!(list(&dir)?.len(), 2);
         assert!(!dir.join("auto-101.sqlite").exists());
         for name in ["manual-100.sqlite", "auto-30101.sqlite"] {
             assert_eq!(
-                Connection::open(dir.join(name))?
-                    .query_row("SELECT x FROM settings", [], |r| r.get::<_, i64>(0))?,
-                42
+                Connection::open(dir.join(name))?.query_row(
+                    "SELECT value FROM settings WHERE key='sentinel'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "42"
             );
         }
         drop(conn);

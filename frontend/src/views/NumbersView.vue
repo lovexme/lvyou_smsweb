@@ -90,6 +90,7 @@ onMounted(async () => {
   const ok = await authStore.restore()
   if (!stopPoll) return
   if (ok) {
+    void scanStore.restore()
     await devicesStore.refresh()
   } else if (authStore.status === 'guest') {
     router.push('/login')

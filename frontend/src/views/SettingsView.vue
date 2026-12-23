@@ -180,7 +180,7 @@ import SetupDiagnostics from '../components/SetupDiagnostics.vue'
 import ProbePolicyCard from '../components/ProbePolicyCard.vue'
 import { useTheme } from '../composables/useTheme'
 import { useNotice } from '../composables/useNotice'
-import { api, ensureOk, errText, unwrap } from '../api/client'
+import { api, ensureOk, errText, unwrap, requireOk, currentSessionGeneration } from '../api/client'
 import { changePasswordApi } from '../api/endpoints'
 import { healthDescription } from '../utils/setupDiagnostics'
 import { healthApi } from '../api/endpoints'
@@ -226,8 +226,10 @@ async function handleChangePassword() {
     return
   }
   changingPassword.value = true
+  const generation = currentSessionGeneration()
   try {
-    await changePasswordApi(currentPassword.value, newPassword.value)
+    requireOk(unwrap(await changePasswordApi(currentPassword.value, newPassword.value)), '修改密码结果未确认')
+    if (generation !== currentSessionGeneration()) return
     currentPassword.value = ''
     newPassword.value = ''
     confirmPassword.value = ''
@@ -236,9 +238,10 @@ async function handleChangePassword() {
     router.push('/login')
   } catch (e) {
     // 保留输入可修正重试；当前口令错 401 不会被拦截器误踢
+    if (generation !== currentSessionGeneration()) return
     setNotice(errText(e, '修改密码失败'), 'err')
   } finally {
-    changingPassword.value = false
+    if (generation === currentSessionGeneration()) changingPassword.value = false
   }
 }
 

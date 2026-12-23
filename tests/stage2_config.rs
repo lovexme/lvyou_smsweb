@@ -627,6 +627,7 @@ async fn forward_success_failure_per_device_and_validation() {
         .post(
             "/api/devices/batch/forward",
             json!({"device_ids": [id_ok, id_bad, 9999], "confirm": true,
+"expected_instances": {(id_ok.to_string()):fx.state.db.get_device(id_ok).unwrap().unwrap().instance_id,(id_bad.to_string()):fx.state.db.get_device(id_bad).unwrap().unwrap().instance_id,"9999":"old-instance"},
 "forwardUrl": "https://hooks.example.com/sms?token=tok123",
 "notifyUrl": ""}),
         )
@@ -660,7 +661,7 @@ async fn forward_success_failure_per_device_and_validation() {
         let (status, v, _) = fx
             .post(
                 "/api/devices/batch/forward",
-                json!({"device_ids": [id_ok], "confirm": true, "forwardUrl": bad, "notifyUrl": ""}),
+                json!({"device_ids": [id_ok], "expected_instances":{(id_ok.to_string()):fx.state.db.get_device(id_ok).unwrap().unwrap().instance_id},"confirm": true, "forwardUrl": bad, "notifyUrl": ""}),
             )
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} -> {v}");
@@ -748,11 +749,11 @@ async fn backup_restore_identity_confirmation_and_readback() {
     let mut fx = fixture().await;
     let fake = spawn_fake_on(SAMPLE_CONFIG,"127.0.0.1:0").await;
     let id = fx.add_device(&fake);
-    let args = json!({"device_id":id});
+    let args = json!({"device_id":id,"expected_instance_id":fx.state.db.get_device(id).unwrap().unwrap().instance_id});
     let (s, v, raw) = fx.post("/api/config/backups/create",args.clone()).await;
     assert_eq!(s,StatusCode::OK,"{raw}");
     let sid = v["snapshot_id"].as_i64().unwrap();
-    let mut restore = json!({"device_id":id,"snapshot_id":sid});
+    let mut restore = json!({"device_id":id,"snapshot_id":sid,"expected_instance_id":args["expected_instance_id"]});
     let path = "/api/config/backups/restore";
     assert_eq!(fx.post(path,restore.clone()).await.0,StatusCode::BAD_REQUEST);
     restore["confirm"]=json!(true);
@@ -788,14 +789,14 @@ async fn review_restore_no_template() {
     let mut fx = fixture().await;
     let fake = spawn_fake_on(SAMPLE_CONFIG.lines().next().unwrap(),"127.0.0.1:0").await;
     let id = fx.add_device(&fake);
-    let args = json!({"device_id":id});
+    let args = json!({"device_id":id,"expected_instance_id":fx.state.db.get_device(id).unwrap().unwrap().instance_id});
     let (s,v,raw)=fx.post("/api/config/backups/create",args.clone()).await;
     assert_eq!(s,StatusCode::OK,"{raw}");
     let sid = v["snapshot_id"].as_i64().unwrap();
     *fake.state.config.lock().unwrap()=SAMPLE_CONFIG.to_owned();
     let (_,list,_)=fx.post("/api/config/backups/list",args).await;
     assert_eq!(list["items"][0]["restorable"],true);
-    let (s,_,raw)=fx.post("/api/config/backups/restore",json!({"device_id":id,"snapshot_id":sid,"confirm":true})).await;
+    let (s,_,raw)=fx.post("/api/config/backups/restore",json!({"device_id":id,"snapshot_id":sid,"confirm":true,"expected_instance_id":fx.state.db.get_device(id).unwrap().unwrap().instance_id})).await;
     assert_eq!(s,StatusCode::OK,"{raw}");
 }
 
@@ -804,8 +805,8 @@ async fn compare_before_restore_hides_values_and_detects_changes() {
     let mut fx = fixture().await;
     let fake = spawn_fake_on(SAMPLE_CONFIG,"127.0.0.1:0").await;
     let id = fx.add_device(&fake);
-    let (_,created,_) = fx.post("/api/config/backups/create",json!({"device_id":id})).await;
-    let mut req=json!({"device_id":id,"snapshot_id":created["snapshot_id"]});
+    let (_,created,_) = fx.post("/api/config/backups/create",json!({"device_id":id,"expected_instance_id":fx.state.db.get_device(id).unwrap().unwrap().instance_id})).await;
+    let mut req=json!({"device_id":id,"snapshot_id":created["snapshot_id"],"expected_instance_id":fx.state.db.get_device(id).unwrap().unwrap().instance_id});
     let live=r#"{"wps":"current-setting","uip":"192.168.1.1","extra":123}"#;
     *fake.state.config.lock().unwrap()=live.to_owned();
     let (s,diff,raw)=fx.post("/api/config/backups/compare",req.clone()).await;
@@ -822,4 +823,86 @@ async fn compare_before_restore_hides_values_and_detects_changes() {
     *fake.state.config.lock().unwrap()=edited.clone();
     assert_eq!(fx.post("/api/config/backups/restore",req).await.0,StatusCode::CONFLICT);
     assert_eq!(fake.config(),edited);
+}
+
+#[tokio::test]
+async fn regex_preview_rejects_when_raw_spacing_changes_unpreviewed_field() {
+    let mut fx = fixture().await;
+    let original = r#"{"wps":"wifi-fixture","uip":"192.168.1.1","mode":"on","label": "x"}"#;
+    let fake = spawn_fake_on(original,"127.0.0.1:0").await;
+    let id = fx.add_device(&fake);
+    let mut body = json!({"device_ids":[id],"pattern":r#"on|(?<=: ")x"#,"replacement":"new","flags":""});
+    let (status, preview, raw) = fx.post("/api/devices/batch/config/preview",body.clone()).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(preview["previews"][0]["ok"],false,"{raw}");
+    assert!(!raw.contains("wifi-fixture"));
+    body["preview_id"]=preview["preview_id"].clone();
+    let (status, result, raw) = fx.post("/api/devices/batch/config/write",body).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(result["results"][0]["ok"],false,"{raw}");
+    assert_eq!(fake.config(),original);
+}
+
+#[tokio::test]
+async fn stale_selected_instances_reject_forward_and_backup_and_preview() {
+    let mut fx = fixture().await;
+    let fake = spawn_fake_on(SAMPLE_CONFIG,"127.0.0.1:0").await;
+    let id = fx.add_device(&fake);
+    let old = fx.state.db.get_device(id).unwrap().unwrap().instance_id;
+    let mut args = json!({"device_id":id,"expected_instance_id":old});
+    let (status, result, raw) = fx.post("/api/config/backups/create",args.clone()).await;
+    assert_eq!(status, StatusCode::OK,"{raw}");
+    args["snapshot_id"] = result["snapshot_id"].clone();
+    args["confirm"] = json!(true);
+    // Same numeric id, different physical instance. No stale action may touch it.
+    fx.state.db.0.lock().unwrap().execute("UPDATE devices SET instance_id='replacement' WHERE id=?1",[id]).unwrap();
+    for path in ["list","create","compare","restore"] {
+        assert_eq!(fx.post(&format!("/api/config/backups/{path}"),args.clone()).await.0,StatusCode::CONFLICT);
+    }
+    let forward = json!({"device_ids":[id],"expected_instances":{(id.to_string()):old},"confirm":true,
+        "forwardUrl":"https://example.com/new","notifyUrl":""});
+    assert_eq!(fx.post("/api/devices/batch/forward",forward).await.0,StatusCode::CONFLICT);
+    assert!(fake.forward_form().is_empty());
+    let config = json!({"device_ids":[id],"expected_instances":{(id.to_string()):old},"pattern":"dev1","replacement":"node1"});
+    assert_eq!(fx.post("/api/devices/batch/config/preview",config.clone()).await.0,StatusCode::CONFLICT);
+    assert_eq!(fx.post("/api/devices/batch/config/read",config).await.0,StatusCode::CONFLICT);
+    assert_eq!(fake.config(),SAMPLE_CONFIG);
+    let no_identity = json!({"device_ids":[id],"confirm":true,"forwardUrl":"https://example.com/new"});
+    assert_eq!(fx.post("/api/devices/batch/forward",no_identity).await.0,StatusCode::BAD_REQUEST);
+    assert_eq!(fx.post("/api/config/backups/create",json!({"device_id":id})).await.0,StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn regex_preview_does_not_silently_edit_quoted_or_compound_secrets() {
+    let mut fx = fixture().await;
+    // Raw regex hits the secret suffix; masked regex instead hits the mask.
+    // Both would produce the same displayed change, so the guard must compare
+    // the exact hidden credential ranges (not only visible candidate hashes).
+    let original = r#"{"wps":"wifi-keep","uip":"192.168.1.1","name":"old","note":"bot_token='foo \"bar'"}"#;
+    let fake = spawn_fake_on(original, "127.0.0.1:0").await;
+    let id = fx.add_device(&fake);
+    let mut body = json!({"device_ids":[id],"pattern":r#"bar(?=')|\*{3}(?=')|old"#,"replacement":"new","flags":""});
+    let (status, preview, raw) = fx.post("/api/devices/batch/config/preview",body.clone()).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(preview["previews"][0]["ok"],false,"{raw}");
+    assert!(preview["previews"][0]["error"].as_str().unwrap_or("").contains("敏感"),"{raw}");
+    assert!(!raw.contains("foo"));
+    body["preview_id"]=preview["preview_id"].clone();
+    let (status, result, raw)=fx.post("/api/devices/batch/config/write",body).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(result["results"][0]["ok"],false,"{raw}");
+    assert_eq!(fake.config(),original);
+}
+
+#[tokio::test]
+async fn regex_preview_rejects_duplicate_json_keys() {
+    let mut fx = fixture().await;
+    let original = r#"{"wps":"wifi-keep","uip":"192.168.1.1","name":"old","label":"second","name":"current"}"#;
+    let fake = spawn_fake_on(original,"127.0.0.1:0").await;
+    let id = fx.add_device(&fake);
+    let (status, preview, raw)=fx.post("/api/devices/batch/config/preview",json!({"device_ids":[id],"pattern":"current","replacement":"new","flags":""})).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(preview["previews"][0]["ok"],false,"{raw}");
+    assert!(preview["previews"][0]["error"].as_str().unwrap_or("").contains("重复字段"),"{raw}");
+    assert_eq!(fake.config(),original);
 }

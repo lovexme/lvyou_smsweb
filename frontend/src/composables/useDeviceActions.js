@@ -40,6 +40,7 @@ const notifyUrlInput = ref('')
 const forwardResults = ref([])
 const forwardBusy = ref(false)
 const _forwardIds = ref([])
+let forwardInstances = null
 
 // P1-14 会话失效/登出统一清理：重启结果、SIM 输入、转发 URL
 // （可能带 token）与确认集快照全部清并关弹窗。
@@ -62,6 +63,7 @@ export function resetDeviceActionsSession() {
   forwardResults.value = []
   forwardBusy.value = false
   _forwardIds.value = []
+  forwardInstances = null
 }
 registerSessionReset(resetDeviceActionsSession)
 
@@ -99,23 +101,27 @@ export function useDeviceActions() {
   }
 
   async function renameDevice(device) {
+    const seq = _sessionSeq
+    const target = { ...device }
     const name = await dialogStore.prompt({
       title: '修改设备别名',
       label: '请输入设备别名（最多 24 字，可清空）：',
       defaultValue: device.alias || '',
       placeholder: '别名'
     })
-    if (name === null) return
+    if (name === null || seq !== _sessionSeq) return
     if (name.trim().length > 24) {
       setNotice('别名最多 24 字', 'err')
       return
     }
-    await devicesStore.rename(device, name)
+    await devicesStore.rename(target, name)
   }
 
   // groupOverride 供拖拽分组（DeviceGrid drop）直接传目标分组；
   // 无 override 时弹输入框（原版行为）。
   async function setGroup(device, groupOverride) {
+    const seq = _sessionSeq
+    const target = { ...device }
     let group = groupOverride
     if (group === undefined || group === null) {
       group = await dialogStore.prompt({
@@ -126,11 +132,16 @@ export function useDeviceActions() {
       })
       if (group === null) return
     }
+    if (seq !== _sessionSeq) return
+    if (String(group).trim() === "all") {
+      setNotice("all 为全部分组保留名称，请使用其他名称", "err")
+      return
+    }
     if (String(group).trim().length > 64) {
       setNotice('分组名最多 64 字', 'err')
       return
     }
-    await devicesStore.regroup(device, group)
+    await devicesStore.regroup(target, group)
   }
 
   async function deleteDevice(device) {
@@ -475,6 +486,11 @@ export function useDeviceActions() {
   function openForwardModal() {
     const ids = _guardBatch('批量转发配置')
     if (!ids) return
+    if (ids.some(id => !devicesStore.selectedInstances[id])) {
+      setNotice('缺少设备身份，请取消选择并重新勾选设备。', 'warn')
+      return
+    }
+    forwardInstances = Object.fromEntries(ids.map(id => [id, devicesStore.selectedInstances[id]]))
     _forwardIds.value = ids
     forwardResults.value = []
     showForwardModal.value = true
@@ -485,6 +501,7 @@ export function useDeviceActions() {
     showForwardModal.value = false
     forwardResults.value = []
     _forwardIds.value = []
+    forwardInstances = null
   }
 
   function _validateForwardUrl(label, value) {
@@ -525,7 +542,7 @@ export function useDeviceActions() {
     forwardBusy.value = true
     const seq = _sessionSeq
     try {
-      const resp = await batchForwardDevices(ids, forwardUrl, notifyUrl)
+      const resp = await batchForwardDevices({ device_ids: ids, expected_instances: forwardInstances, forwardUrl, notifyUrl })
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
       const results = Array.isArray(data.results) ? data.results : []
@@ -587,6 +604,7 @@ export function useDeviceActions() {
     applySimBatch,
     showForwardModal,
     forwardTargetCount: computed(() => _forwardIds.value.length),
+    forwardSelectionSnapshot: () => ({ ids: [..._forwardIds.value], instances: { ...forwardInstances } }),
     forwardUrlInput,
     notifyUrlInput,
     forwardResults,

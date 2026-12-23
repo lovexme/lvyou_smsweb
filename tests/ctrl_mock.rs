@@ -316,3 +316,14 @@ fn redact_masks_secrets() {
     );
     assert!(!redact("Authorization: Digest response=\"deadbeef\"").contains("deadbeef"));
 }
+
+#[test]
+fn redact_quoted_and_compound_secrets() {
+    let fixture = r#"{"wifi_password":"one two&three\"four'five","custom_token":"abc def","note":"safe"}"#;
+    let result = redact(fixture);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&result).unwrap()["wifi_password"], "***");
+    assert!(!result.contains("three"));
+    assert!(!result.contains("def"));
+    assert_eq!(redact("Authorization: Bearer fixture-token"), "Authorization: Bearer ***");
+    assert!(!redact("Authorization: Digest response=\"private\"").contains("private"));
+}

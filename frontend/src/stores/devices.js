@@ -99,6 +99,15 @@ export const useDevicesStore = defineStore('devices', () => {
   }
 
   function _applyDevicePage(devPage) {
+    // A row id may be recycled after rescanning. Do not present the new
+    // instance as selected; IDs from other pages keep their old binding.
+    const page = new Map(devPage.items.map(d => [d.id, d.instance_id]))
+    const valid = selectedIds.value.filter(id =>
+      !page.has(id) || (!!selectedInstances.value[id] && page.get(id) === selectedInstances.value[id]))
+    if (valid.length !== selectedIds.value.length) {
+      replaceSelection(valid)
+      useNoticeStore().set('部分已选设备身份变化，已取消这些选择，请重新确认。', 'warn')
+    }
     devices.value = devPage.items
     devicesTotal.value = devPage.total
     devicesOnline.value = devPage.onlineCount || 0
@@ -281,7 +290,7 @@ export const useDevicesStore = defineStore('devices', () => {
 
   function _assertOk(response, fallback) {
     const data = (response && response.data) || {}
-    if (data.ok === false) {
+    if (data.ok !== true) {
       throw new Error(data.detail || data.error || fallback)
     }
     return data
@@ -289,26 +298,42 @@ export const useDevicesStore = defineStore('devices', () => {
 
   async function rename(device, alias) {
     const notice = useNoticeStore()
+    const session = deleteSession
+    const expected = device.instance_id
+    if (!expected?.trim()) {
+      notice.set('缺少设备身份，请刷新列表后重试。', 'warn')
+      return false
+    }
     try {
-      _assertOk(await setDeviceAlias(device.id, alias), '更新别名失败')
+      const response = await setDeviceAlias(device.id, alias, expected)
+      if (session !== deleteSession) return false
+      _assertOk(response, '更新别名失败')
       notice.set('已更新别名', 'ok')
       await refresh()
       return true
     } catch (e) {
-      notice.set(apiErrorText(e, '更新别名失败'), 'err')
+      if (session === deleteSession) notice.set(apiErrorText(e, '更新别名失败'), 'err')
       return false
     }
   }
 
   async function regroup(device, group) {
     const notice = useNoticeStore()
+    const session = deleteSession
+    const expected = device.instance_id
+    if (!expected?.trim()) {
+      notice.set('缺少设备身份，请刷新列表后重试。', 'warn')
+      return false
+    }
     try {
-      _assertOk(await setDeviceGroup(device.id, group), '更新分组失败')
+      const response = await setDeviceGroup(device.id, group, expected)
+      if (session !== deleteSession) return false
+      _assertOk(response, '更新分组失败')
       notice.set('已更新分组', 'ok')
       await refresh()
       return true
     } catch (e) {
-      notice.set(apiErrorText(e, '更新分组失败'), 'err')
+      if (session === deleteSession) notice.set(apiErrorText(e, '更新分组失败'), 'err')
       return false
     }
   }

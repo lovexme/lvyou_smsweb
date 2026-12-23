@@ -651,7 +651,7 @@ async fn p1_1_confirm_gates_and_p1_8_delete_ok_semantics() {
     let (s, v, raw) = fx
         .post(
             "/api/devices/batch/forward",
-            json!({"device_ids": [id], "forwardUrl": "https://new.example.com/hook",
+            json!({"device_ids": [id], "expected_instances":{(id.to_string()):fx.state.db.get_device(id).unwrap().unwrap().instance_id},"forwardUrl": "https://new.example.com/hook",
                    "confirm": true}),
         )
         .await;
@@ -704,7 +704,7 @@ async fn forward_case(config: &str, persist: bool, target: &str) -> Value {
     let (s, v, raw) = fx
         .post(
             "/api/devices/batch/forward",
-            json!({"device_ids": [id], "forwardUrl": target, "confirm": true}),
+            json!({"device_ids": [id], "expected_instances":{(id.to_string()):fx.state.db.get_device(id).unwrap().unwrap().instance_id},"forwardUrl": target, "confirm": true}),
         )
         .await;
     assert_eq!(s, StatusCode::OK, "{raw}");

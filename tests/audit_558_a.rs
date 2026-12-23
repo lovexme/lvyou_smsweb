@@ -287,17 +287,15 @@ async fn preview_cannot_bypass_redaction_by_renaming_secret_key() {
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     let p = &v["previews"][0];
-    assert_eq!(p["ok"], json!(true), "{raw}");
-    assert_eq!(p["changed"], json!(true), "{raw}");
-    assert_eq!(p["hits"], json!(3), "{raw}");
+    assert_eq!(p["ok"], json!(false), "{raw}");
+    assert!(p["error"].as_str().unwrap_or("").contains("敏感"), "{raw}");
     for secret in ["wifi-secret-999", "admin-pass-888", "tok-secret-777"] {
         assert!(
             !raw.contains(secret),
             "预览响应（含 original/replaced/diff）不得泄漏明文 {secret}: {raw}"
         );
     }
-    let replaced = p["replaced"].as_str().unwrap();
-    assert!(replaced.contains("\"plain_wps\":\"***\""), "{replaced}");
+    assert!(p.get("replaced").is_none(), "{raw}");
 
     // 补一条审计校验：config_preview 应落库审计记录。
     let (audit_status, audit_v, audit_raw) = fx.get("/api/audit?action=config_preview").await;

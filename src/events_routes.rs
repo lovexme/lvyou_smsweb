@@ -61,6 +61,7 @@ struct EvView {
     device_id: Option<i64>,
     instance_id: String,
     dev_id: String,
+    source_ip: String,
     slot: Option<i64>,
     peer: String,
     raw: Value,
@@ -78,6 +79,7 @@ impl EvView {
             device_id: ev.device_id,
             instance_id: ev.instance_id.clone(),
             dev_id: ev.dev_id.trim().to_string(),
+            source_ip: ev.source_ip.clone(),
             slot: ev.slot,
             peer: ev.peer.trim().to_string(),
             raw: ev.raw.clone(),
@@ -169,6 +171,16 @@ impl EvView {
         }
         self.raw_str(&["devId", "dev_id", "dev_id_text"])
     }
+    // Unknown devices cannot be joined across transport sources. If no
+    // source is available at all, preserve events individually.
+    fn unbound_key(&self) -> String {
+        let source = self.source_ip.parse::<std::net::IpAddr>()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|_| format!("event#{}", self.id));
+        let id = self.dev_id();
+        format!("unbound:{}:{}:{}|", source, id.len(), id)
+    }
+
 }
 
 // ---------- 建表兜底 / 列名自适应 ----------
@@ -287,20 +299,10 @@ struct CallRow {
     ended_ts: i64,
 }
 
-fn resolve_device_id(conn: &rusqlite::Connection, ev: &EvView) -> Result<Option<i64>, String> {
-    if let Some(id) = ev.device_id.filter(|i| *i > 0) {
-        return Ok(Some(id));
-    }
-    let dev = ev.dev_id();
-    if dev.is_empty() {
-        return Ok(None);
-    }
-    conn.query_row(
-        "SELECT id FROM devices WHERE devId=?1",
-        rusqlite::params![dev],
-        |r| r.get::<_, i64>(0),
-    )
-    .optional().map_err(|e| e.to_string())
+fn resolve_device_id(_conn: &rusqlite::Connection, ev: &EvView) -> Result<Option<i64>, String> {
+    // Ingress already resolved and bound the instance. Do not re-resolve
+    // an unknown event against a later registration.
+    Ok(ev.device_id.filter(|i| *i > 0))
 }
 
 /// 找可聚合的已有通话：同设备（device_id 或 dev_id_text）+同方向，
@@ -323,7 +325,7 @@ fn find_call(
              FROM call_records \
              WHERE direction=?1 AND COALESCE(instance_id,'')=?11 \
                AND ((?2 IS NOT NULL AND device_id=?2) \
-                    OR ((?2 IS NULL OR device_id IS NULL) AND ?3<>'' AND dev_id_text=?3)) \
+                    OR (?2 IS NULL AND device_id IS NULL AND dev_id_text=?3 AND substr(call_key,1,length(?12))=?12)) \
                AND (?4 IS NULL OR slot IS NULL OR slot=?4) \
                AND (?5='' OR COALESCE(peer,'')='' OR peer=?5) \
                AND (started_ts=?6
@@ -349,6 +351,7 @@ fn find_call(
                 ev.raw_i64(&["telStartTs", "tel_start_ts"]) > 0,
                 matches!(ev.msg_type, 601 | 620),
                 ev.instance_id,
+                ev.unbound_key(),
             ],
             |r| {
                 Ok(CallRow {
@@ -365,6 +368,10 @@ fn find_call(
         .optional()
         .map_err(|e| e.to_string())?;
     Ok(row)
+}
+
+fn epoch_seconds(ts: i64) -> i64 {
+    if ts > 10_000_000_000 { ts / 1000 } else { ts }
 }
 
 fn duration(answered_ts: i64, ended_ts: i64) -> i64 {
@@ -388,9 +395,9 @@ fn apply_call_event(
     let slot = ev.slot();
     let peer = ev.peer();
     let ts = ev.ts();
-    let tel_start = ev.raw_i64(&["telStartTs", "tel_start_ts"]);
-    let tel_connected = ev.raw_i64(&["telConnectedTs", "tel_connected_ts"]);
-    let tel_end = ev.raw_i64(&["telEndTs", "tel_end_ts"]);
+    let tel_start = epoch_seconds(ev.raw_i64(&["telStartTs", "tel_start_ts"]));
+    let tel_connected = epoch_seconds(ev.raw_i64(&["telConnectedTs", "tel_connected_ts"]));
+    let tel_end = epoch_seconds(ev.raw_i64(&["telEndTs", "tel_end_ts"]));
     let started = if tel_start > 0 { tel_start } else { ts };
     let answered = if tel_connected > 0 {
         tel_connected
@@ -460,7 +467,7 @@ fn apply_call_event(
             // device+slot+direction+锚点（peer 后补不改 key）。
             let dev_key = match device_id {
                 Some(id) => format!("dev#{id}|instance:{}", ev.instance_id),
-                None => format!("devId:{dev_id_text}"),
+                None => ev.unbound_key(),
             };
             // 估计起点可能在后续事件中校正，避免它占用下一通明确起点的键。
             let suffix = if tel_start == 0 { "|estimated" } else { "" };
@@ -581,7 +588,7 @@ fn apply_ack_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(), Strin
     let sql = format!(
         "SELECT id,COALESCE(state,''),COALESCE(answered_ts,0) FROM call_records \
          WHERE state NOT IN ('ended','failed'){direction_filter} \
-           AND ((?1 IS NOT NULL AND device_id=?1) OR ((?1 IS NULL OR device_id IS NULL) AND ?2<>'' AND dev_id_text=?2)) \
+           AND ((?1 IS NOT NULL AND device_id=?1) OR (?1 IS NULL AND device_id IS NULL AND dev_id_text=?2 AND substr(call_key,1,length(?7))=?7)) \
            AND COALESCE(instance_id,'')=?6 AND (?5 IS NULL OR slot=?5) AND started_ts<=?3 \
            AND ABS(COALESCE(updated_ts,0)-?3)<=?4 \
          LIMIT 2"
@@ -589,7 +596,7 @@ fn apply_ack_event(conn: &rusqlite::Connection, ev: &EvView) -> Result<(), Strin
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let mut rows = stmt
         .query_map(
-            rusqlite::params![device_id, dev_id_text, ts, ACK_WINDOW_SECS, ev.slot(), ev.instance_id],
+            rusqlite::params![device_id, dev_id_text, ts, ACK_WINDOW_SECS, ev.slot(), ev.instance_id, ev.unbound_key()],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,

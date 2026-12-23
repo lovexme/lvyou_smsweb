@@ -170,7 +170,7 @@ fn prepare(conn: &mut Connection, config: &Config, require: bool) -> ResultBox<(
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let name = format!("{}{stamp}.sqlite", prefix());
     let part_name = format!("{}work.sqlite.part", prefix());
-    snapshots::write_upgrade_copy(&config.db_path, &name, &part_name, legacy).map_err(|e| {
+    snapshots::write_upgrade_copy(&config.db_path, &name, &part_name).map_err(|e| {
         format!("创建升级保护副本失败: {e}。如有未关联的完整升级副本，请先核验并移到独立磁盘腾出空间；程序不会自动删除完整副本")
     })?;
     if legacy {

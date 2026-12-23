@@ -2,7 +2,7 @@ import { ref } from 'vue'
 import { canUpgrade, isPending, mergeUpgradeResults } from '../utils/ota555'
 import { storeToRefs } from 'pinia'
 
-import { BATCH_MAX, apiErrorText, checkOtaBatch, upgradeOtaBatch } from '../api/endpoints'
+import { BATCH_MAX, apiErrorText, checkOtaBatch, upgradeOtaBatch, resolveOtaPending } from '../api/endpoints'
 import { useDevicesStore, useDialogStore } from '../stores'
 import { isTimeoutError, otaPhaseMessage } from '../utils/v511'
 import { registerSessionReset } from '../utils/sessionReset'
@@ -26,6 +26,7 @@ const otaPhaseText = ref('')
 const otaUpgradeLaunched = ref(false)
 // 检查快照设备集：升级/复查以此为准，选择集事后变更不串台。
 const _checkIds = ref([])
+const _checkInstances = ref({})
 let _checkSeq = 0
 
 // P1-14 会话失效/登出统一清理：OTA 结果/阶段/检查快照清并关
@@ -40,6 +41,7 @@ export function resetOtaSession() {
   otaPhaseText.value = ''
   otaUpgradeLaunched.value = false
   _checkIds.value = []
+  _checkInstances.value = {}
 }
 registerSessionReset(resetOtaSession)
 
@@ -56,7 +58,7 @@ export function useOta() {
   const { setNotice } = useNotice()
   const devicesStore = useDevicesStore()
   const dialogStore = useDialogStore()
-  const { selectedIds, selectedCount } = storeToRefs(devicesStore)
+  const { selectedIds, selectedCount, selectedInstances } = storeToRefs(devicesStore)
 
   function openOtaModal() {
     if (!selectedCount.value) {
@@ -68,7 +70,8 @@ export function useOta() {
       return
     }
     otaResults.value = []
-    _checkIds.value = []
+    _checkIds.value = [...selectedIds.value]
+    _checkInstances.value = { ...selectedInstances.value }
     otaUpgradeLaunched.value = false
     _setPhase('idle')
     showOtaModal.value = true
@@ -79,6 +82,7 @@ export function useOta() {
     showOtaModal.value = false
     otaResults.value = []
     _checkIds.value = []
+    _checkInstances.value = {}
     otaUpgradeLaunched.value = false
     _setPhase('idle')
     _checkSeq++
@@ -86,7 +90,7 @@ export function useOta() {
 
   async function checkOta() {
     if (otaChecking.value || otaUpgrading.value) return
-    const ids = _checkIds.value.length ? [..._checkIds.value] : [...selectedIds.value]
+    const ids = [..._checkIds.value]
     if (!ids.length) {
       setNotice('请先勾选设备', 'err')
       return
@@ -102,7 +106,9 @@ export function useOta() {
     otaChecking.value = true
     _setPhase(isRecheck ? 'rechecking' : 'checking')
     try {
-      const response = await checkOtaBatch(ids)
+      const instances = Object.fromEntries(ids.map(id => [id, _checkInstances.value[id]]))
+      if (ids.some(id => !instances[id])) throw new Error('设备身份缺失，请重新选择')
+      const response = await checkOtaBatch(ids, instances)
       if (seq !== _checkSeq) return
       const data = (response && response.data) || {}
       _checkIds.value = ids
@@ -129,6 +135,34 @@ export function useOta() {
           : 'check-failed'
       const text = _setPhase(phase, timeout ? '' : apiErrorText(e, 'OTA 检查失败'))
       setNotice(text, 'err')
+    } finally {
+      if (seq === _checkSeq) otaChecking.value = false
+    }
+  }
+
+  async function resolvePending(r) {
+    if (otaChecking.value || otaUpgrading.value || !r.pending_claim || !r.instance_id || !r.currentVer || !r.newVer) return
+    const seq = _checkSeq
+    const ok = await dialogStore.confirm({
+      title: '确认解除升级保护',
+      message: `请先通过设备本身确认 #${r.id} 已停止升级且版本仍为 ${r.currentVer}。仅解除此前升级占位，不会立即下发升级。若设备仍在升级，解除保护后重新升级可能损坏固件。`,
+      confirmText: '我已核实，解除保护',
+      danger: true
+    })
+    if (!ok || seq !== _checkSeq || otaChecking.value || otaUpgrading.value) return
+    otaChecking.value = true
+    try {
+      const response = await resolveOtaPending({
+        deviceId: r.id, expected_instance_id: r.instance_id,
+        expected_current: r.currentVer, expected_candidate: r.newVer, pending_claim: r.pending_claim
+      })
+      if (seq !== _checkSeq) return
+      if (response?.data?.ok !== true) throw new Error('解除保护结果未确认')
+      // Require a fresh read and new explicit confirmation before sending any command.
+      otaResults.value = []
+      setNotice('已解除保护，需重新检查版本后确认升级。', 'warn')
+    } catch (e) {
+      if (seq === _checkSeq) setNotice(apiErrorText(e, '无法解除升级保护，请重新检查'), 'err')
     } finally {
       if (seq === _checkSeq) otaChecking.value = false
     }
@@ -221,6 +255,7 @@ export function useOta() {
     openOtaModal,
     closeOtaModal,
     checkOta,
+    resolvePending,
     upgradeOta
   }
 }

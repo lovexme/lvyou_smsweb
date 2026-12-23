@@ -257,6 +257,21 @@ impl Config {
             "code" => (true, false, false),
             _ => return Err(ConfigError("BMSETUPMODE 只支持 open、lan 或 code".into())),
         };
+        let auth_cookie_name = get("BMAUTHCOOKIE").unwrap_or_else(|| "board_mgr_auth".to_string());
+        let csrf_cookie_name = get("BMCSRFCOOKIE").unwrap_or_else(|| "board_mgr_csrf".to_string());
+        // RFC 6265 cookie-name uses HTTP token; rejecting invalid names here
+        // avoids silently constructing cookies that the browser will discard.
+        let valid_cookie_name = |name: &str| {
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric()
+                    || b"!#$%&'*+-.^_`|~".contains(&b))
+        };
+        if !valid_cookie_name(&auth_cookie_name) || !valid_cookie_name(&csrf_cookie_name) {
+            return Err(ConfigError("BMAUTHCOOKIE 和 BMCSRFCOOKIE 必须为有效的 HTTP token 名称".into()));
+        }
+        if auth_cookie_name == csrf_cookie_name {
+            return Err(ConfigError("BMAUTHCOOKIE 和 BMCSRFCOOKIE 不能同名".into()));
+        }
         let cfg = Config {
             ui_user,
             ui_pass,
@@ -275,8 +290,8 @@ impl Config {
                 .filter(|v| !v.trim().is_empty())
                 .map(PathBuf::from),
             token_ttl_seconds,
-            auth_cookie_name: get("BMAUTHCOOKIE").unwrap_or_else(|| "board_mgr_auth".to_string()),
-            csrf_cookie_name: get("BMCSRFCOOKIE").unwrap_or_else(|| "board_mgr_csrf".to_string()),
+            auth_cookie_name,
+            csrf_cookie_name,
             cookie_secure: get("BMCOOKIESECURE").map(|v| truthy(&v)).unwrap_or(false),
             cookie_samesite,
             port,
@@ -367,6 +382,17 @@ impl Config {
     }
 
     fn validate_cookie(&self) -> Result<(), ConfigError> {
+        let auth_name = self.auth_cookie_name.to_ascii_lowercase();
+        let csrf_name = self.csrf_cookie_name.to_ascii_lowercase();
+        // Browser cookie-name prefixes impose additional attribute requirements.
+        let requires_secure = |name: &str| name.starts_with("__secure-")
+            || name.starts_with("__host-") || name.starts_with("__http-");
+        if !self.cookie_secure && (requires_secure(&auth_name) || requires_secure(&csrf_name)) {
+            return Err(ConfigError("Cookie 的 __Secure-/__Host-/__Http- 名称前缀需要 BMCOOKIESECURE=1".into()));
+        }
+        if csrf_name.starts_with("__http-") || csrf_name.starts_with("__host-http-") {
+            return Err(ConfigError("BMCSRFCOOKIE 必须允许前端读取，不能使用 __Http-/__Host-Http- 前缀".into()));
+        }
         if self.cookie_samesite == "none" && !self.cookie_secure {
             return Err(ConfigError(
                 "BMCOOKIESAMESITE=none 需要 BMCOOKIESECURE=1；浏览器会拒绝明文 HTTP 下的 SameSite=None cookie"
@@ -519,6 +545,28 @@ mod tests {
         }
         map.remove("BMPUSHRETENTIONDAYS");
         map.insert("BMUIUSER".into(), "  ".into());
+        assert!(Config::from_map(&map).is_err());
+    }
+
+    #[test]
+    fn cookie_names_must_be_distinct_http_tokens() {
+        let mut map = HashMap::new();
+        for key in ["BMAUTHCOOKIE", "BMCSRFCOOKIE"] {
+            for value in ["", "bad cookie", "name=value", "name;value", "中文", "name\nvalue", "name:value"] {
+                map.insert(key.into(), value.into());
+                assert!(Config::from_map(&map).is_err(), "{key}: {value:?}");
+            }
+            map.remove(key);
+        }
+        map.insert("BMAUTHCOOKIE".into(), "board_mgr_csrf".into());
+        assert!(Config::from_map(&map).is_err());
+        map.insert("BMCSRFCOOKIE".into(), "csrf.+_fixture".into());
+        assert_eq!(Config::from_map(&map).unwrap().csrf_cookie_name, "csrf.+_fixture");
+        map.insert("BMCSRFCOOKIE".into(), "__Host-csrf".into());
+        assert!(Config::from_map(&map).is_err());
+        map.insert("BMCOOKIESECURE".into(), "1".into());
+        assert!(Config::from_map(&map).is_ok());
+        map.insert("BMCSRFCOOKIE".into(), "__Http-csrf".into());
         assert!(Config::from_map(&map).is_err());
     }
 

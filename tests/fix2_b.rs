@@ -304,8 +304,8 @@ async fn regex_write_blocks_when_hitting_redacted_secret_value() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{praw}");
-    assert_eq!(pv["previews"][0]["ok"], json!(true), "{praw}");
-    assert_eq!(pv["previews"][0]["changed"], json!(true), "{praw}");
+    assert_eq!(pv["previews"][0]["ok"], json!(false), "{praw}");
+    assert!(pv["previews"][0]["error"].as_str().unwrap_or("").contains("敏感"), "{praw}");
     assert!(!praw.contains("wifi-secret-123"), "预览不应泄漏密钥: {praw}");
 
     let preview_id = pv["preview_id"].as_str().unwrap().to_string();
@@ -443,8 +443,8 @@ async fn regex_write_blocks_when_hitting_url_secret_token() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{praw}");
-    assert_eq!(pv["previews"][0]["ok"], json!(true), "{praw}");
-    assert_eq!(pv["previews"][0]["changed"], json!(true), "{praw}");
+    assert_eq!(pv["previews"][0]["ok"], json!(false), "{praw}");
+    assert!(pv["previews"][0]["error"].as_str().unwrap_or("").contains("敏感"), "{praw}");
     assert!(!praw.contains("abc123"), "预览不应泄漏 URL token: {praw}");
     let preview_id = pv["preview_id"].as_str().unwrap().to_string();
 
@@ -533,8 +533,8 @@ async fn regex_write_nested_secret_object_allows_non_secret_and_blocks_password(
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{praw}");
-    assert_eq!(pv["previews"][0]["ok"], json!(true), "{praw}");
-    assert_eq!(pv["previews"][0]["changed"], json!(true), "{praw}");
+    assert_eq!(pv["previews"][0]["ok"], json!(false), "{praw}");
+    assert!(pv["previews"][0]["error"].as_str().unwrap_or("").contains("敏感"), "{praw}");
     assert!(!praw.contains("pw123"), "预览不应泄漏 auth.password: {praw}");
     let preview_id = pv["preview_id"].as_str().unwrap().to_string();
 
@@ -658,8 +658,8 @@ async fn regex_write_blocks_when_hitting_redacted_plain_string_fragments() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{praw}");
-    assert_eq!(pv["previews"][0]["ok"], json!(true), "{praw}");
-    assert_eq!(pv["previews"][0]["changed"], json!(true), "{praw}");
+    assert_eq!(pv["previews"][0]["ok"], json!(false), "{praw}");
+    assert!(pv["previews"][0]["error"].as_str().unwrap_or("").contains("敏感"), "{praw}");
     assert!(!praw.contains("abc123"), "预览不应泄漏 Bearer 片段: {praw}");
     let preview_id = pv["preview_id"].as_str().unwrap().to_string();
     let (status, wv, wraw) = fx

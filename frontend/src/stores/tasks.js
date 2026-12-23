@@ -91,7 +91,7 @@ export function trackBatches(client) {
     const key = taskHistory.start(config)
     if (key) active.set(config, key)
     return config
-  })
+  }, error => { throw error }, { synchronous: true })
   client.interceptors.response.use(response => {
     taskHistory.finish(active.get(response.config), response)
     return response

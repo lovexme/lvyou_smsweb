@@ -60,13 +60,14 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
         "SELECT id, COALESCE(NULLIF(alias,''),NULLIF(devId,''),ip,''),
          CAST(COALESCE(lastSeen,0) AS INTEGER), COALESCE(sim1_status,''),COALESCE(sim2_status,''),
          CAST(COALESCE(sim1signal,0) AS INTEGER), CAST(COALESCE(sim2signal,0) AS INTEGER),
-         COALESCE(identity_unconfirmed,0),COALESCE(instance_id,'') FROM devices ORDER BY id",
+         COALESCE(identity_unconfirmed,0),COALESCE(instance_id,''),ip FROM devices ORDER BY id",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         out.total += 1;
         let last: i64 = r.get(2)?;
-        let online = derived_status_with_window(last, now, window) == "online";
+        let displaced = r.get::<_, String>(9)?.starts_with("__stale_");
+        let online = !displaced && derived_status_with_window(last, now, window) == "online";
         let start_signal = out.signal;
         let start_count = out.count;
         let mut issues = Vec::new();
@@ -75,7 +76,9 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
         }
         if !online {
             issues.push(
-                if last == 0 {
+                if displaced {
+                    "设备地址已被其他设备占用"
+                } else if last == 0 {
                     "尚无在线记录"
                 } else {
                     "超过在线时间窗"
@@ -273,11 +276,11 @@ fn summary(db: &Connection, now: i64, window: i64) -> Result<Value> {
 fn status_only(db: &Connection, now: i64, window: i64) -> Result<Value> {
     let mut stmt = db.prepare(
         "SELECT id, COALESCE(NULLIF(alias,''),NULLIF(devId,''),ip,''),
-         CAST(COALESCE(lastSeen,0) AS INTEGER),COALESCE(instance_id,'') FROM devices ORDER BY id",
+         CAST(COALESCE(lastSeen,0) AS INTEGER),COALESCE(instance_id,''),ip FROM devices ORDER BY id",
     )?;
     let devices = stmt
         .query_map([], |r| {
-            let online = derived_status_with_window(r.get(2)?, now, window) == "online";
+            let online = !r.get::<_, String>(4)?.starts_with("__stale_") && derived_status_with_window(r.get(2)?, now, window) == "online";
             Ok(
                 json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"online":online,
                 "instance_id":r.get::<_,String>(3)?}),

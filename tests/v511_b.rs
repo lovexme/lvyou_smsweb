@@ -597,7 +597,7 @@ async fn forward_unconfirmed_not_counted_and_readback() {
     let id = fx.device_id;
     let url = "https://hooks.example.com/sms";
     let forward = |fx: &Fixture| {
-        let body = json!({"device_ids": [id], "confirm": true, "forwardUrl": url, "notifyUrl": ""});
+        let body = json!({"device_ids": [id], "expected_instances":{(id.to_string()):fx.state.db.get_device(id).unwrap().unwrap().instance_id},"confirm": true, "forwardUrl": url, "notifyUrl": ""});
         let app = fx.app.clone();
         let cookie = fx.cookie.clone();
         let csrf = fx.csrf.clone();

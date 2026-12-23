@@ -683,10 +683,11 @@ async fn alias_and_group_update_validation_audit() {
         ..Default::default()
     });
 
+    let instance = fx.state.db.get_device(id).unwrap().unwrap().instance_id;
     let (status, v, raw) = fx
         .post(
             &format!("/api/devices/{id}/alias"),
-            serde_json::json!({"alias": "  新别名  "}),
+            serde_json::json!({"expected_instance_id": instance, "alias": "  新别名  "}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
@@ -697,7 +698,7 @@ async fn alias_and_group_update_validation_audit() {
     let (status, _, _) = fx
         .post(
             &format!("/api/devices/{id}/alias"),
-            serde_json::json!({"alias": ""}),
+            serde_json::json!({"expected_instance_id": instance, "alias": ""}),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -706,7 +707,7 @@ async fn alias_and_group_update_validation_audit() {
     let (status, v, _) = fx
         .post(
             &format!("/api/devices/{id}/alias"),
-            serde_json::json!({"alias": "x".repeat(25)}),
+            serde_json::json!({"expected_instance_id": instance, "alias": "x".repeat(25)}),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -714,7 +715,7 @@ async fn alias_and_group_update_validation_audit() {
     let (status, _, _) = fx
         .post(
             &format!("/api/devices/{id}/alias"),
-            serde_json::json!({"alias": "bad\u{0007}name"}),
+            serde_json::json!({"expected_instance_id": instance, "alias": "bad\u{0007}name"}),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -725,7 +726,7 @@ async fn alias_and_group_update_validation_audit() {
     let (status, v, _) = fx
         .post(
             "/api/devices/99999/alias",
-            serde_json::json!({"alias": "x"}),
+            serde_json::json!({"expected_instance_id": instance, "alias": "x"}),
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -735,7 +736,7 @@ async fn alias_and_group_update_validation_audit() {
     let (status, v, raw) = fx
         .post(
             &format!("/api/devices/{id}/group"),
-            serde_json::json!({"group": " shop "}),
+            serde_json::json!({"expected_instance_id": instance, "group": " shop "}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{raw}");
@@ -744,7 +745,7 @@ async fn alias_and_group_update_validation_audit() {
     let (status, v, _) = fx
         .post(
             &format!("/api/devices/{id}/group"),
-            serde_json::json!({"group": ""}),
+            serde_json::json!({"expected_instance_id": instance, "group": ""}),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -752,14 +753,14 @@ async fn alias_and_group_update_validation_audit() {
     let (status, _, _) = fx
         .post(
             &format!("/api/devices/{id}/group"),
-            serde_json::json!({"group": "g".repeat(65)}),
+            serde_json::json!({"expected_instance_id": instance, "group": "g".repeat(65)}),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _, _) = fx
         .post(
             "/api/devices/99999/group",
-            serde_json::json!({"group": "shop"}),
+            serde_json::json!({"expected_instance_id": instance, "group": "shop"}),
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -1041,4 +1042,77 @@ async fn batch_delete_requires_complete_snapshot_and_preserves_replacement() {
         "new-unit"
     );
     assert!(fx.state.db.get_device(two).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn metadata_write_cannot_modify_reused_row() {
+    let fx = fixture().await;
+    let id = fx.insert_device(NewDevice {
+        dev_id: "original".into(),
+        ip: "192.168.1.201".into(),
+        grp: "auto".into(),
+        ..Default::default()
+    });
+    let old = fx.state.db.get_device(id).unwrap().unwrap().instance_id;
+    fx.state.db.lock_conn().execute(
+        "UPDATE devices SET instance_id='replacement-fixture' WHERE id=?1", [id]
+    ).unwrap();
+    for (route, body) in [
+        ("alias", serde_json::json!({"alias":"wrong","expected_instance_id":old})),
+        ("group", serde_json::json!({"group":"wrong","expected_instance_id":old})),
+    ] {
+        let (status, _, raw) = fx.post(&format!("/api/devices/{id}/{route}"), body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{raw}");
+    }
+    let (status, _, _) = fx.post(&format!("/api/devices/{id}/alias"), serde_json::json!({"alias":"wrong"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = fx.post(&format!("/api/devices/{id}/group"), serde_json::json!({"group":"all","expected_instance_id":"replacement-fixture"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let current = fx.state.db.get_device(id).unwrap().unwrap();
+    assert_ne!(current.alias, "wrong");
+    assert_eq!(current.grp, "auto");
+}
+
+#[tokio::test]
+async fn active_scan_can_be_recovered_and_canceled_without_browser_storage() {
+    let fx = fixture().await;
+    let (status, value, raw) = fx.get("/api/scan/active").await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert!(value["job"].is_null());
+    fx.state.db.lock_conn().execute(
+        "INSERT INTO scan_jobs(scan_id,status,cidr,total,created_at) VALUES('restore-job','running','192.168.1.0/24',254,?1)",
+        [lvyou_smsweb_rust::db::now_ts()]
+    ).unwrap();
+    let (status, value, raw) = fx.get("/api/scan/active").await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(value["job"]["scanId"],"restore-job");
+    assert_eq!(value["job"]["status"],"running");
+    let (status, value, raw) = fx.post("/api/scan/cancel/restore-job", serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(value["cancel_requested"],true);
+    fx.state.db.lock_conn().execute("UPDATE scan_jobs SET status='done' WHERE scan_id='restore-job'", []).unwrap();
+    let (_, value, _) = fx.get("/api/scan/active").await;
+    assert!(value["job"].is_null());
+}
+
+#[tokio::test]
+async fn displaced_endpoint_is_offline_and_cannot_be_selected_as_sim_sender() {
+    let fx = fixture().await;
+    let id = fx.insert_device(NewDevice {
+        dev_id: "displaced-fixture".into(),
+        ip: "__stale_1_2_3".into(),
+        ..Default::default()
+    });
+    fx.state.db.lock_conn().execute(
+        "UPDATE devices SET lastSeen=?2,sim1number='13800000001',sim1_status='Ready' WHERE id=?1",
+        rusqlite::params![id,lvyou_smsweb_rust::db::now_ts()]
+    ).unwrap();
+    let (status, value, raw) = fx.get("/api/devices").await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(value["online_count"],0);
+    assert_eq!(value["offline_count"],1);
+    assert_eq!(value["items"][0]["status"],"offline");
+    let (status, value, raw) = fx.get("/api/numbers").await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(value["items"][0]["available"],false);
 }

@@ -522,6 +522,10 @@ async fn inbox_search_pagination_read_and_retention() {
 
     // 全部已读（按设备）
     let (status, _, v) = send(
+        &app, Method::POST, "/api/inbox/read-all", Some("[]".into()), None, None,
+    ).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let (status, _, v) = send(
         &app,
         Method::POST,
         "/api/inbox/read-all",

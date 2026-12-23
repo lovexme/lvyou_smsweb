@@ -59,8 +59,8 @@ export function wifiSsid(item) {
 }
 
 // 当前连接热点判定：详情 current_wifi（v5.1.1 契约，可能在顶层或
-// device 内）/旧 wifiName/ssid 字段，或列表项的连接标志。大小写不
-// 敏感比对，宁可强提示也不漏判当前热点；判定不到时走普通确认文案。
+// device 内）/旧 wifiName/ssid 字段，或列表项的连接标志。SSID
+// 精确匹配大小写和首尾空格。
 export function isCurrentWifi(item, device) {
   const ssid = wifiSsid(item)
   if (!ssid) return false
@@ -242,6 +242,13 @@ export function useDetail() {
       // v5.5.8 后端 wifi_delete 未确认（unconfirmed/unknown）改返 502：
       // 先提示 warn，再继续执行下方 refreshWifi() 回读核对，避免界面残留过期 WiFi 列表。
       const d = e?.response?.data || e?.data
+      if (d?.not_dispatched === true) {
+        if (seq !== detailSeq) return
+        busy.wifi = false
+        await refreshWifi()
+        if (seq === detailSeq) setNotice(errText(e, '删除未下发，请刷新后确认目标'), 'warn')
+        return
+      }
       if (d?.unconfirmed || d?.status === 'unconfirmed' || d?.status === 'unknown') {
         if (seq === detailSeq) setNotice(errText(e, '删除 WiFi 失败'), 'warn')
       } else {
@@ -253,8 +260,7 @@ export function useDetail() {
     if (seq !== detailSeq) return
     busy.wifi = false
     // 删除后回读核对（复核 07）：目标仍在列表中则提示未确认、
-    // 不报已删除。设备 SSID 大小写匹配规则未确认，按大小写不敏感
-    // 保守比对（见 utils/v511.js wifiStillPresent）。
+    // 不报已删除。SSID 需精确匹配（见 utils/v511.js wifiStillPresent）。
     const reread = await refreshWifi()
     if (seq !== detailSeq) return
     if (!reread) {

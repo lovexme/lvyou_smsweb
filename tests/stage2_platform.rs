@@ -257,6 +257,11 @@ async fn metrics_default_404_and_token_auth() {
         .db
         .touch_last_seen(dev_id, lvyou_smsweb_rust::db::now_ts())
         .unwrap();
+    // A recently seen displaced endpoint is retained in total but never online.
+    state.db.lock_conn().execute(
+        "INSERT INTO devices(ip,lastSeen) VALUES(?1,?2)",
+        rusqlite::params!["__stale_metrics_fixture", lvyou_smsweb_rust::db::now_ts()],
+    ).unwrap();
     record_audit(&state, "restart", Some(dev_id), "10.0.0.1", "ok");
     let app = build_app(state);
 
@@ -298,9 +303,9 @@ async fn metrics_default_404_and_token_auth() {
         .contains("text/plain"));
     for needle in [
         "bm_up 1",
-        "bm_devices_total 1",
+        "bm_devices_total 2",
         "bm_devices_online 1",
-        "bm_devices_offline 0",
+        "bm_devices_offline 1",
         "bm_audit_events_total 1",
         "bm_login_failures_total{reason=\"bad_credentials\"}",
         "http_requests_total",
@@ -345,6 +350,13 @@ async fn login_rate_limit_only_failures_and_audit() {
     let (status, _, body) = send(&app, req(Method::POST, "/api/login", Some(body))).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body={body}");
     assert!(body.contains("登录尝试过于频繁"), "body={body}");
+
+    // Repeated blocked traffic is counted by metrics, not written per request.
+    for _ in 0..20 {
+        let body = serde_json::json!({"password": PASS}).to_string();
+        assert_eq!(send(&app, req(Method::POST, "/api/login", Some(body))).await.0, StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(state.db.list_audit(100).unwrap().iter().filter(|e| e.action == "login_blocked").count(), 1);
 
     // 审计：login / login_fail / login_blocked 均落库，user/ip 非空
     let entries = state.db.list_audit(50).unwrap();

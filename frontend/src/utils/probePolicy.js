@@ -27,3 +27,16 @@ export function probeLoad(count, seconds) {
   if (!Number.isFinite(count) || count < 0 || !Number.isFinite(seconds) || seconds <= 0) return null
   return Math.ceil(count * 3600 / seconds)
 }
+
+// The scheduler waits a full interval after an overrun instead of launching
+// overlapping rounds. Warn about the measured cadence, not a guessed fleet size.
+export function probeRoundRisk(policy) {
+  const interval = Number(policy?.effective_interval_seconds)
+  const window = Number(policy?.offline_window_seconds)
+  const duration = Number(policy?.last_round?.duration_ms) / 1000
+  if (!Number.isFinite(duration) || duration < 0 || interval <= 0 || window <= 0) return null
+  const overrun = duration >= interval
+  const mayAppearOffline = interval + duration >= window
+  if (!overrun && !mayAppearOffline) return null
+  return { interval, duration, window, overrun, mayAppearOffline }
+}

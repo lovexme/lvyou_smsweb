@@ -36,13 +36,9 @@
 //! 8. 设备 HTTP 200 但应答 JSON 明确 success=false / code!=0 时判失败
 //!    （修 F-02 只看 200）；应答为空/非 JSON 仍按原版以 200 为准
 //!    （saveForwardConfig/updateProf 成功应答形态未真机验证，不猜）。
-//! 9. 批量正则写入（Transform::Regex）写前校验主 JSON 内所有敏感配置
-//!    （与 redact_json_value 同口径：is_config_secret_key 标量整值比较、
-//!    Object/Array 递归比较子项、is_config_url_key 字符串仅比较预览不可见的
-//!    userinfo/敏感 query/redact_sensitive_text 片段）未发生变化：因预览对
-//!    脱敏文本执行变换，若正则命中已打码的敏感值（预览中不可见），写前直接
-//!    拦截拒绝，不落快照、不下发设备；可见部分（如 URL 域名/路径、嵌套对象里的
-//!    非敏感字段）变更正常放行；预设（Transform::Preset）仅改模板段，不走此校验。
+//! 9. 批量正则同时计算原文候选与脱敏候选，以脱敏候选展示并检查其与
+//!    原文候选实际脱敏结果完全一致，敏感值变动和有歧义的 JSON 在预览即拒绝。
+//!    写入前锁内复核原文与实际候选哈希，无快照不得写；旧脱敏哈希需重新预览。
 //!
 //! v5.2.1 A路：配置预览逐台绑身份（instance/dev_id/mac/ip）整批
 //! 核对 409 零写入（P0-1）；增强转发强制 preview_id、普通转发
@@ -129,6 +125,10 @@ fn parse_body(body: &Bytes) -> ApiResult<Value> {
     Ok(value)
 }
 
+fn raw_preview_hash(s: &str) -> String {
+    format!("raw-v1:{}", sha256_hex(s))
+}
+
 fn sha256_hex(s: &str) -> String {
     Sha256::digest(s.as_bytes())
         .iter()
@@ -184,6 +184,42 @@ fn load_targets(state: &AppState, ids: &[i64]) -> ApiResult<Vec<Target>> {
         }
     }
     Ok(out)
+}
+
+/// Browser operations carry the identity saved at selection time. Legacy
+/// read/preview-only callers may omit it; direct write operations may not.
+fn expected_instances<'a>(
+    body: &'a Value,
+    ids: &[i64],
+    required: bool,
+) -> ApiResult<Option<&'a Map<String, Value>>> {
+    let Some(value) = body.get("expected_instances") else {
+        if required {
+            return Err(ApiError::bad_request("expected_instances required"));
+        }
+        return Ok(None);
+    };
+    let expected = value.as_object().ok_or_else(|| ApiError::bad_request("expected_instances required"))?;
+    if expected.len() != ids.len() || ids.iter().any(|id| {
+        expected.get(&id.to_string()).and_then(Value::as_str)
+            .is_none_or(|v| v.trim().is_empty())
+    }) {
+        return Err(ApiError::bad_request("expected_instances must cover exactly device_ids"));
+    }
+    Ok(Some(expected))
+}
+
+fn verify_selection(targets: &[Target], expected: Option<&Map<String, Value>>) -> ApiResult<()> {
+    if let Some(expected) = expected {
+        if targets.iter().any(|t| match t {
+            Target::Found(dev) => expected.get(&dev.id.to_string()).and_then(Value::as_str)
+                != Some(dev.instance_id.as_str()) || !confirmed_device(dev),
+            Target::Missing(_) => false, // missing remains an explicit per-device result
+        }) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "设备身份已变化，请重新选择设备"));
+        }
+    }
+    Ok(())
 }
 
 fn missing_result(id: i64) -> Value {
@@ -696,117 +732,13 @@ fn validate_config_content(original: &str, replaced: &str) -> Option<&'static st
     None
 }
 
-const TEXT_SENSITIVE_KEYS: &[&str] = &[
-    "access_token",
-    "refresh_token",
-    "api_key",
-    "apikey",
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "auth",
-    "sign",
-    "pwd",
-    "key",
-];
-
-fn is_text_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn is_text_value_delim(b: u8) -> bool {
-    matches!(
-        b,
-        b'&' | b' '
-            | b'\t'
-            | b'\r'
-            | b'\n'
-            | b'"'
-            | b'\''
-            | b'<'
-            | b'>'
-            | b','
-            | b';'
-            | b'}'
-            | b']'
-            | b')'
-    )
-}
-
-/// 抽取 `redact_sensitive_text` 会打码的敏感片段（与 devices::redact_sensitive_text 同口径）。
+/// Extract exactly the text fragments the shared redactor masks. Avoid a
+/// separate parser which might miss newly recognized or quoted credentials.
 fn extract_redacted_text_fragments(input: &str) -> Vec<(String, String)> {
-    let bytes = input.as_bytes();
-    let lower = input.to_ascii_lowercase();
-    let lb = lower.as_bytes();
-    let mut fragments = Vec::new();
-    let mut i = 0usize;
-    while i < input.len() {
-        // Bearer <token>
-        if lb[i..].starts_with(b"bearer ") && (i == 0 || !is_text_word_byte(lb[i - 1])) {
-            let mut j = i + "bearer ".len();
-            while j < input.len() && bytes[j] == b' ' {
-                j += 1;
-            }
-            let start = j;
-            while j < input.len() && !is_text_value_delim(bytes[j]) {
-                j += 1;
-            }
-            if j > start {
-                fragments.push(("bearer".to_string(), input[start..j].to_string()));
-                i = j;
-                continue;
-            }
-        }
-        // 敏感键名 + (=|:) + 值
-        let mut matched = false;
-        if i == 0 || !is_text_word_byte(lb[i - 1]) {
-            for &key in TEXT_SENSITIVE_KEYS {
-                if !lb[i..].starts_with(key.as_bytes()) {
-                    continue;
-                }
-                let mut k = i + key.len();
-                while k < input.len() && matches!(bytes[k], b'"' | b'\'' | b' ' | b'\t') {
-                    k += 1;
-                }
-                if k >= input.len() || !matches!(bytes[k], b'=' | b':') {
-                    continue;
-                }
-                k += 1;
-                while k < input.len() && matches!(bytes[k], b' ' | b'\t') {
-                    k += 1;
-                }
-                let quote = if k < input.len() && matches!(bytes[k], b'"' | b'\'') {
-                    let q = bytes[k];
-                    k += 1;
-                    Some(q)
-                } else {
-                    None
-                };
-                let start = k;
-                while k < input.len() {
-                    let b = bytes[k];
-                    if Some(b) == quote || is_text_value_delim(b) {
-                        break;
-                    }
-                    k += 1;
-                }
-                if k == start {
-                    continue;
-                }
-                fragments.push((key.to_string(), input[start..k].to_string()));
-                i = k;
-                matched = true;
-                break;
-            }
-        }
-        if matched {
-            continue;
-        }
-        let ch_len = input[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        i += ch_len;
-    }
-    fragments
+    crate::devices::sensitive_text_spans(input)
+        .into_iter()
+        .map(|(key, range)| (key, input[range].to_owned()))
+        .collect()
 }
 
 #[derive(PartialEq, Eq)]
@@ -1152,6 +1084,87 @@ fn apply_transform(
     }
 }
 
+/// serde_json::Value silently collapses duplicate object keys. Devices may
+/// interpret the first duplicate instead of the last, so cannot preview such
+/// documents unambiguously. Validate the main JSON recursively before masking.
+fn unambiguous_main(config: &str) -> bool {
+    use serde::de::{self, MapAccess, SeqAccess, Visitor};
+    struct UniqueJson;
+    impl<'de> serde::Deserialize<'de> for UniqueJson {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct UniqueVisitor;
+            impl<'de> Visitor<'de> for UniqueVisitor {
+                type Value = UniqueJson;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("JSON with unique object keys")
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<UniqueJson, E> { Ok(UniqueJson) }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<UniqueJson, E> { Ok(UniqueJson) }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<UniqueJson, E> { Ok(UniqueJson) }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<UniqueJson, E> { Ok(UniqueJson) }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<UniqueJson, E> { Ok(UniqueJson) }
+                fn visit_unit<E: de::Error>(self) -> Result<UniqueJson, E> { Ok(UniqueJson) }
+                fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<UniqueJson, S::Error> {
+                    while seq.next_element::<UniqueJson>()?.is_some() {}
+                    Ok(UniqueJson)
+                }
+                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<UniqueJson, M::Error> {
+                    let mut keys = HashSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !keys.insert(key) { return Err(de::Error::custom("duplicate object key")); }
+                        map.next_value::<UniqueJson>()?;
+                    }
+                    Ok(UniqueJson)
+                }
+            }
+            d.deserialize_any(UniqueVisitor)
+        }
+    }
+    let main = config.split_once(SEPARATOR).map(|(m,_)| m).unwrap_or(config);
+    serde_json::from_str::<UniqueJson>(main.trim()).is_ok()
+}
+
+/// Validate exactly the candidate which would be written. Produce the display
+/// ONLY from masked inputs, never a user-controlled transform of clear secrets.
+fn preview_candidate(
+    t: &Transform,
+    compiled: Option<&regex_shim::CompiledUserRegex>,
+    original: &str,
+) -> Result<(String, String, String, Option<usize>), String> {
+    // Never transform an unparseable main config: text masking alone cannot
+    // reliably identify all embedded credentials in an invalid JSON document.
+    if config_main_json(original).is_none() || !unambiguous_main(original) {
+        return Err("主配置 JSON 无效或含重复字段，不能预览".into());
+    }
+    let (candidate, raw_hits) = apply_transform(t, compiled, original)?;
+    if matches!(t, Transform::Regex { .. }) && sensitive_config_changed(original, &candidate) {
+        return Err("正则命中已打码的敏感配置，已阻止替换；请逐台手动编辑".into());
+    }
+    if !unambiguous_main(&candidate) {
+        return Err("替换后主配置 JSON 无效或含重复字段，已阻止替换".into());
+    }
+    if let Some(msg) = validate_config_content(original, &candidate) {
+        return Err(msg.into());
+    }
+    let original_r = redact_config(original);
+    let (masked_candidate, masked_hits) = apply_transform(t, compiled, &original_r)?;
+    if config_main_json(&masked_candidate).is_none() || !unambiguous_main(&masked_candidate) {
+        return Err("脱敏预览与实际替换结果不一致，已阻止替换".into());
+    }
+    // Normalize the masked candidate as well. If the regex depended on whitespace,
+    // original key order, secret contents or copied hidden values, fail closed
+    // rather than disclose or show a preview different from the actual write.
+    let replaced_r = redact_config(&masked_candidate);
+    if replaced_r != redact_config(&candidate) || raw_hits != masked_hits
+        || (matches!(t, Transform::Regex { .. })
+            && (original_r == replaced_r) != (original == candidate))
+        || (original_r == replaced_r && !config_equivalent(original, &candidate))
+    {
+        return Err("脱敏预览与实际替换结果不一致，已阻止替换".into());
+    }
+    Ok((candidate, original_r, replaced_r, masked_hits))
+}
+
 /// diff 摘要：公共前后缀行裁剪后的增删行数 + 首处变更片段（已打码截断）。
 fn diff_summary(original_redacted: &str, replaced_redacted: &str) -> Value {
     let o: Vec<&str> = original_redacted.lines().collect();
@@ -1196,6 +1209,7 @@ fn diff_summary(original_redacted: &str, replaced_redacted: &str) -> Value {
 struct PreviewItem {
     id: i64,
     ip: String,
+    port: i64,
     instance_id: String,
     dev_id: String,
     mac: String,
@@ -1212,6 +1226,7 @@ impl PreviewItem {
         PreviewItem {
             id,
             ip: String::new(),
+            port: 0,
             instance_id: String::new(),
             dev_id: String::new(),
             mac: String::new(),
@@ -1227,6 +1242,7 @@ impl PreviewItem {
         PreviewItem {
             id: dev.id,
             ip: dev.ip.trim().to_string(),
+            port: dev.port,
             instance_id: dev.instance_id.trim().to_string(),
             dev_id: dev.dev_id.trim().to_string(),
             mac: dev.mac.trim().to_ascii_lowercase(),
@@ -1242,6 +1258,8 @@ impl PreviewItem {
     /// 空->非空也算变化，fail-closed 要求重新预览）。
     fn identity_matches(&self, dev: &DeviceRecord) -> bool {
         !self.missing
+            && confirmed_device(dev)
+            && self.port == dev.port
             && !self.instance_id.is_empty()
             && dev.instance_id.trim() == self.instance_id
             && dev.dev_id.trim() == self.dev_id
@@ -1250,7 +1268,7 @@ impl PreviewItem {
     }
     fn to_json(&self) -> Value {
         json!({
-            "id": self.id, "ip": self.ip, "ok": self.ok,
+            "id": self.id, "ip": self.ip, "port":self.port, "ok": self.ok,
             "instance_id": self.instance_id, "dev_id": self.dev_id,
             "mac": self.mac, "missing": self.missing,
             "changed": self.changed,
@@ -1265,6 +1283,7 @@ impl PreviewItem {
         Some(PreviewItem {
             id: v.get("id")?.as_i64()?,
             ip: v.get("ip")?.as_str()?.to_string(),
+            port: v.get("port").and_then(Value::as_i64).unwrap_or(0),
             instance_id: v
                 .get("instance_id")
                 .and_then(|x| x.as_str())
@@ -1469,7 +1488,7 @@ fn consume_preview(
         .iter()
         .filter_map(PreviewItem::from_json)
         .collect();
-    if items.len() != ids.len() {
+    if items.len() != ids.len() || items.iter().any(|item| item.ok && !item.replaced_hash.starts_with("raw-v1:")) {
         return Err(conflict("预览快照损坏，请重新预览"));
     }
     // v5.2.1 P0-1：执行前整批身份核对（instance/dev_id/mac/ip，
@@ -1519,13 +1538,22 @@ async fn config_read(
         ));
     }
     let targets = load_targets(&state, &ids)?;
+    verify_selection(&targets, expected_instances(&body, &ids, false)?)?;
     let st = state.clone();
     let configs = run_batch(targets, move |t| {
         let st = st.clone();
         async move {
             match t {
                 Target::Missing(id) => missing_result(id),
-                Target::Found(dev) => match read_config(&st, &dev).await {
+                Target::Found(dev) => {
+                    let lock = device_write_lock(dev.id);
+                    let _guard = lock.lock().await;
+                    let dev = match st.db.get_device(dev.id) {
+                        Ok(Some(fresh)) if capture_forward_identity(&fresh) == capture_forward_identity(&dev)
+                            && confirmed_device(&fresh) => fresh,
+                        _ => return json!({"id":dev.id, "ip":dev.ip,"ok":false,"error":"设备身份已变化，请重新选择设备"}),
+                    };
+                    match read_config(&st, &dev).await {
                     Ok(cfg) => json!({
                         "id": dev.id, "ip": dev.ip, "ok": true,
                         "config": if reveal { cfg.clone() } else { redact_config(&cfg) },
@@ -1533,6 +1561,7 @@ async fn config_read(
                         "config_hash": sha256_hex(&cfg),
                     }),
                     Err(e) => json!({"id": dev.id, "ip": dev.ip, "ok": false, "error": e.msg}),
+                    }
                 },
             }
         }
@@ -1577,6 +1606,7 @@ async fn do_preview(
     client_ip: String,
     ids: Vec<i64>,
     transform: Transform,
+    targets: Vec<Target>,
 ) -> ApiResult<Response> {
     // 预览入口轻量限流（复用 platform 原子限流，fail-closed）
     let rate_key = if client_ip.is_empty() {
@@ -1611,7 +1641,6 @@ async fn do_preview(
         Transform::Regex { pattern, flags, .. } => match regex_shim::compile(pattern, flags) {
             Ok(c) => Some(Arc::new(c)),
             Err(e) => {
-                let targets = load_targets(&state, &ids)?;
                 let previews: Vec<Value> = targets
                     .iter()
                     .map(|t| match t {
@@ -1644,7 +1673,6 @@ async fn do_preview(
         Transform::Preset { .. } => None,
     };
 
-    let targets = load_targets(&state, &ids)?;
     let st = state.clone();
     let tr = Arc::new(transform.clone());
     let results = run_batch(targets, move |t| {
@@ -1667,21 +1695,25 @@ async fn do_preview(
                             "__item": it.to_json(),
                         })
                     };
-                    let cfg = match read_config(&st, &dev).await {
+                    let lock = device_write_lock(dev.id);
+                    let _guard = lock.lock().await;
+                    let fresh = match st.db.get_device(dev.id) {
+                        Ok(Some(fresh)) if capture_forward_identity(&fresh) == capture_forward_identity(&dev)
+                            && confirmed_device(&fresh) => fresh,
+                        _ => return fail("设备身份已变化，请重新选择设备".into()),
+                    };
+                    let cfg = match read_config(&st, &fresh).await {
                         Ok(c) => c,
                         Err(e) => return fail(e.msg),
                     };
-                    // 预览只对已脱敏文本执行用户变换：防正则把敏感键改名成普通键后
-                    // 在 replaced/diff 里还原明文；写路径（write_one）仍对原文执行。
-                    let original_r = redact_config(&cfg);
-                    match apply_transform(&tr, compiled.as_deref(), &original_r) {
-                        Ok((replaced_r, hits)) => {
+                    match preview_candidate(&tr, compiled.as_deref(), &cfg) {
+                        Ok((candidate, original_r, replaced_r, hits)) => {
                             let changed = original_r != replaced_r;
                             let mut it = PreviewItem::for_device(&dev);
                             it.ok = true;
                             it.changed = changed;
                             it.original_hash = sha256_hex(&cfg);
-                            it.replaced_hash = sha256_hex(&replaced_r);
+                            it.replaced_hash = raw_preview_hash(&candidate);
                             json!({
                                 "id": dev.id, "ip": dev.ip, "ok": true,
                                 "original": original_r,
@@ -1740,7 +1772,9 @@ async fn config_preview(
     let body = parse_body(&body)?;
     let transform = parse_regex_transform(&body)?;
     let ids = parse_device_ids(&body, "单次批量配置不得超过 64 台")?;
-    do_preview(state, client_ip, ids, transform).await
+    let targets = load_targets(&state, &ids)?;
+    verify_selection(&targets, expected_instances(&body, &ids, false)?)?;
+    do_preview(state, client_ip, ids, transform, targets).await
 }
 
 async fn config_preset_preview(
@@ -1755,7 +1789,9 @@ async fn config_preset_preview(
         Some(Value::String(s)) => s.clone(),
         Some(_) => return Err(ApiError::bad_request("请求体格式错误")),
     };
-    do_preview(state, client_ip, ids, Transform::Preset { preset }).await
+    let targets = load_targets(&state, &ids)?;
+    verify_selection(&targets, expected_instances(&body, &ids, false)?)?;
+    do_preview(state, client_ip, ids, Transform::Preset { preset }, targets).await
 }
 
 // ---------- 批量配置：写入（快照绑定 + 写前落库 + 回读 + 回滚必检） ----------
@@ -1886,18 +1922,9 @@ async fn write_one(
             return v;
         }
     };
-    // 预览只对脱敏文本执行变换，item.replaced_hash 绑定的是脱敏预览结果；
-    // 写路径对原文执行变换（保留密钥），并复核脱敏变换哈希与预览一致。
-    let preview_check = match apply_transform(transform, compiled, &redact_config(&original)) {
-        Ok((r, _)) => r,
-        Err(msg) => {
-            let mut v = base(false);
-            v["error"] = json!(msg);
-            v["changed"] = json!(false);
-            return v;
-        }
-    };
-    if sha256_hex(&preview_check) != item.replaced_hash {
+    // Bind the actual raw candidate, not an independently transformed preview.
+    // Pre-upgrade previews contain an unprefixed masked hash and cannot pass.
+    if raw_preview_hash(&replaced) != item.replaced_hash {
         let mut v = base(false);
         v["error"] = json!("替换结果与预览不一致，已跳过，请重新预览");
         v["changed"] = json!(false);
@@ -1909,15 +1936,11 @@ async fn write_one(
         v["changed"] = json!(false);
         return v;
     }
-    // 预览对脱敏文本执行正则，写路径对原文执行正则；若正则命中已打码的
-    // 敏感键（值发生变化但预览中不可见），写前直接拒绝，不落快照、不下发。
     if matches!(transform, Transform::Regex { .. })
         && sensitive_config_changed(&original, &replaced)
     {
         let mut v = base(false);
-        v["error"] = json!(
-            "正则命中已打码的敏感配置（预览中不可见），已阻止写入；如需改密钥请逐台手动编辑"
-        );
+        v["error"] = json!("正则命中已打码的敏感配置，已阻止写入；请逐台手动编辑");
         v["changed"] = json!(false);
         return v;
     }
@@ -2448,6 +2471,7 @@ struct ForwardIdentity {
     dev_id: String,
     mac: String,
     ip: String,
+    port: i64,
     missing: bool,
 }
 
@@ -2458,6 +2482,7 @@ fn capture_forward_identity(dev: &DeviceRecord) -> ForwardIdentity {
         dev_id: dev.dev_id.trim().to_string(),
         mac: dev.mac.trim().to_ascii_lowercase(),
         ip: dev.ip.trim().to_string(),
+        port: dev.port,
         missing: false,
     }
 }
@@ -2465,7 +2490,7 @@ fn capture_forward_identity(dev: &DeviceRecord) -> ForwardIdentity {
 fn forward_identity_to_json(i: &ForwardIdentity) -> Value {
     json!({
         "id": i.id, "instance_id": i.instance_id, "dev_id": i.dev_id,
-        "mac": i.mac, "ip": i.ip, "missing": i.missing,
+        "mac": i.mac, "ip": i.ip, "port":i.port, "missing": i.missing,
     })
 }
 
@@ -2496,6 +2521,7 @@ fn forward_identity_from_json(v: &Value) -> Option<ForwardIdentity> {
             .unwrap_or("")
             .trim()
             .to_string(),
+        port: v.get("port").and_then(Value::as_i64).unwrap_or(0),
         missing: v.get("missing").and_then(|x| x.as_bool()).unwrap_or(false),
     })
 }
@@ -2516,7 +2542,7 @@ fn verify_forward_identities(state: &AppState, stored: &[ForwardIdentity]) -> Re
     for want in stored {
         match state.db.get_device(want.id) {
             Ok(Some(dev)) => {
-                if want.missing || capture_forward_identity(&dev) != *want {
+                if want.missing || !confirmed_device(&dev) || capture_forward_identity(&dev) != *want {
                     return Err(want.id);
                 }
             }
@@ -2547,6 +2573,7 @@ async fn enhanced_forward_preview(
     // 预览即校验 method/URL/字段（与执行同一 build_forward_form）
     let (form, _hosts) = build_forward_form(&body, &method)?;
     let targets = load_targets(&state, &ids)?;
+    verify_selection(&targets, expected_instances(&body, &ids, false)?)?;
     let mut identities = Vec::with_capacity(ids.len());
     let mut devices = Vec::with_capacity(ids.len());
     for t in &targets {
@@ -2565,6 +2592,7 @@ async fn enhanced_forward_preview(
                     dev_id: String::new(),
                     mac: String::new(),
                     ip: String::new(),
+                    port: 0,
                     missing: true,
                 });
                 devices.push(json!({
@@ -2814,6 +2842,9 @@ async fn do_forward(
         ),
     );
     let targets = load_targets(&state, &ids)?;
+    if !enhanced {
+        verify_selection(&targets, expected_instances(body, &ids, true)?)?;
+    }
     let st = state.clone();
     let form = Arc::new(form);
     let results = run_batch(targets, move |t| {
@@ -2842,6 +2873,7 @@ async fn do_forward(
                     let fresh = match st.db.get_device(dev.id) {
                         Ok(Some(d))
                             if !expected.missing
+                                && confirmed_device(&d)
                                 && capture_forward_identity(&d) == expected =>
                         {
                             d
@@ -3011,9 +3043,16 @@ fn backup_id(body: &Value, field: &str) -> ApiResult<i64> {
         .ok_or_else(|| ApiError::bad_request("请选择设备或配置版本"))
 }
 
-fn backup_device(state: &AppState, id: i64) -> ApiResult<DeviceRecord> {
-    state.db.get_device(id).map_err(|_| ApiError::internal("查询设备失败"))?
-        .ok_or_else(|| ApiError::not_found("设备不存在"))
+fn backup_device(state: &AppState, id: i64, body: &Value) -> ApiResult<DeviceRecord> {
+    let expected = body.get("expected_instance_id").and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| ApiError::bad_request("expected_instance_id required"))?;
+    let dev = state.db.get_device(id).map_err(|_| ApiError::internal("查询设备失败"))?
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "设备已不存在，请重新选择"))?;
+    if dev.instance_id != expected {
+        return Err(ApiError::new(StatusCode::CONFLICT, "设备身份已变化，请重新选择"));
+    }
+    Ok(dev)
 }
 
 fn confirmed_device(dev: &DeviceRecord) -> bool {
@@ -3025,7 +3064,9 @@ async fn backup_list(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResu
     let id = backup_id(&body, "device_id")?;
     let before = body.get("before").and_then(Value::as_i64).unwrap_or(i64::MAX);
     ensure_tables(&state)?;
-    let dev = backup_device(&state, id)?;
+    let lock = device_write_lock(id);
+    let _guard = lock.lock().await;
+    let dev = backup_device(&state, id, &body)?;
     let binding = snapshot_binding(&dev);
     let err = |_| ApiError::internal("读取配置版本失败");
     let conn = state.db.lock_conn();
@@ -3060,11 +3101,12 @@ async fn live_backup_config(state:&AppState, dev:&DeviceRecord) -> ApiResult<Str
 async fn backup_create(
     State(state): State<Arc<AppState>>, ClientIp(ip): ClientIp, body: Bytes,
 ) -> ApiResult<Response> {
-    let id = backup_id(&parse_body(&body)?, "device_id")?;
+    let body = parse_body(&body)?;
+    let id = backup_id(&body, "device_id")?;
     ensure_tables(&state)?;
     let lock = device_write_lock(id);
     let _guard = lock.lock().await;
-    let dev = backup_device(&state,id)?;
+    let dev = backup_device(&state,id,&body)?;
     let current = live_backup_config(&state,&dev).await?;
     let sid = insert_snapshot(&state,"manual",&dev,&current,"")
         .map_err(|_| ApiError::internal("保存备份失败"))?;
@@ -3114,7 +3156,7 @@ async fn backup_action(
     ensure_tables(&state)?;
     let lock = device_write_lock(id);
     let _guard = lock.lock().await;
-    let dev = backup_device(&state,id)?;
+    let dev = backup_device(&state,id,&body)?;
     let (target,hash,binding): (String,String,String) = {
         let conn = state.db.lock_conn();
         conn.query_row("SELECT original_config,original_hash,binding FROM config_snapshots

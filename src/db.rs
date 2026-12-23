@@ -1132,7 +1132,7 @@ impl Db {
         let (total, online): (i64, i64) = conn
             .query_row(
                 &format!(
-                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN lastSeen>0 AND lastSeen>=? THEN 1 ELSE 0 END),0) \
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN substr(ip,1,8)<>'__stale_' AND lastSeen>0 AND lastSeen>=? THEN 1 ELSE 0 END),0) \
                      FROM devices{where_sql}"
                 ),
                 rusqlite::params_from_iter(

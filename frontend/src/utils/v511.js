@@ -11,8 +11,8 @@
 
 export const SMS_DEDUP_WINDOW_MS = 5000
 
-export function smsFingerprint({ deviceId, slot, phone, content }) {
-  return `${deviceId}|${slot}|${phone}|${content}`
+export function smsFingerprint({ deviceId, slot, phone, content, instanceId = "", number = "" }) {
+  return JSON.stringify([deviceId, slot, instanceId, number, phone, content])
 }
 
 // pendingByFingerprint: 未决（结果不明/明确失败待重试）尝试，按内容指纹
@@ -257,18 +257,16 @@ export function wifiSsidOf(item) {
   return item.ssid || item.SSID || item.name || item.wifiName || item.current_wifi || ''
 }
 
-// 设备对 SSID 大小写的匹配规则未确认：按大小写不敏感保守比对
-// （不 trim，首尾空格可能是 SSID 本身）。宁可把仅大小写不同的
-// 残留报「未确认」，也不误报「已删除」。
+// SSID 大小写及首尾空格均有语义，必须精确匹配。
 export function wifiStillPresent(list, ssid) {
-  const target = String(ssid || '').toLowerCase()
+  const target = String(ssid || '')
   if (!target || !Array.isArray(list)) return false
-  return list.some(item => wifiSsidOf(item).toLowerCase() === target)
+  return list.some(item => wifiSsidOf(item) === target)
 }
 
 export function isCurrentWifiSsid(ssid, currentWifi) {
   if (!ssid || !currentWifi) return false
-  return String(ssid).toLowerCase() === String(currentWifi).toLowerCase()
+  return String(ssid) === String(currentWifi)
 }
 
 // ---------- 09 OTA 阶段文案 ----------

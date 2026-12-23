@@ -37,16 +37,16 @@ registerSessionReset(resetWifiSession)
 export function useWifi() {
   const { setNotice } = useNotice()
   const devicesStore = useDevicesStore()
-  const { selectedIds, selectedCount } = storeToRefs(devicesStore)
+  const { selectedIds, selectedCount, selectedInstances } = storeToRefs(devicesStore)
 
   const wifiPreviewStale = computed(() => {
     const snap = _snapshot.value
     if (!snap) return false
-    if (wifiSsid.value.trim() !== snap.ssid) return true
+    if (wifiSsid.value !== snap.ssid) return true
     if (wifiPwd.value !== snap.pwd) return true
     const current = [...selectedIds.value].sort((a, b) => a - b)
     const confirmed = [...snap.ids].sort((a, b) => a - b)
-    return current.length !== confirmed.length || current.some((id, i) => id !== confirmed[i])
+    return current.length !== confirmed.length || current.some((id, i) => id !== confirmed[i] || selectedInstances.value[id] !== snap.instances[id])
   })
 
   const wifiCanApply = computed(
@@ -54,7 +54,7 @@ export function useWifi() {
   )
 
   function _validateForm() {
-    const ssid = wifiSsid.value.trim()
+    const ssid = wifiSsid.value
     if (!ssid) {
       setNotice('请输入SSID', 'err')
       return null
@@ -76,7 +76,13 @@ export function useWifi() {
       setNotice(`单次批量操作最多 ${BATCH_MAX} 台，当前选择 ${selectedCount.value} 台`, 'err')
       return null
     }
-    return { ids: [...selectedIds.value], ssid, pwd }
+    const ids = [...selectedIds.value]
+    const instances = Object.fromEntries(ids.map(id => [id, selectedInstances.value[id]]))
+    if (ids.some(id => !instances[id])) {
+      setNotice('设备身份缺失，请重新选择', 'warn')
+      return null
+    }
+    return { ids, instances, ssid, pwd }
   }
 
   function openWifiModal() {
@@ -113,7 +119,8 @@ export function useWifi() {
       const response = await previewWifiBatch({
         device_ids: form.ids,
         ssid: form.ssid,
-        pwd: form.pwd
+        pwd: form.pwd,
+        expected_instances: form.instances
       })
       if (seq !== _previewSeq) return
       const data = (response && response.data) || {}
@@ -152,6 +159,7 @@ export function useWifi() {
       setNotice('表单或选择已变更，预览已失效，请重新预览', 'warn')
       return
     }
+    const seq = ++_previewSeq
     wifiBusy.value = true
     try {
       // 执行集 = 预览确认集快照，原样回传 preview_id。
@@ -161,6 +169,7 @@ export function useWifi() {
         pwd: snap.pwd,
         preview_id: snap.previewId
       })
+      if (seq !== _previewSeq) return
       const data = (response && response.data) || {}
       const list = Array.isArray(data.results) ? data.results : []
       wifiApplyResults.value = list
@@ -168,7 +177,7 @@ export function useWifi() {
       _snapshot.value = null
       const okCount = list.filter(item => item.ok).length
       if (list.length && okCount === list.length) {
-        setNotice(`WiFi 配置完成：${okCount}/${list.length} 台已回读验证`, 'ok')
+        setNotice(`WiFi 配置完成：${okCount}/${list.length} 台设备已受理且回读存在该 SSID，密码生效尚未验证`, 'ok')
         wifiBusy.value = false
         closeWifiModal()
         await devicesStore.refresh()
@@ -181,12 +190,13 @@ export function useWifi() {
         await devicesStore.refresh()
       }
     } catch (e) {
+      if (seq !== _previewSeq) return
       // 整批被拒（preview_id 失效/不一致等）：保留表单与预览结果，
       // 但 preview_id 可能已被消费，作废快照要求重新预览。
       _snapshot.value = null
       setNotice(apiErrorText(e, 'WiFi 配置失败'), 'err')
     } finally {
-      wifiBusy.value = false
+      if (seq === _previewSeq) wifiBusy.value = false
     }
   }
 

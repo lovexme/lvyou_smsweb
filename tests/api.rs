@@ -16,6 +16,10 @@ use tower::ServiceExt;
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn test_state(password: &str) -> std::sync::Arc<AppState> {
+    test_state_with(password, &[])
+}
+
+fn test_state_with(password: &str, extra: &[(&str, &str)]) -> std::sync::Arc<AppState> {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("lvyou-rust-test-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -29,6 +33,9 @@ fn test_state(password: &str) -> std::sync::Arc<AppState> {
         dir.join("static").to_string_lossy().to_string(),
     );
     map.insert("BMUIPASS".to_string(), password.to_string());
+    for (key, value) in extra {
+        map.insert((*key).to_string(), (*value).to_string());
+    }
     let config = Config::from_map(&map).expect("config");
     AppState::new(config).expect("state")
 }
@@ -200,6 +207,49 @@ async fn login_success_failure_and_me_logout() {
         .insert(header::COOKIE, auth.parse().unwrap());
     let (status, _, _) = send(&app, request).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn custom_cookie_name_negotiates_login_me_and_logout() {
+    let state = test_state_with("Str0ng!pass", &[("BMAUTHCOOKIE", "custom-auth"), ("BMCSRFCOOKIE", "csrf.+_fixture")]);
+    let app = build_app(state.clone());
+    let (status, headers, body) = login(&app, "Str0ng!pass").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["csrf_cookie_name"], "csrf.+_fixture");
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    let auth = cookie_pair(&headers, "custom-auth").unwrap();
+    let csrf = cookie_pair(&headers, "csrf.+_fixture").unwrap();
+    let mut me = req(Method::GET, "/api/me", None);
+    me.headers_mut().insert(header::COOKIE, auth.parse().unwrap());
+    let (status, headers, body) = send(&app, me).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["csrf_cookie_name"], "csrf.+_fixture");
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    let logout = |with_csrf| {
+        let mut request = req(Method::POST, "/api/logout", None);
+        request.headers_mut().insert(header::COOKIE, format!("{auth}; {csrf}").parse().unwrap());
+        if with_csrf {
+            request.headers_mut().insert("x-csrf-token", csrf.split_once('=').unwrap().1.parse().unwrap());
+        }
+        request
+    };
+    assert_eq!(send(&app, logout(false)).await.0, StatusCode::FORBIDDEN);
+    state.db.lock_conn().execute_batch(
+        "CREATE TRIGGER fail_revoke BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'fixture'); END;"
+    ).unwrap();
+    let (status, headers, _) = send(&app, logout(true)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    state.db.lock_conn().execute_batch("DROP TRIGGER fail_revoke").unwrap();
+    let (status, headers, _) = send(&app, logout(true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cookie_pair(&headers, "custom-auth").unwrap(), "custom-auth=");
+    assert_eq!(cookie_pair(&headers, "csrf.+_fixture").unwrap(), "csrf.+_fixture=");
+    let mut me = req(Method::GET, "/api/me", None);
+    me.headers_mut().insert(header::COOKIE, auth.parse().unwrap());
+    assert_eq!(send(&app, me).await.0, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

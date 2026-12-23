@@ -36,6 +36,7 @@ const configRevealed = ref(false)
 
 // 预览快照 {ids, mode, pattern, replacement, flags, preset, previewId}
 const _snapshot = ref(null)
+let _selection = null
 let _seq = 0
 
 // P1-14 会话失效/登出统一清理：明文配置数据、正则/替换文本（可能
@@ -56,6 +57,7 @@ export function resetConfigBatchSession() {
   configBusy.value = false
   configRevealed.value = false
   _snapshot.value = null
+  _selection = null
 }
 registerSessionReset(resetConfigBatchSession)
 
@@ -94,7 +96,7 @@ export function useConfigBatch() {
     }
     const current = [...selectedIds.value].sort((a, b) => a - b)
     const confirmed = [...snap.ids].sort((a, b) => a - b)
-    return current.length !== confirmed.length || current.some((id, i) => id !== confirmed[i])
+    return current.length !== confirmed.length || current.some((id, i) => id !== confirmed[i] || devicesStore.selectedInstances[id] !== snap.instances[id])
   })
 
   const configCanWrite = computed(
@@ -118,7 +120,15 @@ export function useConfigBatch() {
   }
 
   function openConfigModal() {
-    if (!_guardSelection()) return
+    if (configBusy.value) return
+    const ids = _guardSelection()
+    if (!ids) return
+    if (ids.some(id => !devicesStore.selectedInstances[id])) {
+      setNotice('缺少设备身份，请取消选择并重新勾选设备。', 'warn')
+      return
+    }
+    _seq++
+    _selection = { ids, instances: Object.fromEntries(ids.map(id => [id, devicesStore.selectedInstances[id]])) }
     configStep.value = 'read'
     configData.value = []
     configPattern.value = ''
@@ -142,13 +152,26 @@ export function useConfigBatch() {
     configExpandedIds.value = []
     configRevealed.value = false
     _snapshot.value = null
+    _selection = null
     _seq++
+  }
+
+  function confirmedSelection() {
+    const selection = _selection
+    if (!selection || selectedIds.value.length !== selection.ids.length ||
+      selection.ids.some(id => !selectedIds.value.includes(id) ||
+        devicesStore.selectedInstances[id] !== selection.instances[id])) {
+      setNotice('设备选择已改变，请关闭弹窗并重新勾选设备。', 'warn')
+      return null
+    }
+    return selection
   }
 
   async function readConfigs(options = {}) {
     if (configBusy.value) return
-    const ids = _guardSelection()
-    if (!ids) return
+    const selection = confirmedSelection()
+    if (!selection) return
+    const { ids, instances } = selection
     const reveal = Boolean(options && options.reveal)
     if (reveal) {
       const ok = await dialogStore.confirm({
@@ -159,12 +182,12 @@ export function useConfigBatch() {
         confirmText: '查看明文',
         danger: true
       })
-      if (!ok) return
+      if (!ok || selection !== _selection || configBusy.value || !confirmedSelection()) return
     }
     const seq = ++_seq
     configBusy.value = true
     try {
-      const resp = await readDeviceConfigs(ids, reveal ? { reveal: true, confirm: true } : {})
+      const resp = await readDeviceConfigs({ device_ids: ids, expected_instances: instances }, reveal ? { reveal: true, confirm: true } : {})
       if (seq !== _seq) return
       const data = (resp && resp.data) || {}
       configData.value = Array.isArray(data.configs) ? data.configs : []
@@ -213,14 +236,16 @@ export function useConfigBatch() {
 
   async function previewConfig() {
     if (configBusy.value) return
-    const ids = _guardSelection()
-    if (!ids) return
+    const selection = confirmedSelection()
+    if (!selection) return
+    const { ids, instances } = selection
     if (!configPattern.value.trim()) {
       setNotice('请输入正则表达式', 'err')
       return
     }
     const snapshot = {
       ids,
+      instances,
       mode: 'regex',
       pattern: configPattern.value,
       replacement: configReplacement.value,
@@ -231,6 +256,7 @@ export function useConfigBatch() {
     try {
       const resp = await previewDeviceConfig({
         device_ids: snapshot.ids,
+        expected_instances: snapshot.instances,
         pattern: snapshot.pattern,
         replacement: snapshot.replacement,
         flags: snapshot.flags
@@ -256,13 +282,14 @@ export function useConfigBatch() {
 
   async function previewCleanMessageTemplates() {
     if (configBusy.value) return
-    const ids = _guardSelection()
-    if (!ids) return
-    const snapshot = { ids, mode: 'clean_message_templates', preset: 'clean_message_templates' }
+    const selection = confirmedSelection()
+    if (!selection) return
+    const { ids, instances } = selection
+    const snapshot = { ids, instances, mode: 'clean_message_templates', preset: 'clean_message_templates' }
     const seq = ++_seq
     configBusy.value = true
     try {
-      const resp = await previewConfigPreset(snapshot.ids, snapshot.preset)
+      const resp = await previewConfigPreset({ device_ids: snapshot.ids, expected_instances: snapshot.instances, preset: snapshot.preset })
       if (seq !== _seq) return
       configMode.value = 'clean_message_templates'
       if (_applyPreviewResponse((resp && resp.data) || {}, snapshot)) {
@@ -308,7 +335,7 @@ export function useConfigBatch() {
       confirmText: '写入',
       danger: true
     })
-    if (!ok) return
+    if (!ok || snap !== _snapshot.value || configBusy.value || configPreviewStale.value) return
     const seq = ++_seq
     configBusy.value = true
     try {

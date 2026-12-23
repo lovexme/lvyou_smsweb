@@ -153,8 +153,10 @@ test('06 详情字段：型号/固件、PLMN/运营商分开，兼容嵌套与�
   assert.equal(legacy.plmn, '-')
 })
 
-test('07 删除 WiFi 回读：目标仍在（含仅大小写不同）判未确认', () => {
-  assert.equal(wifiStillPresent([{ ssid: 'Home' }, 'Office'], 'home'), true)
+test('07 删除 WiFi 回读：SSID 精确匹配，大小写与首尾空格均保留', () => {
+  assert.equal(wifiStillPresent([{ ssid: 'Home' }, 'Office'], 'home'), false)
+  assert.equal(wifiStillPresent([{ ssid: ' Home ' }], ' Home '), true)
+  assert.equal(wifiStillPresent([{ ssid: ' Home ' }], 'Home'), false)
   assert.equal(wifiStillPresent(['Office'], 'Home'), false)
   assert.equal(wifiStillPresent([], 'Home'), false)
 })
@@ -199,4 +201,11 @@ test('容量全选：本页全选可取消且不动其他页；达上限本页�
   const partial = planToggleSelectAll([1], Array.from({ length: 100 }, (_, i) => i + 1), 64)
   assert.equal(partial.action, 'select-visible')
   assert.equal(partial.selectedIds.length, 64)
+})
+
+
+test('SMS 请求指纹区分设备实例与 SIM 号码', () => {
+  const base = {deviceId: 1, slot: 1, phone: '10086', content: 'fixture', instanceId:'first', number:'123'}
+  assert.notEqual(smsFingerprint(base), smsFingerprint({...base, instanceId:'second'}))
+  assert.notEqual(smsFingerprint(base), smsFingerprint({...base, number:'456'}))
 })

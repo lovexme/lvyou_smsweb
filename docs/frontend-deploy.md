@@ -127,11 +127,12 @@
 | GET | `/api/numbers?page&page_size&q&group` | fetchNumbersPage | 同信封（无 online/offline 计数） |
 | GET | `/api/devices/groups` | fetchDeviceGroups | `{items}`；前端容错返回 [] |
 | POST | `/api/scan/start` | startScan | 返回 scan_id（字段名以契约测试锁定） |
-| GET | `/api/scan/status/{id}` | getScanStatus | 前端 2s×60 轮询 |
+| GET | `/api/scan/active` | getActiveScan | `{ok,job}`：恢复活动任务，空为 null |
+| GET | `/api/scan/status/{id}` | getScanStatus | 正常 2s；连续失败后 10s 重试，保留取消入口 |
 | POST | `/api/sms/send-direct` | sendSms | 查 `ok`（F7） |
 | POST | `/api/tel/dial` | dialDevice | 查 `ok`（F7） |
-| POST | `/api/devices/{id}/alias` | setDeviceAlias | `{alias}` |
-| POST | `/api/devices/{id}/group` | setDeviceGroup | `{group}` |
+| POST | `/api/devices/{id}/alias` | setDeviceAlias | `{alias,expected_instance_id}`；身份变化 409 |
+| POST | `/api/devices/{id}/group` | setDeviceGroup | `{group,expected_instance_id}`；身份变化 409；all 为保留名 |
 | DELETE | `/api/devices/{id}` | deleteDeviceById | |
 | GET | `/api/devices/{id}/detail` | fetchDeviceDetail | |
 | POST | `/api/devices/{id}/sim` | saveDeviceSim | 查 `ok`（F7） |

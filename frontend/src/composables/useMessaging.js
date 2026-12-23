@@ -109,7 +109,7 @@ function currentSmsFingerprint() {
   const phone = toPhone.value.trim()
   const text = content.value.trim()
   if (!sender || !phone || !text) return ''
-  return smsFingerprint({ deviceId: sender.deviceId, slot: sender.slot, phone, content: text })
+  return smsFingerprint({ deviceId: sender.deviceId, slot: sender.slot, instanceId: sender.instanceId, number: sender.number, phone, content: text })
 }
 
 // 当前表单是否对应一条结果未确认/失败待重试的短信（内容一改即消失，
@@ -178,6 +178,8 @@ export function useMessaging() {
     const fingerprint = smsFingerprint({
       deviceId: sender.deviceId,
       slot: sender.slot,
+      instanceId: sender.instanceId,
+      number: sender.number,
       phone,
       content: text
     })
@@ -212,8 +214,8 @@ export function useMessaging() {
       }
       if (seq !== _sessionSeq) return
       const resp = await sendSms({
-        expected_number: plan.reused ? undefined : sender.number,
-        expected_instance_id: plan.reused ? undefined : sender.instanceId,
+        expected_number: sender.number,
+        expected_instance_id: sender.instanceId,
         deviceId: sender.deviceId,
         phone,
         content: text,
@@ -357,7 +359,7 @@ export function useMessaging() {
     hangupStatusText.value = `挂机请求下发中（目标：${target.label}）...`
     hangupStatusTone.value = 'info'
     try {
-      const resp = await hangupDevice({ deviceId: sender.deviceId, slot: sender.slot, expected_instance_id: sender.instanceId })
+      const resp = await hangupDevice({ deviceId: sender.deviceId, slot: sender.slot, expected_instance_id: sender.instanceId, expected_number: sender.number })
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
       // 响应回显 device_id/slot 时以回显为准核对目标展示。

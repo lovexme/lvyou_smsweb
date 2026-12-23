@@ -20,9 +20,11 @@
 - **查看部署状态**请打开「设置 → 关于与部署诊断」。这里区分部署声明和网卡推测，显示扫描范围、挂载迹象、数据库写入检查和 IPv6 监听状态。实际网络模式和卷名以 NAS 为准。
 - **升级前**备份完整数据目录。确认已使用原 Rust 数据库的用户可设置 `BMREQUIREDB=1` 防止空卷被初始化。新装保持关闭。升级前副本在数据卷内，仍应另存到独立位置。详见[升级说明](docs/upgrade-5.5.md)。
 
-- **升级后先刷新网页，再选择设备。** 删除设备、批量删除和删除已存 WiFi 必须提交确认时的设备实例标识。旧版网页或脚本缺少标识时会被拒绝，接口调用方请参阅[接口变更](docs/contract.md)。
+- **升级后先刷新网页，再选择设备。** 删除设备、批量删除、别名/分组、删除已存 WiFi、基础批量转发与配置备份操作须提交选择时的设备实例标识。旧版网页或脚本缺少标识时会被拒绝，接口调用方请参阅[接口变更](docs/contract.md)。
 - **历史记录**按设备实例隔离，无法确认归属的旧短信保留在全部记录中。旧时间线可在「运维中心 → 设备时间线 → 历史设备及未绑定记录」查看。
 
+- **OTA 升级结果未确认**会跨服务重启保留，自动阻止重复下发。稍后重新检查版本；只有确认设备本身已停止升级且版本仍未更新时，才可在待确认结果中点击「核实后解除保护」，此操作不会下发固件升级。
+- **批量 WiFi** 回读存在目标 SSID 和设备受理不代表密码已实际生效，需在设备上独立验证；SSID 区分大小写和首尾空格。
 - **设备列表**中勾选后点击「探活所选」，仅检查这批设备，同时最多 4 台。未确认表示本次没拿到成功响应，在线状态仍按最近成功时间判断。
 - **系统设置 → 在线探活**可调整间隔、查看上轮耗时及复查恢复数。默认仍为每 40 分钟探活，45 分钟未成功联系才显示离线。设备多时先观察单轮耗时，再调整间隔。详见[探活设置](deploy/README.md#在网页调整探活间隔)。
 - **运维中心 → 设备告警**可开启浏览器通知。登录并保持网页打开时跨页面生效，浏览器通常需要 HTTPS 和通知权限，系统休眠或后台限流会延迟提醒。关闭页面后不会发送通知。
@@ -30,18 +32,20 @@
 
 ## Docker 管理面板一键安装
 
+**镜像标签说明：** `:5.8.0` 是不可变的正式发布快照。同版本维护修复不会覆盖这个标签；通过验证的 main 提交会发布 `:sha-<完整提交SHA>`，并更新 `:latest` 和 `:main`（版本号仍显示 5.8.0）。需要本轮修复时使用已完成构建的 `:latest`；需锁定具体构建时使用对应 SHA 标签或镜像摘要。同版本升级不会自动创建跨版本迁移快照，升级前也须手动备份完整原数据目录。
+
 飞牛、群晖、极空间、1Panel、Portainer 等面板可参照下表。请先确认平台支持 Linux AMD64（x86-64）或 ARM64 容器和持久卷。各面板菜单名称可能不同，仅在可信内网部署。
 
 **全新安装，以下方式二选一。** 已有数据请先看[升级与回退](deploy/README.md#升级与回退)，保留原卷、数据库路径和环境配置。
 
-- **面板编排**。新建 Compose 项目或 Stack，粘贴[Host 模板](deploy/compose.panel.yml) 或 [Bridge 模板](deploy/compose.bridge.yml)，按下表按需设置端口、首次密码和在线判定参数，再部署。默认创建或复用 `lvyou-panel-data` 卷，请先确认该卷名未被其他实例占用。
+- **面板编排**。新建 Compose 项目或 Stack，粘贴[Host 模板](deploy/compose.panel.yml) 或 [Bridge 模板](deploy/compose.bridge.yml)，按下表按需设置端口、首次密码和在线判定参数，再部署。默认创建或复用 `lvyou-panel-data` 卷，请先确认该卷名未被其他实例占用。需要同版本维护修复时将项目变量 `LVYOU_IMAGE` 设为已完成构建的 `lovexme/lvyou-smsweb:latest` 或对应 SHA 标签；模板默认固定正式发布快照。
 - **直接创建容器**。在面板中拉取下表的镜像，按表填写参数。若面板不支持项目变量插值，建议使用这种方式。
 
 ### Docker 管理面板安装参数
 
 | 配置项 | 是否必填 | 填写内容 |
 |---|---|---|
-| 镜像 | 二选一 | Docker Hub 用 `lovexme/lvyou-smsweb:5.8.0`，GHCR 用 `ghcr.io/lovexme/lvyou_smsweb:5.8.0` |
+| 镜像 | 二选一 | 本轮维护镜像构建完成后，Docker Hub 用 `lovexme/lvyou-smsweb:latest`，GHCR 用 `ghcr.io/lovexme/lvyou_smsweb:latest`；固定正式发布快照仍为 `:5.8.0` |
 | 容器名称 | 建议 | `lvyou-smsweb`，同一主机上名称不能重复 |
 | 网络模式 | 二选一 | 推荐 `Host`，无需端口映射。保留 `Bridge` 时发布端口并指定板子网段 |
 | `BMSCANCIDR` | 可选 | 指定默认扫描范围，例如 `192.168.31.0/24`。仅限自行管理的私有 IPv4 内网 |
@@ -57,6 +61,24 @@
 | 重启策略 | 建议 | 直接建容器时首次关闭自动重启或限制重试。Compose 模板默认 `on-failure:3`，异常退出最多重试 3 次 |
 
 **文件夹挂载示例**（直接创建容器时使用）。宿主机目录可选 `/volume1/docker/lvyou-smsweb`，请按实际存储路径替换。容器目录填 `/var/lib/lvyou-smsweb`，权限选读写。确保 UID/GID `1000:1000` 能进入并读写宿主目录。挂载整个目录以保留数据库和快照。
+
+### 命令行直接安装（全新空库）
+
+若想在安装时预设密码并跳过首次引导，可用下面的 Bash 示例。确认容器名和新卷名未被占用；升级请勿照搬新装命令。
+
+```bash
+docker volume create lvyou-data
+docker pull lovexme/lvyou-smsweb:latest
+read -rsp '设置 UI 随机强密码: ' BMUIPASS; echo
+export BMUIPASS
+docker run -d --net=host --restart on-failure:3 \
+  -e BMUIPASS -e SERVER_PORT=8000 \
+  -v lvyou-data:/var/lib/lvyou-smsweb \
+  --name lvyou-smsweb lovexme/lvyou-smsweb:latest
+unset BMUIPASS
+```
+
+有效的预设密码会在新库首次启动时初始化登录凭据，**直接进入登录页，不出现首次引导**。不预设密码才进入向导。已有数据库继续使用原密码。镜像默认持久化目录是 `/var/lib/lvyou-smsweb`，不是旧版的 `/opt/board-manager/data`。若以前挂错目录，实际数据可能在匿名卷内；不要先删除容器，按[升级与回退](deploy/README.md#升级与回退)识别并备份实际数据卷。
 
 ### 首次登录与修改配置
 
@@ -191,11 +213,11 @@ OTA 检查与升级区分、末页删除分页），另统一 Docker env 到
 |---|---|---|
 | `BMUIUSER` | `admin` | 可选旧 API / 审计身份兼容项；网页无需用户名，升级保留原值 |
 | `BMUIPASS` | （空，网页首设） | 可预设首次初始化口令；拒绝 `admin` 和已知占位值 |
-| `BMDB` | `/opt/board-manager/data/data.db` | SQLite 路径（父目录自动创建，文件 0600） |
+| `BMDB` | 镜像及 systemd 模板：`/var/lib/lvyou-smsweb/data.db`；裸二进制兼容默认：`/opt/board-manager/data/data.db` | SQLite 路径（父目录自动创建，文件 0600） |
 | `BMSTATIC` | （未设） | 未设用二进制内嵌前端；设了以该目录覆盖（热替换 UI/调试） |
 | `BMTOKENTTL` | `7200` | 会话 TTL 秒（原版 2h） |
-| `BMAUTHCOOKIE` | `board_mgr_auth` | httpOnly 会话 cookie 名 |
-| `BMCSRFCOOKIE` | `board_mgr_csrf` | JS 可读 CSRF cookie 名 |
+| `BMAUTHCOOKIE` | `board_mgr_auth` | httpOnly 会话 cookie 名，必须为合法 HTTP token 且不同于 CSRF 名 |
+| `BMCSRFCOOKIE` | `board_mgr_csrf` | JS 可读 CSRF cookie 名，必须为合法 HTTP token 且不同于会话名；登录、首设完成及 /api/me 返回有效名称用于前端兼容 |
 | `BMCOOKIESECURE` | 关 | `1/true/yes/on` 开启 Secure |
 | `BMCOOKIESAMESITE` | `lax` | `lax/strict/none`；`none` 必须配 Secure，否则拒绝启动 |
 | `SERVER_PORT` | `8000` | 监听端口（原版 start.sh 同名；`BMPORT` 为别名） |
@@ -206,6 +228,8 @@ OTA 检查与升级区分、末页删除分页），另统一 Docker env 到
 | `BMPUSHSECRET` | （空=禁用） | 推送接收共享密钥，>=32 字符随机串，只内网 |
 | `BMHEARTBEATWINDOWSECS` | `2700` | 在线派生窗口（秒）；旧版曾用 `300` |
 | `BMPUSHRETENTIONDAYS` | `90` | 事件和已读收件箱保留天数，范围 0–3650，0 表示关闭清理 |
+
+自定义 Cookie 名称时，`__Secure-`、`__Host-`、`__Http-` 等安全前缀要求 `BMCOOKIESECURE=1`；可读 CSRF Cookie 不能使用 `__Http-` / `__Host-Http-`（要求 HttpOnly）。旧服务未返回有效名称时前端兼容默认 `board_mgr_csrf`。退出时若服务器没有明确确认注销，网页仍会保持本地退出状态，刷新后不会自动恢复旧会话；请按提示重试。
 
 ## 已实现接口（阶段 0）
 

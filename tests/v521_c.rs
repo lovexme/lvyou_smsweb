@@ -706,3 +706,26 @@ async fn replacement_cannot_replay_old_receipt_into_reused_mr() {
     assert_eq!(fx.push_json(new_receipt).await.0, StatusCode::OK);
     assert_eq!(fx.sent_status("new-ack"), "delivered");
 }
+
+
+#[tokio::test]
+async fn exact_sms_key_rejects_wrong_peer_or_slot_and_keeps_delivered_parts() {
+    let fx = fixture();
+    let now = now_ts();
+    fx.seed_sent("bound", 1, "12345", "accepted", now - 100);
+    for (slot, peer) in [(2, "12345"), (1, "54321")] {
+        fx.push_json(json!({"type":502,"devId":"mockdev521c","slot":slot,
+            "phNum":peer,"msgTs":now-90,"tid":"bound","smsSendMr":[37]})).await;
+        assert_eq!(fx.sent_status("bound"), "accepted");
+    }
+    fx.push_json(json!({"type":502,"devId":"mockdev521c","slot":1,
+        "phNum":"12345","msgTs":now-80,"tid":"bound","smsSendMr":[37]})).await;
+    assert_eq!(fx.sent_status("bound"), "sent");
+    fx.push_json(json!({"type":503,"devId":"mockdev521c","slot":1,
+        "phNum":"12345","msgTs":now-70,"smsDt":(now-70)*1000,"tid":"bound","smsSendMr":37,"smsSt":0})).await;
+    assert_eq!(fx.sent_status("bound"), "delivered");
+    fx.push_json(json!({"type":503,"devId":"mockdev521c","slot":1,
+        "phNum":"12345","msgTs":now-60,"tid":"bound","smsSendMr":37,"smsSt":96})).await;
+    assert_eq!(fx.sent_status("bound"), "delivered");
+    assert_eq!(fx.query_i64("SELECT sms_st FROM sms_part_receipts"),0);
+}

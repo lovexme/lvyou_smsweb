@@ -117,7 +117,8 @@ import { enhancedForwardCanExecute } from '../utils/v521'
 import { registerSessionReset } from '../utils/sessionReset'
 
 const props = defineProps({
-  deviceIds: { type: Array, default: () => [] }
+  deviceIds: { type: Array, default: () => [] },
+  expectedInstances: { type: Object, default: () => ({}) }
 })
 const emit = defineEmits(['close', 'done'])
 
@@ -192,6 +193,7 @@ async function doPreview() {
   const seq = _sessionSeq
   try {
     const payload = buildForwardPayload(props.deviceIds, method.value, form)
+    payload.expected_instances = { ...props.expectedInstances }
     const data = await previewEnhancedForward(payload)
     if (seq !== _sessionSeq) return
     if (!data || !data.preview_id) {

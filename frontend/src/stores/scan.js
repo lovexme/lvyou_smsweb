@@ -5,15 +5,14 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
-import { apiErrorText, cancelScan, getScanStatus, startScan } from '../api/endpoints'
+import { apiErrorText, cancelScan, getActiveScan, getScanStatus, startScan } from '../api/endpoints'
 import { useDevicesStore } from './devices'
 import { useNoticeStore } from './notice'
 import { rememberRange, scanReasons, scanSummary } from '../utils/scanTarget'
 
 const POLL_INTERVAL_MS = 2000
-// 原版 60 次（2 分钟）后放弃轮询：大网段扫描未结束时取消按钮随之消失、
-// 再点扫描又被后端 409。放宽到 300 次（10 分钟）与后端任务生命周期对齐。
-const POLL_MAX_TICKS = 300
+// Poll slowly while disconnected; server controls the actual job deadline.
+const RETRY_INTERVAL_MS = 10000
 
 export const useScanStore = defineStore('scan', () => {
   const choosing = ref(false)
@@ -26,26 +25,123 @@ export const useScanStore = defineStore('scan', () => {
   // 轮询代次：新扫描/取消收尾后，旧轮询响应不得覆盖当前状态。
   let _pollSeq = 0
 
+  function finish(seq) {
+    if (seq === _pollSeq) {
+      scanning.value = false
+      cancelling.value = false
+    }
+  }
+
+  async function poll(seq, id) {
+    const notice = useNoticeStore()
+    const devicesStore = useDevicesStore()
+    let failures = 0
+    try {
+      while (seq === _pollSeq) {
+        await new Promise(resolve => setTimeout(resolve, failures >= 5 ? RETRY_INTERVAL_MS : POLL_INTERVAL_MS))
+        if (seq !== _pollSeq) return false
+        let st
+        try {
+          st = (await getScanStatus(id))?.data
+          if (!st || st.scanId !== id || !['running','saving','done','cancelled','error'].includes(st.status)) {
+            throw new Error('扫描状态响应格式错误')
+          }
+          failures = 0
+        } catch (e) {
+          if (seq !== _pollSeq) return false
+          if (e?.response?.status === 404) {
+            notice.set(apiErrorText(e, '扫描任务不存在'), 'err')
+            return false
+          }
+          if (e?.response?.status === 401) return false
+          failures++
+          // Keep the active ID and cancellation controls; reconnect without
+          // reporting completion after a temporary network outage.
+          if (failures === 5) notice.set('扫描状态暂无法确认，正在自动重连；可尝试取消任务。', 'warn')
+          continue
+        }
+        if (seq !== _pollSeq) return false
+        if (scanStatus.value?.status === 'saving' && st.status === 'running') continue
+        scanStatus.value = st
+        const reasons = scanReasons(st)
+        const summary = scanSummary(st) + (reasons ? '。' + reasons : '')
+        if (st.status === 'done') {
+          const credentialIssue = st.failure_reasons?.auth_failed > 0
+          const hint = credentialIssue
+            ? '。可填写单台设备 IP，在高级设置中核对设备账号和密码。'
+            : st.found === 0 ? '。请核对网段和设备端口，网络信息见「设置 → 关于」。' : ''
+          notice.set('扫描完成，' + summary + hint, st.found && !st.save_failed && !credentialIssue ? 'ok' : 'warn')
+          await devicesStore.refresh()
+          return true
+        } else if (st.status === 'cancelled') {
+          notice.set('扫描已取消，' + summary, 'warn')
+          await devicesStore.refresh()
+          return true
+        } else if (st.status === 'error') {
+          notice.set((st.progress || '扫描出错') + '。' + summary, 'err')
+          await devicesStore.refresh()
+          return false
+        } else {
+          const action = st.status === 'saving' ? '正在保存已发现设备' : '扫描中'
+          notice.set(action + '，' + scanSummary(st), 'info')
+        }
+      }
+      return false
+    } finally {
+      finish(seq)
+    }
+  }
+
+  // Restore the active server job after a reload/relogin. No device
+  // credentials or job IDs need to be persisted in browser storage.
+  async function restore() {
+    if (scanning.value) return false
+    const seq = ++_pollSeq
+    scanning.value = true
+    try {
+      const data = (await getActiveScan())?.data
+      if (seq !== _pollSeq) return false
+      const job = data?.job
+      if (data?.ok !== true || !job?.scanId || !['running','saving'].includes(job.status)) {
+        finish(seq)
+        return false
+      }
+      choosing.value = false
+      scanId.value = job.scanId
+      scanStatus.value = job
+      cancelling.value = false
+      rememberRange(job.cidr)
+      void poll(seq, job.scanId)
+      return true
+    } catch {
+      finish(seq)
+      return false
+    }
+  }
+
   // Read the optional device credentials only at dispatch. Pinia gets a
   // function, never form values in its action arguments or state.
   async function start(makePayload = () => ({})) {
     if (scanning.value) return false
     const notice = useNoticeStore()
-    const devicesStore = useDevicesStore()
     const seq = ++_pollSeq
     scanId.value = ''
     scanning.value = true
     cancelling.value = false
     scanStatus.value = null
     notice.set('正在提交扫描任务...', 'info')
+    let handedOff = false
     try {
       const payload = makePayload()
       if (!payload) return false
       const { data = {} } = await startScan(payload)
-      if (seq !== _pollSeq) return false // 会话已清理，不写回/不轮询
-      if (data.ok === false || !data.scanId) {
-        notice.set(data.detail || data.error || '扫描任务创建失败', 'err')
-        return false
+      if (seq !== _pollSeq) return false
+      if (data.ok !== true || !data.scanId) {
+        notice.set(data.detail || data.error || '扫描任务创建结果未确认', 'warn')
+        // The server may have created the job despite a malformed response.
+        finish(seq)
+        handedOff = true
+        return await restore()
       }
       rememberRange(data.cidr)
       scanId.value = data.scanId
@@ -58,83 +154,21 @@ export const useScanStore = defineStore('scan', () => {
         failed: 0,
         cidr: data.cidr || ''
       }
-      notice.set(
-        `扫描进行中${data.cidr ? '（' + data.cidr + '）' : ''}，共 ${data.total || 0} 个地址...`,
-        'info'
-      )
-
-      let completed = false
-      let pollFailures = 0
-      for (let i = 0; i < POLL_MAX_TICKS; i++) {
-        await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS))
-        if (seq !== _pollSeq) return false
-        let st
-        try {
-          const statusResp = await getScanStatus(data.scanId)
-          st = (statusResp && statusResp.data) || {}
-          pollFailures = 0
-        } catch (e) {
-          if (seq !== _pollSeq) return false
-          pollFailures++
-          // 任务不存在（404）是确定性失败，不无限轮询冒充进行中。
-          if (e && e.response && e.response.status === 404) {
-            completed = true
-            notice.set(apiErrorText(e, '扫描任务不存在'), 'err')
-            break
-          }
-          if (pollFailures >= 5) {
-            completed = true
-            notice.set('扫描状态查询连续失败，结果未确认，可稍后刷新设备列表核对', 'warn')
-            break
-          }
-          continue
-        }
-        if (seq !== _pollSeq) return false
-        // A poll started before the cancellation response may still say running.
-        if (scanStatus.value?.status === 'saving' && st.status === 'running') continue
-        scanStatus.value = st
-        const reasons = scanReasons(st)
-        const summary = scanSummary(st) + (reasons ? '。' + reasons : '')
-        if (st.status === 'done') {
-          completed = true
-          const credentialIssue = st.failure_reasons?.auth_failed > 0
-          const hint = credentialIssue
-            ? '。可填写单台设备 IP，在高级设置中核对设备账号和密码。'
-            : st.found === 0 ? '。请核对网段和设备端口，网络信息见「设置 → 关于」。' : ''
-          notice.set('扫描完成，' + summary + hint, st.found && !st.save_failed && !credentialIssue ? 'ok' : 'warn')
-          await devicesStore.refresh()
-          break
-        } else if (st.status === 'cancelled') {
-          completed = true
-          notice.set('扫描已取消，' + summary, 'warn')
-          await devicesStore.refresh()
-          break
-        } else if (st.status === 'error') {
-          completed = true
-          notice.set((st.progress || '扫描出错') + '。' + summary, 'err')
-          await devicesStore.refresh()
-          break
-        } else {
-          const action = st.status === 'saving' ? '正在保存已发现设备' : '扫描中'
-          notice.set(action + '，' + scanSummary(st), 'info')
-        }
-      }
-      if (!completed) {
-        notice.set('扫描轮询超时，结果未确认，设备可能稍后出现，可刷新确认', 'warn')
-        await devicesStore.refresh()
-      }
-      return true
+      notice.set(`扫描进行中${data.cidr ? '（' + data.cidr + '）' : ''}，共 ${data.total || 0} 个地址...`, 'info')
+      handedOff = true
+      return await poll(seq, data.scanId)
     } catch (e) {
-      if (seq === _pollSeq) {
-        // 400 文案（网段不合法等）/409 已有任务/429 限流原样展示。
-        notice.set(apiErrorText(e, '扫描启动失败，请检查网络连接'), 'err')
+      if (seq !== _pollSeq) return false
+      notice.set(apiErrorText(e, '扫描启动失败，请检查网络连接'), 'err')
+      // A conflict or lost response can mean the job is already running.
+      if (e?.response?.status === 409 || !e?.response || e?.response?.status >= 500) {
+        finish(seq)
+        handedOff = true
+        return await restore()
       }
       return false
     } finally {
-      if (seq === _pollSeq) {
-        scanning.value = false
-        cancelling.value = false
-      }
+      if (!handedOff) finish(seq)
     }
   }
 
@@ -148,8 +182,8 @@ export const useScanStore = defineStore('scan', () => {
       const resp = await cancelScan(scanId.value)
       if (seq !== _pollSeq || !scanning.value || ['done', 'error', 'cancelled'].includes(scanStatus.value?.status)) return false
       const data = (resp && resp.data) || {}
-      if (data.ok === false) {
-        notice.set(data.detail || data.error || '取消扫描失败', 'err')
+      if (data.ok !== true || data.scanId !== scanId.value) {
+        notice.set(data.detail || data.error || '取消扫描结果未确认，请继续核对状态', 'warn')
         cancelling.value = false
         return false
       }
@@ -186,5 +220,5 @@ export const useScanStore = defineStore('scan', () => {
     scanStatus.value = null
   }
 
-  return { choosing, scanning, cancelling, scanId, scanStatus, start, cancel, reset }
+  return { choosing, scanning, cancelling, scanId, scanStatus, start, cancel, restore, reset }
 })
