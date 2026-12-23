@@ -73,18 +73,18 @@
 ```bash
 (
   set -e
-  docker pull lovexme/lvyou-smsweb:latest
+  docker pull lovexme/lvyou-smsweb:5.9.0
   docker volume create lvyou-data
   read -rsp '设置 UI 随机强密码: ' BMUIPASS; echo
   export BMUIPASS
   docker run -d --pull=never --net=host --restart on-failure:3 \
     -e BMUIPASS -e SERVER_PORT=8000 \
     -v lvyou-data:/var/lib/lvyou-smsweb \
-    --name lvyou-smsweb lovexme/lvyou-smsweb:latest
+    --name lvyou-smsweb lovexme/lvyou-smsweb:5.9.0
 )
 ```
 
-上述命令在独立 Bash 子 shell 内运行，拉取失败即停止，不会误用本地缓存的旧 `latest`，密码也不会保留在外层 shell 环境。需要固定构建时请把两处 `latest` 一并替换为已验证的具体版本或 SHA 标签。
+上述命令在独立 Bash 子 shell 内运行，拉取失败即停止，不会误用本地缓存的旧镜像，密码也不会保留在外层 shell 环境。示例固定为已验证的 `:5.9.0`；如需跟随最新构建再替换为 `:latest`。
 
 有效的预设密码会在新库首次启动时初始化登录凭据，**直接进入登录页，不出现首次引导**。不预设密码才进入向导。已有数据库继续使用原密码。镜像默认持久化目录是 `/var/lib/lvyou-smsweb`，不是旧版的 `/opt/board-manager/data`。若以前挂错目录，实际数据可能在匿名卷内；不要先删除容器，按[升级与回退](deploy/README.md#升级与回退)识别并备份实际数据卷。
 

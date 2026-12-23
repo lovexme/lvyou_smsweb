@@ -32,6 +32,12 @@ fn main() {
         .map(|m| m.len() > 0)
         .unwrap_or(false);
     if has_index {
+        // 占位页不得静默嵌入：每次构建都告警，直到前端真正 build 覆盖它。
+        if let Ok(content) = std::fs::read_to_string(&index) {
+            if content == PLACEHOLDER_INDEX {
+                println!("cargo:warning=frontend/dist 仍是占位页（非真 UI），请先 pnpm run build 再 cargo build --release");
+            }
+        }
         return;
     }
     if let Err(e) = std::fs::create_dir_all(&dist) {

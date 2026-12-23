@@ -83,8 +83,8 @@
       {{ errorText }}
       <button class="toolbar-btn" @click="reload">重试</button>
     </p>
-    <p v-else-if="loading" class="ev-empty" role="status">加载中...</p>
-    <p v-else-if="!items.length" class="ev-empty">
+    <p v-if="loading && !items.length" class="ev-empty" role="status">加载中...</p>
+    <p v-else-if="!items.length && !errorText" class="ev-empty">
       {{ tab === 'events' ? '暂无事件（设备推送到达后在此按时间倒序展示）' : '暂无通话记录' }}
     </p>
 
@@ -227,9 +227,7 @@ async function reload() {
     }
   } catch (e) {
     if (seq !== loadSeq) return
-    items.value = []
-    total.value = 0
-    pages.value = 0
+    // 失败保留上一页列表并展示 detail，不清空冒充无记录
     errorText.value = apiErrorText(e, '加载失败')
   } finally {
     if (seq === loadSeq) loading.value = false

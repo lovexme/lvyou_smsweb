@@ -149,10 +149,16 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/api/database/policy", post(snapshots::save))
         .route("/api/database/verify", post(snapshots::verify))
-        .route("/api/login", post(routes::login))
+        .route(
+            "/api/login",
+            post(routes::login).layer(axum::extract::DefaultBodyLimit::max(16384)),
+        )
         .route("/api/me", get(routes::me))
         .route("/api/logout", post(routes::logout))
-        .route("/api/change-password", post(routes::change_password))
+        .route(
+            "/api/change-password",
+            post(routes::change_password).layer(axum::extract::DefaultBodyLimit::max(16384)),
+        )
         .merge(device_routes::router())
         .merge(scan_routes::router())
         .merge(comm_routes::router())

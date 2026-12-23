@@ -276,13 +276,21 @@ function switchTab(next) {
   stale.value = false
   expandedId.value = null
   tab.value = next
+  // 清空搜索词时跳过 watch 的防抖 reload，避免切 tab 双请求
+  clearTimeout(searchTimer)
+  suppressKeywordWatch = keyword.value !== ''
   keyword.value = ''
   reload(1)
 }
 
 let searchTimer = null
+let suppressKeywordWatch = false
 watch(keyword, () => {
   clearTimeout(searchTimer)
+  if (suppressKeywordWatch) {
+    suppressKeywordWatch = false
+    return
+  }
   // 会话已失效时不再发请求（清理把 keyword 置空也会触发本 watch）
   if (authStore.status === 'guest') return
   searchTimer = setTimeout(() => reload(1), 400)

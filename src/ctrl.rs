@@ -4,13 +4,14 @@
 //! AI 文档《控制命令/安全模型与token机制.md》及 Top5 命令文件仅作新增命令参考。
 //! 全部未真机验证：Digest challenge 实际形态（algorithm/qop/nonce/opaque）、
 //! token 失效的真实应答形态、TOKEN 的 HTML 包裹形态均待真机抓包校准（§6-V1/V6）。
-//! token 失效判定按 AI 文档约定：HTTP 401 或业务 code=100（type=401, note="Invalid token."）。
+//! token 失效判定按设备真实契约：HTTP 401，或业务 code=100 且设备 type=401 / note 含 "Invalid token."
+//! （任意 code=100 不视为 token 失效，避免误清缓存重放非幂等命令）。
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 pub struct DeviceTarget {
@@ -168,14 +169,18 @@ pub fn redact(s: &str) -> String {
 }
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
+/// token 缓存有效期 30 分钟；过期按未命中处理并移除。
+const TOKEN_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+/// token 缓存最多 256 条；新增且已满时整体清空（低风险实现）。
+const TOKEN_CACHE_MAX: usize = 256;
 
 #[derive(Clone)]
 pub struct CtrlClient {
     pub timeout: Duration,
     pub allow_loopback: bool,
     http: reqwest::Client,
-    /// token 缓存 key = 规范化 base_url + '\n' + user
-    tokens: Arc<Mutex<HashMap<String, String>>>,
+    /// token 缓存 key = 规范化 base_url + '\n' + user，值 = (token, 写入时刻)
+    tokens: Arc<Mutex<HashMap<String, (String, Instant)>>>,
 }
 
 impl CtrlClient {
@@ -293,16 +298,13 @@ impl CtrlClient {
         if token.is_empty() {
             return Err(CtrlError::Malformed("passwdMgr TOKEN 为空".into()));
         }
-        self.tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(Self::cache_key(&base, &t.user), token.clone());
+        store_token(&self.tokens, Self::cache_key(&base, &t.user), token.clone());
         Ok(token)
     }
 
     /// 通用 /ctrl 调用：GET /ctrl?token=&cmd=&p1..p7。
-    /// token 顺序：缓存 → target.token → fetch_token。
-    /// token 失效（HTTP401 / code=100 / note 含 invalid token）清缓存重抓重试一次，不循环。
+    /// token 顺序：缓存（TTL 30 分钟）→ target.token → fetch_token。
+    /// token 失效（HTTP401 / type=401+code=100 / note 含 invalid token）清缓存重抓重试一次，不循环。
     /// 业务判定绝不假成功：仅整数 code=0 成功；code!=0 BusinessFailed；缺 code/非 JSON Malformed。
     pub async fn call(
         &self,
@@ -338,18 +340,13 @@ impl CtrlClient {
             )));
         }
         let key = Self::cache_key(&base, &t.user);
-        let cached = self
-            .tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned();
+        let cached = cached_token(&self.tokens, &key);
         let token = match cached.or_else(|| t.token.clone().filter(|s| !s.trim().is_empty())) {
             Some(tok) => tok,
             None => self.fetch_token(t).await.map_err(CtrlFailure::bare)?,
         };
         match self.call_once(&base, &token, cmd, p).await {
-            Err(f) if is_token_invalid(&f.error) => {
+            Err(f) if is_token_invalid(&f) => {
                 self.tokens
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -596,12 +593,44 @@ impl CtrlClient {
     }
 }
 
-fn is_token_invalid(e: &CtrlError) -> bool {
-    match e {
+/// 取缓存 token：过期按未命中处理并移除（毒化互斥锁恢复）。
+fn cached_token(
+    tokens: &Mutex<HashMap<String, (String, Instant)>>,
+    key: &str,
+) -> Option<String> {
+    let mut guard = tokens.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get(key) {
+        Some((tok, at)) if at.elapsed() < TOKEN_CACHE_TTL => Some(tok.clone()),
+        Some(_) => {
+            guard.remove(key);
+            None
+        }
+        None => None,
+    }
+}
+
+/// 写缓存 token：新增且已满 256 条时整体清空（低风险实现）。
+fn store_token(tokens: &Mutex<HashMap<String, (String, Instant)>>, key: String, token: String) {
+    let mut guard = tokens.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains_key(&key) && guard.len() >= TOKEN_CACHE_MAX {
+        guard.clear();
+    }
+    guard.insert(key, (token, Instant::now()));
+}
+
+/// token 失效判定（基于完整设备应答契约）：
+/// AuthFailed（HTTP401）恒失效；业务 code=100 需同时满足 type=401 或 note 含
+/// "invalid token"；其他业务失败仅在 detail 含 "invalid token" 时判定。
+/// 任意 code=100 不判定失效，避免清缓存后重放 teldial/restart 等非幂等命令。
+fn is_token_invalid(f: &CtrlFailure) -> bool {
+    match &f.error {
         CtrlError::AuthFailed(_) => true,
         CtrlError::BusinessFailed {
             code: Some(100), ..
-        } => true,
+        } => {
+            f.device_type == Some(401)
+                || f.note.to_ascii_lowercase().contains("invalid token")
+        }
         CtrlError::BusinessFailed { detail, .. } => {
             detail.to_ascii_lowercase().contains("invalid token")
         }
@@ -947,5 +976,65 @@ mod tests {
             .await
             .expect("call should remove stale token and re-fetch after poison");
         assert_eq!(out2.code, 0);
+    }
+
+    fn biz_failure(code: i64, detail: &str, device_type: Option<i64>, note: &str) -> CtrlFailure {
+        CtrlFailure {
+            error: CtrlError::BusinessFailed {
+                code: Some(code),
+                detail: detail.into(),
+            },
+            device_type,
+            sub_type: None,
+            code: Some(code),
+            note: note.into(),
+        }
+    }
+
+    #[test]
+    fn token_invalid_requires_401_or_invalid_token_note() {
+        // code=100 但 type 非 401 且 note 无 invalid token：不是 token 失效。
+        assert!(!is_token_invalid(&biz_failure(100, "", Some(402), "")));
+        assert!(!is_token_invalid(&biz_failure(100, "", None, "设备忙")));
+        // 其他 code 即使 type=401 也不按 token 失效处理。
+        assert!(!is_token_invalid(&biz_failure(1, "设备忙", Some(401), "")));
+        // 真实契约：type=401 + code=100，或 note="Invalid token."。
+        assert!(is_token_invalid(&biz_failure(100, "", Some(401), "")));
+        assert!(is_token_invalid(&biz_failure(100, "", None, "Invalid token.")));
+        // HTTP 401 传输层失败恒失效。
+        assert!(is_token_invalid(&CtrlFailure::bare(CtrlError::AuthFailed(
+            "401".into()
+        ))));
+        // 其他业务失败 detail 含 invalid token 仍判定失效（原有语义）。
+        assert!(is_token_invalid(&biz_failure(7, "invalid token", None, "")));
+    }
+
+    #[test]
+    fn token_cache_expires_and_caps_entries() {
+        let tokens: Mutex<HashMap<String, (String, Instant)>> = Mutex::new(HashMap::new());
+        store_token(&tokens, "k".into(), "v".into());
+        assert_eq!(cached_token(&tokens, "k").as_deref(), Some("v"));
+        // 过期条目按未命中处理并移除。
+        tokens.lock().unwrap().insert(
+            "old".into(),
+            (
+                "stale".into(),
+                Instant::now() - TOKEN_CACHE_TTL - Duration::from_secs(1),
+            ),
+        );
+        assert!(cached_token(&tokens, "old").is_none());
+        assert!(!tokens.lock().unwrap().contains_key("old"));
+        // 最多 256 条：满后新增触发整体清空。
+        {
+            let mut guard = tokens.lock().unwrap();
+            guard.clear();
+            for i in 0..TOKEN_CACHE_MAX {
+                guard.insert(format!("k{i}"), ("t".into(), Instant::now()));
+            }
+        }
+        store_token(&tokens, "new".into(), "t".into());
+        let guard = tokens.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert!(guard.contains_key("new"));
     }
 }

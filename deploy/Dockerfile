@@ -14,7 +14,7 @@
 FROM node:22-bookworm-slim AS frontend-builder
 WORKDIR /build/frontend
 RUN corepack enable && corepack prepare pnpm@10.34.10 --activate
-COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
+COPY frontend/package.json frontend/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm run build

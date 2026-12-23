@@ -23,6 +23,26 @@ pub(crate) fn require_db(value: &str) -> Result<bool, String> {
     }
 }
 
+/// 半版本比较用：解析 `major.minor.patch`；非法（缺段/非数字/多余段）返回 None。
+fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = v.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// 取版本记录对应的创建者版本：兼容未完成升级标记 `pending:<ver>:<stamp>`。
+fn recorded_version(raw: &str) -> &str {
+    match raw.strip_prefix("pending:") {
+        Some(rest) => rest.split(':').next().unwrap_or(""),
+        None => raw,
+    }
+}
+
 fn prefix() -> String {
     format!("upgrade-{VERSION}-")
 }
@@ -145,6 +165,20 @@ fn prepare(conn: &mut Connection, config: &Config, require: bool) -> ResultBox<(
         })
         .optional()?
     };
+    // 降级守卫：库记录由更高版本创建/升级时拒绝打开，避免旧程序覆盖版本号后继续迁移。
+    // 版本号非法（如历史自由文本）时跳过守卫，不额外报错。
+    if let Some(stored) = previous.as_deref().map(recorded_version) {
+        if let (Some(stored_ver), Some(current_ver)) =
+            (parse_version(stored), parse_version(VERSION))
+        {
+            if stored_ver > current_ver {
+                return Err(format!(
+                    "数据库由更高版本 {stored} 创建/升级，当前程序 {VERSION} 不支持降级打开；请使用原版本或恢复升级前备份"
+                )
+                .into());
+            }
+        }
+    }
     if previous.as_deref() == Some(VERSION) {
         return Ok(());
     }
@@ -455,5 +489,23 @@ mod tests {
         fs::write(&copies[0], bytes).unwrap();
         drop(start_checked(cfg, true).unwrap());
         assert_eq!(f.copies(), copies);
+    }
+
+    #[test]
+    fn refuses_database_created_by_newer_version() {
+        for stored in ["99.0.0", "pending:99.0.0:123"] {
+            let f = Fixture::new();
+            let cfg = f.config();
+            let state = AppState::new(cfg.clone()).unwrap();
+            state.db.set_setting(KEY, stored).unwrap();
+            drop(state);
+            let error = start_checked(cfg.clone(), true).err().unwrap();
+            assert!(error.contains("不支持降级打开"), "{stored}: {error}");
+            assert!(error.contains("99.0.0"), "{stored}: {error}");
+            // 拒绝发生在创建备份与覆盖版本记录之前。
+            assert!(!snapshots::directory(&cfg.db_path).exists());
+            let db = Db::open(&cfg.db_path).unwrap();
+            assert_eq!(db.get_setting(KEY).unwrap().as_deref(), Some(stored));
+        }
     }
 }

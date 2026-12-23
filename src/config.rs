@@ -442,6 +442,11 @@ impl Config {
         env: impl IntoIterator<Item = (String, String)>,
     ) -> Result<(), ConfigError> {
         for (k, v) in env {
+            // 空环境变量（容器/编排常注入 KEY= 空值）视为未设置：不得把配置文件里的
+            // 非空设置清空（含 BMREQUIREDB 的单调保护，空值也不应让启动失败）。
+            if v.trim().is_empty() && map.get(&k).is_some_and(|old| !old.trim().is_empty()) {
+                continue;
+            }
             if k == "BMREQUIREDB" {
                 let protected = map.get(&k).is_some_and(|old| {
                     crate::upgrade::require_db(old).unwrap_or(false)
@@ -500,6 +505,29 @@ mod tests {
         assert!(Config::overlay_env(&mut map, [("BMREQUIREDB".into(), "0".into())]).is_err());
         Config::overlay_env(&mut map, [("BMREQUIREDB".into(), "1".into())]).unwrap();
         assert!(Config::from_map(&map).unwrap().require_existing_db);
+    }
+
+    #[test]
+    fn empty_env_does_not_override_non_empty_file_settings() {
+        let mut map = parse_config_text("BMSETUPMODE=code\nBMUIPASS=Str0ng!pass\nBMREQUIREDB=1");
+        Config::overlay_env(
+            &mut map,
+            [
+                ("BMSETUPMODE".into(), String::new()),
+                ("BMUIPASS".into(), "   ".into()),
+                ("BMREQUIREDB".into(), String::new()),
+            ],
+        )
+        .unwrap();
+        let cfg = Config::from_map(&map).unwrap();
+        assert!(cfg.setup_code_required);
+        assert_eq!(cfg.ui_pass, "Str0ng!pass");
+        assert!(cfg.require_existing_db, "空 BMREQUIREDB 不得降级文件里的 1");
+        // 文件无该键时，空环境变量仍照常写入（行为不变）。
+        let mut empty = HashMap::new();
+        Config::overlay_env(&mut empty, [("BMSETUPMODE".into(), String::new())]).unwrap();
+        assert_eq!(empty.get("BMSETUPMODE").map(String::as_str), Some(""));
+        assert!(!Config::from_map(&empty).unwrap().setup_code_required);
     }
 
     #[test]

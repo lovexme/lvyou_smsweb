@@ -366,7 +366,9 @@ pub async fn login(
     }
     let _ = state.db.cleanup_expired_sessions();
     let token = auth::new_token().map_err(|_| ApiError::internal("服务器内部错误"))?;
-    let exp = now_ts() + state.config.token_ttl_seconds;
+    let exp = now_ts()
+        .checked_add(state.config.token_ttl_seconds)
+        .ok_or_else(|| ApiError::internal("服务器内部错误"))?;
     state
         .db
         .insert_session(&auth::token_hash(&token), &username, exp)

@@ -1589,6 +1589,7 @@ async fn http_log_count(
             audit(&state, "http_log_count_read", Some(id), &ip, "ok");
             let count = match &outcome.value {
                 Value::String(s) => serde_json::from_str::<Value>(s.trim())
+                    .map(|v| redact_value(&v))
                     .unwrap_or_else(|_| redact_value(&outcome.value)),
                 other => redact_value(other),
             };

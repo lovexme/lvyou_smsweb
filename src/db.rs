@@ -58,8 +58,8 @@ pub fn now_ts() -> i64 {
 ///   devices 与各历史表 device_id 的最大值之上，删设备后 id
 ///   永不复用，历史行不串台）；增 identity_unconfirmed 列
 ///   （扫描 ip 匹配无 devId/MAC 佐证时置 1，见 scan_routes）。
-/// - user_version 置 4。高于 4 的库（未来版本降级打开）只做
-///   缺列修复、不回退版本号。
+/// - user_version 置 4。高于 4 的库（未来版本降级打开）直接拒绝，
+///   避免旧程序在未知 schema 上继续迁移后覆盖版本号。
 pub const SCHEMA_VERSION: i64 = 4;
 
 /// v5.2.1（P1-2）全进程共享 per-device 串行锁注册表：配置写入/
@@ -130,6 +130,11 @@ fn migrate_devices(conn: &Connection) -> Result<(), String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "数据库版本 {version} 高于当前程序支持的 {SCHEMA_VERSION}，请勿用旧版本打开"
+        ));
+    }
     // v0->v1：原版 19 列 + port。id/ip 为核心列，缺失无法迁移，
     // ensure 只补其余列；真缺 id/ip 时后续查询报错而非静默造数据。
     ensure_columns(
@@ -761,6 +766,10 @@ impl Db {
         }
         #[cfg(unix)]
         restrict_db_permissions(path, require_private)?;
+        // 升级前检查（VACUUM INTO/事务）也需要等待其他连接释放锁；
+        // 必须在 before_migration 之前设置，否则其等待时间为 0。
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| format!("设置数据库忙等待超时失败: {e}"))?;
         before_migration(&mut conn)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;

@@ -3,6 +3,8 @@
 .git
 .env
 .env.*
+**/.env
+**/.env.*
 deploy/.env
 !deploy/env.example
 data/
