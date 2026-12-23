@@ -36,6 +36,10 @@ struct FakeState {
     config: Mutex<String>,
     forward_form: Mutex<Option<Vec<(String, String)>>>,
     forward_status: Mutex<u16>,
+    forward_response: Mutex<Option<String>>,
+    forward_persist_override: Mutex<Option<String>>,
+    next_write_config: Mutex<Option<String>>,
+    next_write_response: Mutex<Option<String>>,
     corrupt_after_next_write: Mutex<bool>,
     corrupt_next_read: Mutex<bool>,
     write_count: Mutex<u32>,
@@ -130,13 +134,16 @@ async fn fake_mgr_post(
                     return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
                 }
             }
-            *st.config.lock().unwrap() = propf;
+            *st.config.lock().unwrap() = st.next_write_config.lock().unwrap().take().unwrap_or(propf);
             {
                 let mut arm = st.corrupt_after_next_write.lock().unwrap();
                 if *arm {
                     *arm = false;
                     *st.corrupt_next_read.lock().unwrap() = true;
                 }
+            }
+            if let Some(response)=st.next_write_response.lock().unwrap().take() {
+                return (StatusCode::OK,response).into_response();
             }
             (StatusCode::OK, Json(json!({"success": true}))).into_response()
         }
@@ -155,6 +162,12 @@ async fn fake_forward(
     *st.forward_form.lock().unwrap() = Some(parse_form(&body));
     let status = *st.forward_status.lock().unwrap();
     let status = if status == 0 { 200 } else { status };
+    if let Some(cfg) = st.forward_persist_override.lock().unwrap().take() {
+        *st.config.lock().unwrap() = cfg;
+    }
+    if let Some(response) = st.forward_response.lock().unwrap().take() {
+        return (StatusCode::from_u16(status).unwrap(), response).into_response();
+    }
     (
         StatusCode::from_u16(status).unwrap(),
         Json(json!({"success": status == 200})),
@@ -637,6 +650,8 @@ async fn forward_success_failure_per_device_and_validation() {
     assert_eq!(results.len(), 3, "逐台含缺失: {raw}");
     assert_eq!(results[0]["ok"], json!(true), "{raw}");
     assert_eq!(results[0]["status"], json!("ok"));
+    assert_eq!(results[0]["confirmation"], json!("device_response"), "{raw}");
+    assert!(results[0].get("verified").is_none(), "accepted does not mean readback verified: {raw}");
     assert_eq!(results[0]["http_status"], json!(200));
     assert_eq!(results[1]["ok"], json!(false), "{raw}");
     assert_eq!(results[1]["status"], json!("failed"), "{raw}");
@@ -905,4 +920,187 @@ async fn regex_preview_rejects_duplicate_json_keys() {
     assert_eq!(preview["previews"][0]["ok"],false,"{raw}");
     assert!(preview["previews"][0]["error"].as_str().unwrap_or("").contains("重复字段"),"{raw}");
     assert_eq!(fake.config(),original);
+}
+
+
+// 5.9.0 post-5.8 regressions: real route + isolated fake device/SQLite only.
+#[tokio::test]
+async fn malformed_and_duplicate_config_never_leak_on_default_read() {
+    let mut fx = fixture().await;
+    let fake = spawn_fake(r#"{"wps":"SYNTHETIC_WIFI_SECRET","uip":"192.168.1.1","signKey1":"SYNTHETIC_SIGNATURE_SECRET",}"#).await;
+    let id = fx.add_device(&fake);
+    for cfg in [
+        r#"{"wps":"SYNTHETIC_WIFI_SECRET","uip":"192.168.1.1","signKey1":"SYNTHETIC_SIGNATURE_SECRET",}"#,
+        r#"{"wps":"SYNTHETIC_WIFI_SECRET","uip":"192.168.1.1","signKey1":"SYNTHETIC_SIGNATURE_SECRET","wps":"OTHER"}"#,
+        r#"{"wps":"SYNTHETIC_WIFI_SECRET","uip":"192.168.1.1","nested":{"name":"a","name":"b"},"signKey1":"SYNTHETIC_SIGNATURE_SECRET"}"#,
+    ] {
+        *fake.state.config.lock().unwrap() = cfg.into();
+        let (status, result, raw) = fx.post("/api/devices/batch/config/read", json!({"device_ids":[id]})).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(result["configs"][0]["ok"], false, "{raw}");
+        assert!(result["configs"][0].get("config").is_none(), "{raw}");
+        for secret in ["SYNTHETIC_WIFI_SECRET","SYNTHETIC_SIGNATURE_SECRET"] {
+            assert!(!raw.contains(secret), "{raw}");
+        }
+        // Existing explicitly-confirmed diagnostic path still delivers the raw string.
+        let (_, result, raw) = fx.post("/api/devices/batch/config/read", json!({
+            "device_ids":[id],"reveal":true,"confirm":true
+        })).await;
+        assert_eq!(result["configs"][0]["ok"], true, "{raw}");
+        assert_eq!(result["configs"][0]["redacted"], false);
+        assert_eq!(result["configs"][0]["config"], cfg);
+    }
+    let cfg = concat!(
+        r#"{"wps":"SYNTHETIC_WIFI_SECRET","uip":"192.168.1.1","WDF_SIGN_KEY1":"SYNTHETIC_SIGNATURE_SECRET"}"#,
+        "\n~~--==~~--==\nwps=SYNTHETIC_TEMPLATE_WIFI WDF_SIGN_KEY1=SYNTHETIC_TEMPLATE_SIGN"
+    );
+    *fake.state.config.lock().unwrap() = cfg.into();
+    let (_, result, raw) = fx.post("/api/devices/batch/config/read", json!({"device_ids":[id]})).await;
+    assert_eq!(result["configs"][0]["ok"], true, "{raw}");
+    for secret in ["SYNTHETIC_WIFI_SECRET","SYNTHETIC_SIGNATURE_SECRET","SYNTHETIC_TEMPLATE_WIFI","SYNTHETIC_TEMPLATE_SIGN"] {
+        assert!(!raw.contains(secret), "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn forward_readback_requires_exact_field_method_and_clear_not_wrong_scalar() {
+    let mut fx = fixture().await;
+    let base = json!({"wps":"fixture","uip":"192.168.1.1","method":8,
+        "forwardUrl":"https://example.com/old","notifyUrl":"https://example.com/keep"});
+    let fake = spawn_fake(&base.to_string()).await;
+    let id = fx.add_device(&fake);
+    let target = "https://example.com/new";
+    let payload = json!({"device_ids":[id], "expected_instances":{
+        (id.to_string()):fx.state.db.get_device(id).unwrap().unwrap().instance_id
+    },"confirm":true,"forwardUrl":target,"notifyUrl":""});
+    let wrong = [
+        json!({"wps":"fixture","uip":"192.168.1.1","method":8,
+            "forwardUrl":"https://example.com/old","notifyUrl":target}),
+        json!({"wps":"fixture","uip":"192.168.1.1","method":8,
+            "forwardUrl":target,"notifyUrl":""}),
+        json!({"wps":"fixture","uip":"192.168.1.1","method":99,
+            "forwardUrl":target,"notifyUrl":"https://example.com/keep"}),
+        json!({"wps":"fixture","uip":"192.168.1.1","method":99,
+            "forwardUrl":target}),
+        json!({"wps":"fixture","uip":"192.168.1.1","method":99,
+            "forwardUrl":target,"notifyUrl":null}),
+    ];
+    for after in wrong {
+        *fake.state.config.lock().unwrap()=base.to_string();
+        *fake.state.forward_persist_override.lock().unwrap()=Some(after.to_string());
+        *fake.state.forward_response.lock().unwrap()=Some("{}".into());
+        let (status, v, raw)=fx.post("/api/devices/batch/forward",payload.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(v["results"][0]["status"], "unconfirmed", "{raw}");
+        assert_eq!(v["success_count"], 0, "{raw}");
+        assert!(v["results"][0].get("verified").is_none(), "{raw}");
+    }
+    // Even a positive acknowledgement cannot override a complete conflicting readback.
+    *fake.state.config.lock().unwrap()=base.to_string();
+    *fake.state.forward_persist_override.lock().unwrap()=Some(base.to_string());
+    *fake.state.forward_response.lock().unwrap()=Some(r#"{"success":true}"#.into());
+    let (_,v,raw)=fx.post("/api/devices/batch/forward",payload.clone()).await;
+    assert_eq!(v["results"][0]["status"],"unconfirmed","{raw}");
+    // Correct method and exact fields (including clearing notifyUrl) succeed.
+    let correct=json!({"wps":"fixture","uip":"192.168.1.1","method":99,
+        "forwardUrl":target,"notifyUrl":""});
+    *fake.state.config.lock().unwrap()=base.to_string();
+    *fake.state.forward_persist_override.lock().unwrap()=Some(correct.to_string());
+    *fake.state.forward_response.lock().unwrap()=Some("{}".into());
+    let (_,v,raw)=fx.post("/api/devices/batch/forward",payload.clone()).await;
+    assert_eq!(v["results"][0]["verified"],"readback","{raw}");
+    // A correct preexisting baseline alone does not prove an ambiguous response wrote it.
+    *fake.state.forward_response.lock().unwrap()=Some("{}".into());
+    let (_,v,raw)=fx.post("/api/devices/batch/forward",payload).await;
+    assert_eq!(v["results"][0]["status"],"unconfirmed","{raw}");
+}
+
+#[tokio::test]
+async fn ambiguous_config_backup_compare_and_restore_fail_closed() {
+    use sha2::{Digest,Sha256};
+    let valid=r#"{"wps":"fixture","uip":"192.168.1.1","name":"original"}"#;
+    let invalid=r#"{"wps":"fixture","uip":"192.168.1.1","name":"other","name":"original"}"#;
+    let mut fx = fixture().await;
+    let fake = spawn_fake(invalid).await;
+    let id = fx.add_device(&fake);
+    let instance=fx.state.db.get_device(id).unwrap().unwrap().instance_id;
+    let selection=json!({"device_id":id,"expected_instance_id":instance});
+    let (s,_,raw)=fx.post("/api/config/backups/create",selection.clone()).await;
+    assert_eq!(s,StatusCode::CONFLICT,"{raw}");
+    *fake.state.config.lock().unwrap()=valid.into();
+    let (s,created,raw)=fx.post("/api/config/backups/create",selection.clone()).await;
+    assert_eq!(s,StatusCode::OK,"{raw}");
+    let sid=created["snapshot_id"].as_i64().unwrap();
+    // Simulate old version's correctly hashed but ambiguous snapshot.
+    let hash=format!("{:x}",Sha256::digest(invalid.as_bytes()));
+    fx.state.db.lock_conn().execute("UPDATE config_snapshots SET original_config=?1,original_hash=?2 WHERE id=?3",
+        rusqlite::params![invalid,hash,sid]).unwrap();
+    let (_,listed,raw)=fx.post("/api/config/backups/list",selection.clone()).await;
+    assert_eq!(listed["items"][0]["restorable"], false, "{raw}");
+    let args=json!({"device_id":id,"snapshot_id":sid,"expected_instance_id":instance,"confirm":true});
+    for action in ["compare","restore"] {
+        let (s,_,raw)=fx.post(&format!("/api/config/backups/{action}"),args.clone()).await;
+        assert_eq!(s,StatusCode::CONFLICT,"{raw}");
+    }
+    assert_eq!(*fake.state.write_count.lock().unwrap(),0);
+    assert_eq!(fake.config(),valid);
+}
+
+#[tokio::test]
+async fn duplicate_readback_never_verified_or_blindly_rolled_back() {
+    let original=r#"{"wps":"fixture","uip":"192.168.1.1","name":"original"}"#;
+    let invalid=r#"{"wps":"fixture","uip":"192.168.1.1","name":"unintended","name":"target"}"#;
+    let mut fx=fixture().await;
+    let fake=spawn_fake(original).await;
+    let id=fx.add_device(&fake);
+    let mut body=json!({"device_ids":[id],"pattern":"original","replacement":"target","flags":""});
+    let (_,preview,raw)=fx.post("/api/devices/batch/config/preview",body.clone()).await;
+    assert_eq!(preview["previews"][0]["ok"],true,"{raw}");
+    body["preview_id"]=preview["preview_id"].clone();
+    // The device persisted an ambiguous config, not the requested one.
+    *fake.state.next_write_config.lock().unwrap()=Some(invalid.into());
+    let (s,result,raw)=fx.post("/api/devices/batch/config/write",body).await;
+    assert_eq!(s,StatusCode::OK,"{raw}");
+    assert_eq!(result["results"][0]["ok"],false,"{raw}");
+    assert_eq!(result["results"][0]["rollback"],"conflict","{raw}");
+    assert_eq!(*fake.state.write_count.lock().unwrap(),1,"do not blindly overwrite ambiguous config");
+    assert_eq!(fake.config(),invalid);
+}
+
+
+#[tokio::test]
+async fn forward_reply_from_different_physical_device_is_post_dispatch_unknown() {
+    let mut fx=fixture().await;
+    let fake=spawn_fake(SAMPLE_CONFIG).await;
+    let id=fx.add_device(&fake);
+    let instance=fx.state.db.get_device(id).unwrap().unwrap().instance_id;
+    // This mock only supports the legacy Digest config interface. The
+    // authenticated write response is the first physical identity evidence.
+    *fake.state.forward_response.lock().unwrap()=Some(r#"{"success":true,"devId":"different-hardware"}"#.into());
+    let (_,v,raw)=fx.post("/api/devices/batch/forward",json!({
+        "device_ids":[id],"expected_instances":{(id.to_string()):instance},
+        "confirm":true,"forwardUrl":"https://example.com/new","notifyUrl":""
+    })).await;
+    assert_eq!(v["results"][0]["status"],"unconfirmed","{raw}");
+    assert_eq!(v["success_count"],0,"{raw}");
+    assert!(fake.forward_form().iter().any(|(key,_)|key=="method"));
+    assert_eq!(fx.state.db.get_device(id).unwrap().unwrap().last_seen_source,"identity_conflict");
+}
+
+#[tokio::test]
+async fn config_write_reply_from_different_device_never_blindly_rolls_back() {
+    let mut fx=fixture().await;
+    let fake=spawn_fake(SAMPLE_CONFIG).await;
+    let id=fx.add_device(&fake);
+    let mut payload=json!({"device_ids":[id],"pattern":"dev1","replacement":"node1","flags":""});
+    let (_,preview,raw)=fx.post("/api/devices/batch/config/preview",payload.clone()).await;
+    assert_eq!(preview["previews"][0]["ok"],true,"{raw}");
+    payload["preview_id"]=preview["preview_id"].clone();
+    *fake.state.next_write_response.lock().unwrap()=Some(r#"{"success":true,"data":{"devId":"different-hardware"}}"#.into());
+    let (_,v,raw)=fx.post("/api/devices/batch/config/write",payload).await;
+    let row=&v["results"][0];
+    assert_eq!(row["ok"],false,"{raw}");
+    assert_eq!(row["changed"],true,"post-dispatch outcome is not known untouched: {raw}");
+    assert_eq!(row["rollback"],"conflict","{raw}");
+    assert_eq!(*fake.state.write_count.lock().unwrap(),1);
 }

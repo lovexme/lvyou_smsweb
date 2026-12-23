@@ -70,6 +70,8 @@ pub struct RecordedRequest {
 
 #[derive(Clone)]
 pub struct MockHandle {
+    /// Hardware-reported identity, independently mutable to simulate DHCP replacement.
+    pub reported_dev_id: Arc<Mutex<Option<String>>>,
     pub requests: Arc<Mutex<Vec<RecordedRequest>>>,
     /// 注入下一次指定 cmd 的业务失败（code=200）；"*" 匹配任意 cmd。消费后清空。
     pub fail_next_cmd: Arc<Mutex<Option<String>>>,
@@ -128,6 +130,7 @@ pub struct MockHandle {
 impl Default for MockHandle {
     fn default() -> Self {
         Self {
+            reported_dev_id: Arc::new(Mutex::new(Some("mockdev00001".into()))),
             requests: Arc::new(Mutex::new(Vec::new())),
             fail_next_cmd: Arc::new(Mutex::new(None)),
             current_token: Arc::new(Mutex::new("mock-token".into())),
@@ -156,6 +159,9 @@ impl Default for MockHandle {
     }
 }
 impl MockHandle {
+    pub fn set_reported_dev_id(&self, id: Option<&str>) {
+        *self.reported_dev_id.lock().unwrap() = id.map(str::to_owned);
+    }
     pub fn rotate_token(&self, new_token: &str) {
         *self.current_token.lock().unwrap() = new_token.to_string();
     }
@@ -202,7 +208,7 @@ impl MockHandle {
             json!({
                 "type": device_type, "subType": sub_type, "code": code,
                 "val": "", "note": format!("mock injected {cmd} type={device_type} code={code}"),
-                "devId": "mockdev00001", "netCh": 0, "msgTs": now_ts()
+                "devId": self.reported_dev_id.lock().unwrap().clone(), "netCh": 0, "msgTs": now_ts()
             }),
         );
     }
@@ -638,7 +644,7 @@ async fn mgr_post(
                 v
             };
             let mut data = json!({
-                    "DEV_ID": "mockdev00001", "DEV_VER": cur_ver,
+                    "DEV_ID": st.handle.reported_dev_id.lock().unwrap().clone(), "DEV_VER": cur_ver,
                     "SIM1_PHNUM": sim1, "SIM2_PHNUM": sim2,
                     "SIM1_OP": "mock-op", "SIM2_OP": "mock-op",
                     "SIM1_STA": sta1, "SIM2_STA": sta2,
@@ -1080,6 +1086,12 @@ async fn ctrl_get(State(st): State<MockState>, uri: axum::http::Uri) -> Response
         // mock 假设：未知 cmd 返回 101 参数错误
         _ => param_err(0, "", "unknown cmd"),
     };
+    if let Some(obj) = resp.as_object_mut() {
+        match st.handle.reported_dev_id.lock().unwrap().as_ref() {
+            Some(id) => { obj.insert("devId".into(), json!(id)); }
+            None => { obj.remove("devId"); }
+        }
+    }
     if let Some(tid) = q.get("tid") {
         resp["tid"] = json!(tid);
     }

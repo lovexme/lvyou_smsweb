@@ -5,6 +5,7 @@
 // 调用方必须查 ok 字段、不得假成功。
 import { api } from './client'
 import { withConfirm } from '../utils/v521'
+import { validatePage, isId } from '../utils/responseContracts'
 
 // 阶段2：全部批量端点上限统一 64 台（删除/WiFi/SIM/转发/配置/OTA/重启）。
 export const BATCH_MAX = 64
@@ -50,8 +51,8 @@ export async function loginApi(password) {
   return response.data || {}
 }
 
-export function logoutApi() {
-  return api.post('/api/logout', undefined, T_NORMAL)
+export function logoutApi(generation) {
+  return api.post('/api/logout', undefined, generation ? { ...T_NORMAL, headers: { 'X-Session-Generation': generation } } : T_NORMAL)
 }
 
 export function meApi() {
@@ -98,10 +99,10 @@ function _pageParams({ page = 1, pageSize = 100, q = '', group = '', keyword = '
 export async function fetchDevicesPage(options = {}) {
   const params = _pageParams(options)
   const resp = await api.get('/api/devices', { params, ...T_NORMAL })
-  const data = resp.data || {}
+  const data = validatePage(resp.data, r => isId(r.id))
   return {
-    items: data.items || [],
-    total: data.total || 0,
+    items: data.items,
+    total: data.total,
     onlineCount: data.online_count || 0,
     offlineCount: data.offline_count || 0,
     page: data.page || params.page,
@@ -113,10 +114,10 @@ export async function fetchDevicesPage(options = {}) {
 export async function fetchNumbersPage(options = {}) {
   const params = _pageParams(options)
   const resp = await api.get('/api/numbers', { params, ...T_NORMAL })
-  const data = resp.data || {}
+  const data = validatePage(resp.data)
   return {
-    items: data.items || [],
-    total: data.total || 0,
+    items: data.items,
+    total: data.total,
     page: data.page || params.page,
     pageSize: data.page_size || params.page_size,
     pages: data.pages || 0
@@ -129,8 +130,8 @@ export async function fetchDeviceGroups() {
   return (resp.data && resp.data.items) || []
 }
 
-export function fetchDeviceDetail(deviceId) {
-  return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/detail', T_COMM)
+export function fetchDeviceDetail(deviceId, expectedInstanceId) {
+  return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/detail', { ...T_COMM, params: { expected_instance_id: expectedInstanceId } })
 }
 
 export function setDeviceAlias(deviceId, alias, expectedInstanceId) {
@@ -334,8 +335,8 @@ export function resolveOtaPending(payload) {
 // ---------- Top5：WiFi 回读/删除、重启、stat/card/ping、http-log ----------
 
 // 已存 WiFi 列表（无密码明文）：{ok, deviceId, wifilist}
-export function fetchWifiStore(deviceId) {
-  return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/wifi/store', T_COMM)
+export function fetchWifiStore(deviceId, expectedInstanceId) {
+  return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/wifi/store', { ...T_COMM, params: { expected_instance_id: expectedInstanceId } })
 }
 
 // 调用方必须先强确认（删当前热点会失联）；此处带 confirm:true。
@@ -382,37 +383,37 @@ export function batchRestartSlot(deviceIds, slot, expectedInstances) {
 }
 
 // 单台排障入口，禁止对列表逐台轮询 stat。
-export function fetchDeviceStat(deviceId) {
-  return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/stat', T_COMM)
+export function fetchDeviceStat(deviceId, expectedInstanceId) {
+  return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/stat', { ...T_COMM, params: { expected_instance_id: expectedInstanceId } })
 }
 
 // ICCID/IMSI 后端已脱敏，原样展示。
-export function fetchDeviceCard(deviceId, slot = 1) {
+export function fetchDeviceCard(deviceId, slot = 1, expectedInstanceId) {
   return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/card', {
-    params: { slot },
+    params: { slot, expected_instance_id: expectedInstanceId },
     ...T_COMM
   })
 }
 
 // 成功 touch lastSeen 并返回派生 status；失败真实状态码且不翻绿。
-export function pingDevice(deviceId) {
-  return api.post('/api/devices/' + encodeURIComponent(deviceId) + '/ping', undefined, T_COMM)
+export function pingDevice(deviceId, expectedInstanceId) {
+  return api.post('/api/devices/' + encodeURIComponent(deviceId) + '/ping', expectedInstanceId ? { expected_instance_id: expectedInstanceId } : undefined, T_COMM)
 }
 
 // HTTP 日志只读三件套（脱敏+审计；无清空入口）。
-export function fetchHttpLogSwitch(deviceId) {
-  return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/http-log/switch', T_COMM)
+export function fetchHttpLogSwitch(deviceId, expectedInstanceId) {
+  return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/http-log/switch', { ...T_COMM, params: { expected_instance_id: expectedInstanceId } })
 }
 
-export function fetchHttpLogCount(deviceId) {
-  return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/http-log/count', T_COMM)
+export function fetchHttpLogCount(deviceId, expectedInstanceId) {
+  return api.get('/api/devices/' + encodeURIComponent(deviceId) + '/http-log/count', { ...T_COMM, params: { expected_instance_id: expectedInstanceId } })
 }
 
 // kind: 'ok' | 'err'（缺省 err）；index 0..99999。
-export function fetchHttpLogEntry(deviceId, index, kind = 'err') {
+export function fetchHttpLogEntry(deviceId, index, kind = 'err', expectedInstanceId) {
   return api.get(
     '/api/devices/' + encodeURIComponent(deviceId) + '/http-log/' + encodeURIComponent(index),
-    { params: { kind }, ...T_COMM }
+    { params: { kind, expected_instance_id: expectedInstanceId }, ...T_COMM }
   )
 }
 

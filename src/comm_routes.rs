@@ -90,6 +90,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use sha2::Digest as _;
 use std::collections::HashSet;
@@ -318,6 +319,9 @@ fn ensure_tables(state: &AppState) -> Result<(), String> {
         "CREATE TABLE IF NOT EXISTS comm_sms_requests (
              request_key TEXT PRIMARY KEY,
              fingerprint TEXT NOT NULL,
+             dedupe_fingerprint TEXT NOT NULL DEFAULT '',
+             sender_scope TEXT NOT NULL DEFAULT '',
+             claim_generation TEXT NOT NULL DEFAULT '',
              device_id INTEGER NOT NULL,
              status TEXT NOT NULL DEFAULT 'pending',
              http_status INTEGER NOT NULL DEFAULT 0,
@@ -345,6 +349,20 @@ fn ensure_tables(state: &AppState) -> Result<(), String> {
              ON comm_sms_requests(fingerprint, status);",
     )
     .map_err(|e| e.to_string())?;
+    // Separate request-id binding from cross-client duplicate detection.
+    // Historical rows have no separate scope: do not infer old sender numbers.
+    for column in ["dedupe_fingerprint", "sender_scope", "claim_generation"] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('comm_sms_requests') WHERE name=?1)",
+            [column], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !exists {
+            conn.execute(&format!("ALTER TABLE comm_sms_requests ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"), [])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_comm_sms_dedupe ON comm_sms_requests(dedupe_fingerprint,status)")
+        .map_err(|e| e.to_string())?;
     // v5.1.1（01）：存量 comm_wifi_previews 补 identities_json 列（幂等）。
     // 旧预览该列为空，执行时按身份缺失整批拒绝、要求重新预览（fail-closed）。
     let has_col: bool = {
@@ -384,6 +402,14 @@ fn ensure_tables(state: &AppState) -> Result<(), String> {
     };
     if !has_binding {
         conn.execute("ALTER TABLE sms_sent ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''", [])
+            .map_err(|e|e.to_string())?;
+    }
+    let has_scope: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sms_sent') WHERE name='sender_scope')",
+        [], |r|r.get(0),
+    ).map_err(|e|e.to_string())?;
+    if !has_scope {
+        conn.execute("ALTER TABLE sms_sent ADD COLUMN sender_scope TEXT NOT NULL DEFAULT ''", [])
             .map_err(|e|e.to_string())?;
     }
     Ok(())
@@ -660,6 +686,8 @@ async fn get_html_data_index(
 ) -> Result<Value, CtrlError> {
     let keys_json = keys
         .iter()
+        .copied()
+        .chain((!keys.contains(&"DEV_ID")).then_some("DEV_ID"))
         .map(|k| format!("\"{k}\""))
         .collect::<Vec<_>>()
         .join(", ");
@@ -693,6 +721,8 @@ async fn get_html_data_index(
             "getHtmlData_index 应答缺 success/data".into(),
         ));
     }
+    crate::devices::verify_reported_identity(state,dev,&[&v,&data])
+        .map_err(|e|CtrlError::Blocked(e.detail))?;
     Ok(data)
 }
 
@@ -810,6 +840,18 @@ fn batch_response(results: Vec<Value>) -> Response {
 struct SmsClaim {
     key: String,
     fingerprint: String,
+    raw_fingerprint: String,
+    legacy_fingerprint: String,
+    sender_scope: String,
+    legacy_candidates: String,
+    bound: bool,
+    expected_instance: Option<String>,
+    actual_instance: String,
+    slot: i64,
+    phone: String,
+    content: String,
+    confirm_resend: bool,
+    generation: String,
     auto: bool,
 }
 
@@ -821,6 +863,8 @@ enum ClaimOutcome {
     },
     Replay(u16, Value),
     InFlight,
+    RecentDuplicate,
+    UnresolvedEarlier,
     Conflict,
 }
 
@@ -836,6 +880,32 @@ fn ledger_status(status: &str, created: Option<i64>, cutoff: i64) -> &str {
         "dispatched" => "unknown",
         other => other,
     }
+}
+
+// Historical rows saved the request's original registration instance but
+// not its sender number. A matching payload is replay-only: never infer
+// that a later SIM is the original sender, and never dispatch it again.
+fn replay_binding(claim: &SmsClaim, recorded: &str, instance: &str) -> Option<bool> {
+    if !claim.bound && (recorded == claim.fingerprint || recorded.is_empty()) {
+        return Some(false);
+    }
+    if claim.bound && claim.expected_instance.as_deref().is_some_and(|id| id != instance) {
+        return None;
+    }
+    if recorded == claim.fingerprint || recorded == claim.raw_fingerprint {
+        return Some(false);
+    }
+    if claim.bound && (recorded.is_empty() || recorded == claim.legacy_fingerprint)
+        && !instance.is_empty() {
+        return Some(true);
+    }
+    None
+}
+
+fn sms_sender_scope(dev: &DeviceRecord, slot: i64) -> String {
+    if dev.instance_id.is_empty() { return String::new(); }
+    let number = if slot == 1 { &dev.sim1number } else { &dev.sim2number };
+    sha256_hex(&json!([dev.instance_id, slot, number.trim()]).to_string())
 }
 
 fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<ClaimOutcome, String> {
@@ -924,19 +994,24 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
     };
 
     let mut recovered_from_unknown = false;
+    let mut historical_binding = false;
     if let Some((_, fingerprint, status, http_status, response_json, created_ts)) = fetch(
         &format!("SELECT {COLS} FROM comm_sms_requests WHERE request_key=?1"),
         &claim.key,
     )? {
-        if fingerprint != claim.fingerprint {
-            // 同号异内容：明确冲突（前端固定请求号后此为误用信号）
-            return Ok(ClaimOutcome::Conflict);
+        let exact = fingerprint == claim.fingerprint || fingerprint == claim.raw_fingerprint;
+        if !exact {
+            if claim.bound && fingerprint == claim.legacy_fingerprint {
+                historical_binding = true;
+            } else {
+                return Ok(ClaimOutcome::Conflict);
+            }
         }
         if status == "pending" {
             // 租约内在途：去重拒绝，不重复下发
             return Ok(ClaimOutcome::InFlight);
         }
-        if status == "unknown" {
+        if status == "unknown" && !historical_binding {
             // 删除过期占位，继续核对持久台账，仅无记录时重新占位（仍在锁内，
             // 并发恢复只有一个能占位）；新下发与原请求的关系在
             // 响应 recovered_from_unknown 中明示。
@@ -950,7 +1025,7 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
         // 已处理（done）：带请求号恒回放首次结果；无请求号仅 5s
         // 窗口内回放，窗口外视为合法同文重发，删旧占位后重新
         // 占位（仍在锁内，无竞态）。unknown 不进回放，走恢复占位。
-        if status == "done" {
+        if status == "done" && !historical_binding {
             if !claim.auto || now - created_ts < SMS_AUTO_DEDUP_WINDOW_SECS {
                 return Ok(replay(http_status, &response_json));
             }
@@ -966,7 +1041,7 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
     // 仍在 claim 的 DB 锁内；查询失败不能当作「没有历史记录」。
     if let Some(key) = claim.key.strip_prefix("cid:") {
         let row = conn.query_row(
-            "SELECT device_id,slot,phone,content,status,created_ts,request_fingerprint FROM sms_sent WHERE request_key=?1",
+            "SELECT device_id,slot,phone,content,status,created_ts,request_fingerprint,COALESCE(instance_id,'') FROM sms_sent WHERE request_key=?1",
             [key],
             |r| {
                 Ok((
@@ -977,22 +1052,26 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<i64>>(5)?,
                     r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             },
         );
         match row {
-            Ok((id, slot, phone, content, status, created, binding)) => {
-                let recorded = if binding.is_empty() { sha256_hex(&format!("{id}|{slot}|{phone}|{content}")) } else { binding };
-                if recorded != claim.fingerprint {
+            Ok((id, slot, phone, content, status, created, binding, instance)) => {
+                if sha256_hex(&format!("{id}|{slot}|{phone}|{content}")) != claim.legacy_fingerprint {
                     return Ok(ClaimOutcome::Conflict);
                 }
+                let Some(unverified) = replay_binding(claim, &binding, &instance) else {
+                    return Ok(ClaimOutcome::Conflict);
+                };
                 let status = ledger_status(&status, created, now.saturating_sub(lease));
                 return Ok(ClaimOutcome::Replay(
                     200,
                     json!({
                         "ok":matches!(status,"accepted"|"sent"|"delivered"),
                         "deviceId":id,"slot":slot,"status":status,"request_key":key,
-                        "deduplicated":true,"recovered_from_unknown":false,"finalize_failed":false
+                        "deduplicated":true,"recovered_from_unknown":false,"finalize_failed":false,
+                        "sender_binding_unverified": unverified
                     }),
                 ));
             }
@@ -1001,12 +1080,17 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
         }
     }
 
+    if historical_binding { return Ok(ClaimOutcome::Conflict); }
+
+    // All new request shapes use identical content+current registration/SIM
+    // scope. For historical rows accept only familiar hash variants, or a
+    // matching original ledger payload/instance where that proof is present.
+    const SAME_SENDER: &str = "(       (dedupe_fingerprint=?1 AND (sender_scope=?3 OR sender_scope='')) OR        (dedupe_fingerprint='' AND fingerprint IN (SELECT value FROM json_each(?4)))    )";
     // 同指纹其他记录：处理中 -> 拒绝并发重复下发（覆盖重试换新请求号、
     // 以及无请求号重试撞上带请求号的在途发送）。
     let pending_other: Option<String> = match conn.query_row(
-        "SELECT request_key FROM comm_sms_requests \
-         WHERE fingerprint=?1 AND status='pending' AND request_key<>?2 LIMIT 1",
-        rusqlite::params![claim.fingerprint, claim.key],
+        &format!("SELECT request_key FROM comm_sms_requests WHERE {SAME_SENDER} AND status='pending' AND request_key<>?2 LIMIT 1"),
+        rusqlite::params![claim.legacy_fingerprint, claim.key, claim.sender_scope, claim.legacy_candidates],
         |r| r.get::<_, String>(0),
     ) {
         Ok(k) => Some(k),
@@ -1016,25 +1100,57 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
     if pending_other.is_some() {
         return Ok(ClaimOutcome::InFlight);
     }
+    // A different request key (or the old automatic 5s cache expiring)
+    // is not proof that a dispatched SMS can be sent again. Read the
+    // persistent ledger, including historical rows without sender_scope.
+    let previous: Option<(String,Option<i64>)> = conn.query_row(
+        "SELECT status,created_ts FROM sms_sent WHERE device_id=?1 AND slot=?2 AND phone=?3 AND content=?4
+         AND (sender_scope=?5 OR (sender_scope='' AND (COALESCE(instance_id,'')=?6 OR COALESCE(instance_id,'')='')))
+         AND status IN ('dispatched','unknown')
+         ORDER BY CASE WHEN status='dispatched' AND created_ts>=?7 THEN 0 ELSE 1 END,id DESC LIMIT 1",
+        rusqlite::params![device_id,claim.slot,claim.phone,claim.content,claim.sender_scope,claim.actual_instance,now.saturating_sub(lease)],
+        |r|Ok((r.get(0)?,r.get(1)?)),
+    ).optional().map_err(|e|e.to_string())?;
+    if let Some((status,created))=previous {
+        if ledger_status(&status,created,now.saturating_sub(lease))=="pending" {
+            return Ok(ClaimOutcome::InFlight);
+        }
+        if !claim.confirm_resend { return Ok(ClaimOutcome::UnresolvedEarlier); }
+    }
+    let uncertain_cache: bool=conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM comm_sms_requests WHERE {SAME_SENDER} AND status='unknown' AND request_key<>?2)"),
+        rusqlite::params![claim.legacy_fingerprint,claim.key,claim.sender_scope,claim.legacy_candidates],
+        |r|r.get(0),
+    ).map_err(|e|e.to_string())?;
+    // A lost finalization can leave an uncertain cache while a later receipt
+    // settles the original ledger. Do not silently treat a *new* request as
+    // proof of intentional resend. Query the old request or explicitly
+    // confirm a fresh ID; normal completed cache behavior below is unchanged.
+    if (uncertain_cache || recovered_from_unknown) && !claim.confirm_resend {
+        let prior_dispatch: bool=conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sms_sent WHERE device_id=?1 AND slot=?2 AND phone=?3 AND content=?4
+             AND (sender_scope=?5 OR (sender_scope='' AND (COALESCE(instance_id,'')=?6 OR COALESCE(instance_id,'')=''))))",
+            rusqlite::params![device_id,claim.slot,claim.phone,claim.content,claim.sender_scope,claim.actual_instance],
+            |r|r.get(0),
+        ).map_err(|e|e.to_string())?;
+        if prior_dispatch { return Ok(ClaimOutcome::UnresolvedEarlier); }
+    }
     // 同指纹其他 unknown（原请求换号恢复场景）：本次占位即恢复
     // 重发，清除 unknown 痕迹行并标记（审计/响应留痕，不再僵死）。
     let unknown_other = conn
         .execute(
-            "DELETE FROM comm_sms_requests \
-             WHERE fingerprint=?1 AND status='unknown' AND request_key<>?2",
-            rusqlite::params![claim.fingerprint, claim.key],
+            &format!("DELETE FROM comm_sms_requests WHERE {SAME_SENDER} AND status='unknown' AND request_key<>?2"),
+            rusqlite::params![claim.legacy_fingerprint, claim.key, claim.sender_scope, claim.legacy_candidates],
         )
         .map_err(|e| e.to_string())?;
     if unknown_other > 0 {
         recovered_from_unknown = true;
     }
     // 无请求号：同指纹已处理记录在 5s 窗口内回放（先查已处理，再判窗口）。
-    if claim.auto {
+    {
         let done_other: Option<(i64, String, i64)> = match conn.query_row(
-            "SELECT http_status,response_json,created_ts FROM comm_sms_requests \
-             WHERE fingerprint=?1 AND status='done' AND request_key<>?2 \
-             ORDER BY created_ts DESC LIMIT 1",
-            rusqlite::params![claim.fingerprint, claim.key],
+            &format!("SELECT http_status,response_json,created_ts FROM comm_sms_requests WHERE {SAME_SENDER} AND status='done' AND request_key<>?2 AND (?5 OR (NOT ?6 AND request_key LIKE 'auto:%')) ORDER BY created_ts DESC LIMIT 1"),
+            rusqlite::params![claim.legacy_fingerprint, claim.key, claim.sender_scope, claim.legacy_candidates, claim.auto, claim.confirm_resend],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -1049,15 +1165,42 @@ fn sms_claim(state: &AppState, claim: &SmsClaim, device_id: i64) -> Result<Claim
         };
         if let Some((http_status, response_json, created_ts)) = done_other {
             if now - created_ts < SMS_AUTO_DEDUP_WINDOW_SECS {
-                return Ok(replay(http_status, &response_json));
+                // Explicit IDs remain intentional independent sends, except
+                // an immediate collision with a no-ID submission. Do not
+                // invent a persistent ledger alias for a different request.
+                if claim.auto { return Ok(replay(http_status, &response_json)); }
+                return Ok(ClaimOutcome::RecentDuplicate);
             }
         }
     }
 
+    // When an old 5.8 bound request used a noncanonical whitespace hash
+    // or the cache disappeared, the original ledger still supplies a safe
+    // no-ID replay in the short automatic duplicate window. Never infer
+    // sender-number verification from a historical missing sender_scope.
+    if claim.auto {
+        let recent: Option<(String,String,Option<i64>,String)> = conn.query_row(
+            "SELECT request_key,status,created_ts,sender_scope FROM sms_sent
+             WHERE device_id=?1 AND slot=?2 AND phone=?3 AND content=?4 AND created_ts>?7
+             AND (sender_scope=?5 OR (sender_scope='' AND COALESCE(instance_id,'')=?6))
+             ORDER BY id DESC LIMIT 1",
+            rusqlite::params![device_id,claim.slot,claim.phone,claim.content,claim.sender_scope,claim.actual_instance,now-SMS_AUTO_DEDUP_WINDOW_SECS],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        ).optional().map_err(|e|e.to_string())?;
+        if let Some((key,status,created,scope))=recent {
+            let status=ledger_status(&status,created,now.saturating_sub(lease));
+            return Ok(ClaimOutcome::Replay(200,json!({
+                "ok": matches!(status,"accepted"|"sent"|"delivered"),"status":status,
+                "deviceId":device_id,"slot":claim.slot,"request_key":key,"deduplicated":true,
+                "sender_binding_unverified":scope.is_empty(),"recovered_from_unknown":false,"finalize_failed":false
+            })));
+        }
+    }
+
     match conn.execute(
-        "INSERT INTO comm_sms_requests(request_key,fingerprint,device_id,status,created_ts,updated_ts)
-         VALUES(?1,?2,?3,'pending',?4,?4)",
-        rusqlite::params![claim.key, claim.fingerprint, device_id, now],
+        "INSERT INTO comm_sms_requests(request_key,fingerprint,device_id,status,created_ts,updated_ts,dedupe_fingerprint,sender_scope,claim_generation)
+         VALUES(?1,?2,?3,'pending',?4,?4,?5,?6,?7)",
+        rusqlite::params![claim.key, claim.fingerprint, device_id, now, claim.legacy_fingerprint, claim.sender_scope, claim.generation],
     ) {
         Ok(_) => Ok(ClaimOutcome::Claimed {
             recovered_from_unknown,
@@ -1076,12 +1219,13 @@ fn sms_finalize(state: &AppState, claim: &SmsClaim, http_status: u16, body: &Val
     match db_exec(
         state,
         "UPDATE comm_sms_requests SET status='done',http_status=?2,response_json=?3,updated_ts=?4
-         WHERE request_key=?1 AND status='pending'",
+         WHERE request_key=?1 AND status='pending' AND claim_generation=?5",
         &[
             &claim.key,
             &(http_status as i64),
             &body.to_string(),
             &now_ts(),
+            &claim.generation,
         ],
     ) {
         Ok(1) => true,
@@ -1104,8 +1248,8 @@ fn sms_release(state: &AppState, claim: &SmsClaim) {
     // 释放失败不忽略：pending 留待租约过期转 unknown，stderr 留痕。
     if let Err(e) = db_exec(
         state,
-        "DELETE FROM comm_sms_requests WHERE request_key=?1 AND status='pending'",
-        &[&claim.key],
+        "DELETE FROM comm_sms_requests WHERE request_key=?1 AND status='pending' AND claim_generation=?2",
+        &[&claim.key,&claim.generation],
     ) {
         eprintln!("短信占位释放失败（pending 待租约过期回收）: {e}");
     }
@@ -1140,13 +1284,20 @@ fn sms_sent_insert_dispatched(
     slot: i64,
     phone: &str,
     content: &str,
-    fingerprint: &str,
+    claim: &SmsClaim,
 ) -> bool {
-    matches!(db_exec(
-        state,
-        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts,instance_id,dev_id_text,request_fingerprint)
-         VALUES(?1,?2,?3,?4,?5,'dispatched','已下发设备，等待受理确认',?6,?6,?7,?8,?9)",
-        &[&request_key,&dev.id,&slot,&phone,&content,&now_ts(),&dev.instance_id,&dev.dev_id,&fingerprint],
+    // Hold the same DB lock used for claim/sweep: after waiting for the device
+    // and performing identity preflight, an expired/replaced claimant cannot
+    // create its ledger row or dispatch. Once inserted, the durable ledger
+    // protects against any later claim even if the cache lease expires.
+    let conn=state.db.lock_conn();
+    let cutoff=now_ts().saturating_sub(sms_pending_lease_secs(state));
+    matches!(conn.execute(
+        "INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status,detail,created_ts,updated_ts,instance_id,dev_id_text,request_fingerprint,sender_scope)
+         SELECT ?1,?2,?3,?4,?5,'dispatched','已下发设备，等待受理确认',?6,?6,?7,?8,?9,?10
+         WHERE EXISTS(SELECT 1 FROM comm_sms_requests WHERE request_key=?11 AND claim_generation=?12 AND status='pending' AND created_ts>=?13)",
+        rusqlite::params![request_key,dev.id,slot,phone,content,now_ts(),dev.instance_id,dev.dev_id,
+            claim.fingerprint,claim.sender_scope,claim.key,claim.generation,cutoff],
     ), Ok(1))
 }
 
@@ -1298,24 +1449,52 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
         Some(_) => return Err(ApiError::bad_request("client_request_id 不合法")),
     };
     ensure_tables(&state).map_err(|_| ApiError::internal("服务器内部错误"))?;
-    // 指纹只存哈希，不落号码/内容原文
-    let fingerprint = if body.get("expected_instance_id").is_some() || body.get("expected_number").is_some() {
+    // A request identifier validates the caller's supplied binding; a
+    // separate scope deduplicates concurrent legacy and modern submissions.
+    let legacy_fingerprint = sha256_hex(&format!("{device_id}|{slot}|{phone}|{content}"));
+    let bound = body.get("expected_instance_id").is_some() || body.get("expected_number").is_some();
+    for key in ["expected_instance_id", "expected_number"] {
+        if body.get(key).is_some_and(|v| !v.as_str().is_some_and(|s| !s.trim().is_empty())) {
+            return Err(ApiError::bad_request("发送卡身份参数不合法"));
+        }
+    }
+    let expected_instance = body.get("expected_instance_id").and_then(Value::as_str).map(str::to_owned);
+    let expected_number = body.get("expected_number").and_then(Value::as_str).map(str::trim);
+    let fingerprint = if bound {
+        sha256_hex(&json!(["sender-v2", device_id, slot, phone, content,
+            body.get("expected_instance_id"), expected_number]).to_string())
+    } else { legacy_fingerprint.clone() };
+    let raw_fingerprint = if bound {
         sha256_hex(&json!(["sender-v2", device_id, slot, phone, content,
             body.get("expected_instance_id"), body.get("expected_number")]).to_string())
-    } else {
-        sha256_hex(&format!("{device_id}|{slot}|{phone}|{content}"))
-    };
-    let claim = match &client_request_id {
-        Some(id) => SmsClaim {
-            key: format!("cid:{id}"),
-            fingerprint,
-            auto: false,
-        },
-        None => SmsClaim {
-            key: format!("auto:{fingerprint}"),
-            fingerprint,
-            auto: true,
-        },
+    } else { legacy_fingerprint.clone() };
+    let current = state.db.get_device(device_id).map_err(|_| ApiError::internal("读取设备失败"))?;
+    let sender_scope = current.as_ref().map(|d| sms_sender_scope(d, slot)).unwrap_or_default();
+    let mut candidates = vec![legacy_fingerprint.clone(), fingerprint.clone(), raw_fingerprint.clone()];
+    if let Some(dev) = &current {
+        let num = if slot == 1 { &dev.sim1number } else { &dev.sim2number };
+        for (inst, number) in [(Some(dev.instance_id.as_str()), Some(num.trim())),
+            (Some(dev.instance_id.as_str()), None), (None, Some(num.trim()))] {
+            candidates.push(sha256_hex(&json!(["sender-v2",device_id,slot,phone,content,inst,number]).to_string()));
+        }
+    }
+    let claim = SmsClaim {
+        key: client_request_id.as_ref().map(|id|format!("cid:{id}")).unwrap_or_else(||format!("auto:{fingerprint}:{sender_scope}")),
+        auto: client_request_id.is_none(),
+        fingerprint,
+        raw_fingerprint,
+        legacy_fingerprint,
+        sender_scope,
+        legacy_candidates: serde_json::to_string(&candidates).map_err(|_| ApiError::internal("服务器内部错误"))?,
+        bound,
+        expected_instance,
+        actual_instance: current.as_ref().map(|dev|dev.instance_id.clone()).unwrap_or_default(),
+        slot,
+        phone:phone.clone(),
+        content:content.clone(),
+        confirm_resend: client_request_id.is_some() && body.get("confirm_resend")==Some(&Value::Bool(true))
+            && body.get("replay_only")!=Some(&Value::Bool(true)),
+        generation: crate::db::new_instance_id(),
     };
     // UI 重试只查询，不会在租约过期或服务重启后重复下发。
     if body.get("replay_only").and_then(Value::as_bool) == Some(true) {
@@ -1327,18 +1506,21 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
         // Use the same lease as sms_claim without waiting for another send
         // or writing to the ledger; a later receipt can still settle it.
         let cutoff = now_ts().saturating_sub(sms_pending_lease_secs(&state));
-        let status = match conn.query_row(
-            "SELECT status, created_ts FROM sms_sent WHERE request_key=?1 AND device_id=?2 AND slot=?3 AND phone=?4 AND content=?5 AND (request_fingerprint=?6 OR (request_fingerprint='' AND ?7))",
-            rusqlite::params![key, device_id, slot, phone, content, claim.fingerprint, body.get("expected_instance_id").is_none() && body.get("expected_number").is_none()],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+        let (status, unverified) = match conn.query_row(
+            "SELECT status,created_ts,request_fingerprint,COALESCE(instance_id,'') FROM sms_sent WHERE request_key=?1 AND device_id=?2 AND slot=?3 AND phone=?4 AND content=?5",
+            rusqlite::params![key,device_id,slot,phone,content],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)),
         ) {
-            Ok((s, created)) => ledger_status(&s, created, cutoff).to_string(),
-            Err(rusqlite::Error::QueryReturnedNoRows) => "unknown".to_string(),
+            Ok((s, created,binding,instance)) => match replay_binding(&claim,&binding,&instance) {
+                Some(unverified) => (ledger_status(&s,created,cutoff).to_string(),unverified),
+                None => ("unknown".to_string(),false),
+            },
+            Err(rusqlite::Error::QueryReturnedNoRows) => ("unknown".to_string(),false),
             Err(_) => return Err(ApiError::internal("读取发送记录失败")),
         };
         return Ok(Json(json!({
             "ok":matches!(status.as_str(), "accepted" | "sent" | "delivered"),
-            "status":status, "deduplicated":true, "deviceId":device_id, "slot":slot
+            "status":status, "deduplicated":true, "deviceId":device_id, "slot":slot, "sender_binding_unverified":unverified
         }))
         .into_response());
     }
@@ -1371,6 +1553,18 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
                 })),
             )
                 .into_response());
+        }
+        ClaimOutcome::RecentDuplicate => {
+            return Ok((StatusCode::CONFLICT,Json(json!({
+                "ok":false,"status":"unknown","deduplicated":true,
+                "detail":"近期相同短信已提交，本次未下发，请先核实发送记录"
+            }))).into_response());
+        }
+        ClaimOutcome::UnresolvedEarlier => {
+            return Ok((StatusCode::CONFLICT,Json(json!({
+                "ok":false,"status":"unknown","deduplicated":true,
+                "detail":"相同短信曾经下发但结果尚未确认，本次未下发；核实记录后如确需再发，请明确确认新请求"
+            }))).into_response());
         }
         ClaimOutcome::Conflict => {
             return Ok((
@@ -1433,10 +1627,18 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
         sms_release(&state, &claim);
         return Err(e);
     }
+    if claim.sender_scope != sms_sender_scope(&dev, slot) {
+        sms_release(&state, &claim);
+        return Err(ApiError::bad_request("发送卡身份已变化，短信未下发，请重新选择"));
+    }
+    if let Err(e) = crate::devices::verify_physical_target(&state, &dev).await {
+        sms_release(&state, &claim);
+        return Ok((e.status,Json(json!({"ok":false,"status":"not_dispatched","detail":e.detail}))).into_response());
+    }
     // v1.2 B 路：真正下发前落发送记录（dispatched）。限流/设备不存在
     // 等未下发拒绝不建行；幂等重放已在上方回放、不重复建行。
     let sent_request_key = sms_sent_request_key(&client_request_id, &claim.fingerprint);
-    if !sms_sent_insert_dispatched(&state, &sent_request_key, &dev, slot, &phone, &content, &claim.fingerprint) {
+    if !sms_sent_insert_dispatched(&state, &sent_request_key, &dev, slot, &phone, &content, &claim) {
         sms_release(&state, &claim);
         audit(
             &state,
@@ -1639,6 +1841,7 @@ async fn tel_dial(
         ));
     }
     verify_sender(&state, &dev, slot, &body)?;
+    crate::devices::verify_physical_target(&state, &dev).await?;
     let params: Vec<String> = vec![
         slot.to_string(),
         phone.clone(),
@@ -1659,6 +1862,11 @@ async fn tel_dial(
         .await
     {
         Ok(outcome) => {
+            if let Err(e) = crate::devices::verify_response_identity(&state,&dev,&outcome) {
+                return Ok((StatusCode::BAD_GATEWAY,Json(json!({
+                    "ok":false,"status":"unknown","detail":e.detail,"deviceId":device_id,"slot":slot
+                }))).into_response());
+            }
             let status = outcome.call_status();
             if matches!(status, CallStatus::Accepted | CallStatus::Completed) {
                 let _ = state.db.touch_instance(&dev, now_ts(), "probe");
@@ -1818,16 +2026,30 @@ async fn wifi_preview(
             let state = state2.clone();
             let ssid = ssid2.clone();
             async move {
+                let _guard=crate::db::device_write_lock(dev.id).lock_owned().await;
+                if !same_target(&state,&dev) {
+                    return json!({"id":dev.id,"ip":dev.ip,"ok":false,"status":"identity_changed","current_wifi":"(未知)","new_wifi":ssid,"error":"设备身份已变化，请重新选择"});
+                }
+                if let Err(e)=crate::devices::verify_physical_target(&state,&dev).await {
+                    if e.status==StatusCode::CONFLICT {
+                        return json!({"id":dev.id,"ip":dev.ip,"ok":false,"status":"identity_changed","current_wifi":"(未知)","new_wifi":ssid,"error":e.detail});
+                    }
+                    // Preview may reveal no current SSID; execution still
+                    // independently requires an authenticated identity check.
+                    return json!({"id":dev.id,"ip":dev.ip,"alias":dev.alias,"grp":dev.grp,
+                        "ok":true,"status":"preview","current_wifi":"(未知)","new_wifi":ssid});
+                }
                 let current =
                     match get_html_data_index(&state, &dev, &["WIFI_NAME", "WIFI_DBM"]).await {
                         Ok(data) => {
-                            let name = data_string(&data, "WIFI_NAME");
+                            let name = data.get("WIFI_NAME").and_then(Value::as_str).map(crate::devices::decode_ssid).unwrap_or_default();
                             if name.is_empty() {
                                 "(未知)".to_string()
                             } else {
                                 name
                             }
                         }
+                        Err(CtrlError::Blocked(detail)) => return json!({"id":dev.id,"ip":dev.ip,"ok":false,"status":"identity_changed","current_wifi":"(未知)","new_wifi":ssid,"error":detail}),
                         Err(_) => "(未知)".to_string(),
                     };
                 json!({
@@ -1933,6 +2155,12 @@ async fn wifi_apply_one(
         },
         None => dev,
     };
+    if !same_target(&state, &dev) {
+        return json!({"id":dev.id,"ip":dev.ip,"ok":false,"verified":false,"status":"identity_changed","error":"设备身份已变化，未下发"});
+    }
+    if let Err(e) = crate::devices::verify_physical_target(&state, &dev).await {
+        return json!({"id":dev.id,"ip":dev.ip,"ok":false,"verified":false,"status":"identity_changed","error":e.detail});
+    }
     let uri = format!(
         "/ap?a=apadd&ssid={}&pwd={}",
         pct_encode(&ssid),
@@ -1962,6 +2190,8 @@ async fn wifi_apply_one(
                     ctrl_error_detail(&e)
                 ))
             })?;
+        crate::devices::verify_response_identity(&state,&dev,&outcome)
+            .map_err(|e|CtrlError::UnknownOutcome(e.detail))?;
         // v5.2.1（P1-6 同口径）：askwfstore 形态不明不报 verified；
         // 形态正常且含精确目标 SSID 才算存在回读确认。
         match wifi_store_ssids(&outcome.value) {
@@ -2208,6 +2438,7 @@ async fn sim_apply(
             detail: "设备身份已变化，未下发 SIM 修改，请重新选择".into(),
         });
     }
+    crate::devices::verify_physical_target(state, dev).await.map_err(|e|CtrlError::Blocked(e.detail))?;
     let form = format!(
         "sim1Phnum={}&sim2Phnum={}",
         pct_encode(sim1),
@@ -2250,7 +2481,7 @@ async fn sim_apply(
     }
     let updated = db_exec(
         state,
-        "UPDATE devices SET sim1number=?2, sim2number=?3 WHERE id=?1 AND instance_id=?4 AND ip=?5 AND COALESCE(port,80)=?6",
+        "UPDATE devices SET sim1number=?2, sim2number=?3 WHERE id=?1 AND instance_id=?4 AND ip=?5 AND COALESCE(port,80)=?6 AND COALESCE(last_seen_source,'')<>'identity_conflict'",
         &[&dev.id, &sim1, &sim2, &dev.instance_id, &dev.ip, &dev.port],
     )
     .map_err(|_| CtrlError::UnknownOutcome("设备已更新但数据库回写失败，请核对".into()))?;
@@ -2425,6 +2656,10 @@ async fn ota_check_device(
             detail: "设备身份或地址已变化，请重新检查".into(),
         });
     }
+    crate::devices::verify_physical_target(state,dev).await.map_err(|e| {
+        if e.status==StatusCode::GATEWAY_TIMEOUT { CtrlError::Timeout }
+        else { CtrlError::Blocked(e.detail) }
+    })?;
     let (status, text) = digest_req(state, dev, "GET", "/ota?a=chkNewVer", None, timeout).await?;
     if status != 200 {
         return Err(CtrlError::Http {
@@ -2437,6 +2672,7 @@ async fn ota_check_device(
     if let Some(e) = business_failure(&v) {
         return Err(e);
     }
+    crate::devices::verify_reported_identity(state,dev,&[&v]).map_err(|e|CtrlError::Blocked(e.detail))?;
     let current = data_string(&v, "curVer");
     let new = data_string(&v, "newVer");
     let has_flag = match v.get("hasUpdate") {
@@ -2467,7 +2703,7 @@ async fn ota_check_device(
     }
     if !current.is_empty() && !matches!(db_exec(
             state,
-            "UPDATE devices SET firmware_version=?2 WHERE id=?1 AND instance_id=?3 AND ip=?4 AND COALESCE(port,80)=?5",
+            "UPDATE devices SET firmware_version=?2 WHERE id=?1 AND instance_id=?3 AND ip=?4 AND COALESCE(port,80)=?5 AND COALESCE(last_seen_source,'')<>'identity_conflict'",
             &[&dev.id, &current, &dev.instance_id, &dev.ip, &dev.port],
         ), Ok(1)) {
         return Err(CtrlError::UnknownOutcome("设备身份已变化或版本保存失败，请重新检查".into()));

@@ -73,6 +73,15 @@ pub fn token_hash(token: &str) -> String {
     hex_encode(&Sha256::digest(token.as_bytes()))
 }
 
+/// Non-authorizing session identifier used to bind browser logout retries.
+/// Keep the hash domain separate from the database token hash.
+pub fn session_generation(token: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"lvyou-ui-session-v1:");
+    hash.update(token.as_bytes());
+    hex_encode(&hash.finalize())
+}
+
 /// CSRF 双提交值：HMAC-SHA256(csrf_secret, token) hex。
 pub fn csrf_for_token(csrf_secret: &str, token: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(csrf_secret.as_bytes())

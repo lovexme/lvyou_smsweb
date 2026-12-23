@@ -1116,3 +1116,31 @@ async fn displaced_endpoint_is_offline_and_cannot_be_selected_as_sim_sender() {
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(value["items"][0]["available"],false);
 }
+
+#[tokio::test]
+async fn app_reopen_terminates_orphan_scan_without_discarding_saved_results() {
+    let fx=fixture().await;
+    assert_eq!(fx.get("/api/scan/active").await.0,StatusCode::OK);
+    fx.state.db.lock_conn().execute(
+        "INSERT INTO scan_jobs(scan_id,status,progress,found,probed,total,devices_json,created_at)
+         VALUES('synthetic-restart','saving','保存中',2,2,2,?1,?2)",
+        rusqlite::params![serde_json::json!([{"id":42,"ip":"192.0.2.1"}]).to_string(),lvyou_smsweb_rust::db::now_ts()]
+    ).unwrap();
+    let (_,old,_)=fx.get("/api/scan/active").await;
+    assert_eq!(old["job"]["status"],"saving");
+    // No worker actually exists for this synthetic persisted row. Reopen the
+    // database via the same AppState startup path used by systemd/Docker.
+    let restarted=AppState::new(fx.state.config.clone()).unwrap();
+    let app=build_app(restarted);
+    let (status,_,raw)=send(&app,req(Method::GET,"/api/scan/active",None,Some(&fx.cookie),None)).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    let active:serde_json::Value=serde_json::from_str(&raw).unwrap();
+    assert!(active["job"].is_null(),"{raw}");
+    let (status,_,raw)=send(&app,req(Method::GET,"/api/scan/status/synthetic-restart",None,Some(&fx.cookie),None)).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    let old:serde_json::Value=serde_json::from_str(&raw).unwrap();
+    assert_eq!(old["status"],"error","{raw}");
+    assert!(old["progress"].as_str().unwrap_or("").contains("已保存 1 台"));
+    assert_eq!(old["devices"][0]["id"],42);
+    assert!(fx.mock.requests_snapshot().is_empty());
+}

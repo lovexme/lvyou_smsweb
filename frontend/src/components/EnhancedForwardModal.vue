@@ -69,7 +69,7 @@
         </div>
 
         <div v-if="results.length" class="preview-section">
-          <h4>执行结果：成功 {{ successCount }} / 未确认 {{ unconfirmedCount }} / 失败 {{ failureCount }}</h4>
+          <h4>执行结果：受理/确认 {{ successCount }} / 未确认 {{ unconfirmedCount }} / 失败 {{ failureCount }}</h4>
           <div class="preview-list">
             <div v-for="r in results" :key="r.id" class="preview-item">
               <span class="preview-ip">{{ r.ip || ('#' + r.id) }}</span>

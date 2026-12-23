@@ -60,14 +60,15 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
         "SELECT id, COALESCE(NULLIF(alias,''),NULLIF(devId,''),ip,''),
          CAST(COALESCE(lastSeen,0) AS INTEGER), COALESCE(sim1_status,''),COALESCE(sim2_status,''),
          CAST(COALESCE(sim1signal,0) AS INTEGER), CAST(COALESCE(sim2signal,0) AS INTEGER),
-         COALESCE(identity_unconfirmed,0),COALESCE(instance_id,''),ip FROM devices ORDER BY id",
+         COALESCE(identity_unconfirmed,0),COALESCE(instance_id,''),ip,COALESCE(last_seen_source,'') FROM devices ORDER BY id",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         out.total += 1;
         let last: i64 = r.get(2)?;
         let displaced = r.get::<_, String>(9)?.starts_with("__stale_");
-        let online = !displaced && derived_status_with_window(last, now, window) == "online";
+        let identity_conflict = r.get::<_,String>(10)? == crate::devices::IDENTITY_CONFLICT;
+        let online = !displaced && !identity_conflict && derived_status_with_window(last, now, window) == "online";
         let start_signal = out.signal;
         let start_count = out.count;
         let mut issues = Vec::new();
@@ -78,6 +79,8 @@ fn fleet(db: &Connection, now: i64, window: i64, details: bool) -> Result<Fleet>
             issues.push(
                 if displaced {
                     "设备地址已被其他设备占用"
+                } else if identity_conflict {
+                    "设备实际身份不一致，请重新扫描确认"
                 } else if last == 0 {
                     "尚无在线记录"
                 } else {
@@ -276,11 +279,11 @@ fn summary(db: &Connection, now: i64, window: i64) -> Result<Value> {
 fn status_only(db: &Connection, now: i64, window: i64) -> Result<Value> {
     let mut stmt = db.prepare(
         "SELECT id, COALESCE(NULLIF(alias,''),NULLIF(devId,''),ip,''),
-         CAST(COALESCE(lastSeen,0) AS INTEGER),COALESCE(instance_id,''),ip FROM devices ORDER BY id",
+         CAST(COALESCE(lastSeen,0) AS INTEGER),COALESCE(instance_id,''),ip,COALESCE(last_seen_source,'') FROM devices ORDER BY id",
     )?;
     let devices = stmt
         .query_map([], |r| {
-            let online = !r.get::<_, String>(4)?.starts_with("__stale_") && derived_status_with_window(r.get(2)?, now, window) == "online";
+            let online = !r.get::<_, String>(4)?.starts_with("__stale_") && r.get::<_,String>(5)? != crate::devices::IDENTITY_CONFLICT && derived_status_with_window(r.get(2)?, now, window) == "online";
             Ok(
                 json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"online":online,
                 "instance_id":r.get::<_,String>(3)?}),
@@ -372,10 +375,10 @@ mod tests {
     #[test]
     fn aggregates_calendar_and_signals_without_filling_gaps() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE devices(id,alias,devId,ip,lastSeen,sim1_status,sim2_status,sim1signal,sim2signal,identity_unconfirmed,instance_id);
+        db.execute_batch("CREATE TABLE devices(id,alias,devId,ip,lastSeen,sim1_status,sim2_status,sim1signal,sim2signal,identity_unconfirmed,instance_id,last_seen_source);
         CREATE TABLE sms_sent(created_ts,status); CREATE TABLE sms_inbox(received_ts,is_read); CREATE TABLE ops_expired_incoming(day INTEGER PRIMARY KEY,total);
         CREATE TABLE call_records(started_ts);
-        INSERT INTO devices VALUES(1,'A','','',864000,'OK','NOSIM',70,0,0,'A1'),(2,'B','','',863699,'OK','',10,0,0,'B1');
+        INSERT INTO devices VALUES(1,'A','','',864000,'OK','NOSIM',70,0,0,'A1','probe'),(2,'B','','',863699,'OK','',10,0,0,'B1','probe');
         INSERT INTO sms_sent VALUES(835200,'failed'),(835199,'delivered');
         INSERT INTO sms_inbox VALUES(864000,0);INSERT INTO call_records VALUES(863998);").unwrap();
         init(&db).unwrap();
@@ -396,7 +399,7 @@ mod tests {
         assert_eq!(days[5]["delivered"], 1);
         assert!(days[5]["online"].is_null());
 
-        db.execute_batch("INSERT INTO devices VALUES(3,'C','','',864000,'OK','OK',0,NULL,0,'C1')")
+        db.execute_batch("INSERT INTO devices VALUES(3,'C','','',864000,'OK','OK',0,NULL,0,'C1','probe')")
             .unwrap();
         let stats = fleet(&db, 864000, 300, true).unwrap();
         assert_eq!(
@@ -408,7 +411,7 @@ mod tests {
             ),
             (2, 1, 70, 2)
         );
-        db.execute_batch("INSERT INTO devices VALUES(4,'D','','',864000,'OK','OK',100,-70,0,'D1')")
+        db.execute_batch("INSERT INTO devices VALUES(4,'D','','',864000,'OK','OK',100,-70,0,'D1','probe')")
             .unwrap();
         let stats = fleet(&db, 864000, 300, true).unwrap();
         assert_eq!((stats.online, stats.count, stats.signal), (3, 2, 170));

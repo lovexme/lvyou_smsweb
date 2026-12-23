@@ -13,8 +13,8 @@
         </button>
       </div>
       <div v-if="authStore.logoutPending" class="login-offline" role="status">
-        <span>服务器会话尚未确认注销，请重试注销。</span>
-        <button type="button" class="login-retry" :disabled="checking || loading" @click="retryLogout">重试注销</button>
+        <span>{{ authStore.canRetryLogout ? '服务器会话尚未确认注销，请重试注销。' : '旧会话注销未确认，请重新登录。' }}</span>
+        <button v-if="authStore.canRetryLogout" type="button" class="login-retry" :disabled="checking || loading" @click="retryLogout">重试注销</button>
       </div>
       <form class="login-form" @submit.prevent="handleLogin">
         <!-- F5：密码不 trim，首尾空格原样提交 -->

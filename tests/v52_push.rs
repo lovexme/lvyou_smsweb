@@ -761,3 +761,66 @@ async fn replacement_push_is_not_a_retry_of_the_old_instance() {
     }
     assert_eq!(fx.counts().1, 2);
 }
+
+fn prior_501_key(dev_id: &str, scope: &str) -> String {
+    use sha2::{Digest,Sha256};
+    let content=format!("{:x}",Sha256::digest(b"notice"));
+    let base=format!("501:{:x}",Sha256::digest(format!("{dev_id}||10086|1|t1700000020|{content}").as_bytes()));
+    format!("{base}|{:x}",Sha256::digest(scope.as_bytes()))
+}
+
+#[tokio::test]
+async fn legacy_push_keys_same_instance_survive_dhcp_and_exact_replay() {
+    let fx = fixture(Some(PUSH_SECRET)).await;
+    let body=r#"{"type":501,"slot":1,"phNum":"10086","smsBd":"notice","smsTs":1700000020}"#;
+    let source="192.168.1.10";
+    let inst=fx.state.db.get_device(fx.device_id).unwrap().unwrap().instance_id;
+    assert_eq!(fx.push("/api/push/device",body,"192.168.1.10:12345",Some(PUSH_SECRET)).await.1["duplicate"],false);
+    // Reproduce ca99705's actual source-prefixed hash, including instance suffix.
+    let previous=prior_501_key(&format!("source:{source}:0:"),&format!("instance:{inst}"));
+    fx.state.db.lock_conn().execute("UPDATE push_events SET dedupe_key=?1",[previous]).unwrap();
+    fx.state.db.lock_conn().execute("UPDATE devices SET ip='192.168.1.11' WHERE id=?1",[fx.device_id]).unwrap();
+    for _ in 0..2 {
+        let (s,v,raw)=fx.push("/api/push/device",body,"192.168.1.11:12345",Some(PUSH_SECRET)).await;
+        assert_eq!(s,StatusCode::OK,"{raw}");
+        assert_eq!(v["duplicate"],true,"{raw}");
+    }
+    // Older a12aad1 canonical base also remains compatible.
+    let original=prior_501_key("",&format!("instance:{inst}"));
+    fx.state.db.lock_conn().execute("UPDATE push_events SET dedupe_key=?1",[original]).unwrap();
+    assert_eq!(fx.push("/api/push/device",body,"192.168.1.11:12345",Some(PUSH_SECRET)).await.1["duplicate"],true);
+    assert_eq!(fx.counts().1,1);
+}
+
+#[tokio::test]
+async fn legacy_unknown_push_keys_replay_only_from_original_source() {
+    let fx=fixture(Some(PUSH_SECRET)).await;
+    let body=r#"{"type":501,"devId":"unregistered","slot":1,"phNum":"10086","smsBd":"notice","smsTs":1700000020}"#;
+    assert_eq!(fx.push("/api/push/device",body,"192.168.9.9:12345",Some(PUSH_SECRET)).await.1["duplicate"],false);
+    let old=prior_501_key("unregistered","device:unregistered");
+    fx.state.db.lock_conn().execute("UPDATE push_events SET dedupe_key=?1",[old]).unwrap();
+    assert_eq!(fx.push("/api/push/device",body,"192.168.9.9:12346",Some(PUSH_SECRET)).await.1["duplicate"],true);
+    assert_eq!(fx.push("/api/push/device",body,"192.168.9.10:12345",Some(PUSH_SECRET)).await.1["duplicate"],false);
+    assert_eq!(fx.push("/api/push/device",body,"192.168.9.10:12346",Some(PUSH_SECRET)).await.1["duplicate"],true);
+    assert_eq!(fx.counts().1,2);
+}
+
+#[tokio::test]
+async fn known_instance_tombstone_prevents_replay_after_retention() {
+    let fx=fixture(Some(PUSH_SECRET)).await;
+    let body=r#"{"type":501,"slot":1,"phNum":"10086","smsBd":"notice","smsTs":1700000020}"#;
+    let inst=fx.state.db.get_device(fx.device_id).unwrap().unwrap().instance_id;
+    let key=prior_501_key("source:192.168.1.10:0:",&format!("instance:{inst}"));
+    // Tombstone from immediately prior version retains scope and source hash.
+    fx.state.db.lock_conn().execute("INSERT INTO expired_sms_keys(dedupe_key,event_id,expires_ts) VALUES(?1,777,?2)",
+        rusqlite::params![key,lvyou_smsweb_rust::db::now_ts()+3600]).unwrap();
+    let (s,v,raw)=fx.push("/api/push/device",body,"192.168.1.10:12345",Some(PUSH_SECRET)).await;
+    assert_eq!(s,StatusCode::OK,"{raw}");
+    assert_eq!(v["duplicate"],true,"{raw}");
+    assert_eq!(v["event_id"],777);
+    fx.state.db.lock_conn().execute("UPDATE devices SET ip='192.168.1.11' WHERE id=?1",[fx.device_id]).unwrap();
+    let (_,v,raw)=fx.push("/api/push/device",body,"192.168.1.11:12345",Some(PUSH_SECRET)).await;
+    assert_eq!(v["duplicate"],true,"{raw}");
+    assert_eq!(v["event_id"],777);
+    assert_eq!(fx.counts().1,0);
+}

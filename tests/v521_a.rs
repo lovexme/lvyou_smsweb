@@ -34,7 +34,7 @@ use tower::ServiceExt;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 const UI_PASS: &str = "Str0ng!pass-v521a";
-const SAMPLE: &str = "{\"wps\":\"wifi-secret-123\",\"uip\":\"192.168.1.1\",\"name\":\"dev1\",\"forwardUrl\":\"https://old.example.com/hook\"}\n~~--==~~--==\nold-template";
+const SAMPLE: &str = "{\"wps\":\"wifi-secret-123\",\"uip\":\"192.168.1.1\",\"name\":\"dev1\",\"method\":8,\"forwardUrl\":\"https://old.example.com/hook\",\"notifyUrl\":\"https://old.example.com/notify\"}\n~~--==~~--==\nold-template";
 
 // ---------- 假设备 ----------
 
@@ -192,9 +192,7 @@ async fn fake_forward(
         };
         if let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(&main) {
             for (k, v) in &form {
-                if k != "method" {
-                    m.insert(k.clone(), json!(v));
-                }
+                m.insert(k.clone(), json!(v));
             }
             *st.config.lock().unwrap() = format!("{}{tail}", Value::Object(m));
         }
@@ -625,6 +623,7 @@ async fn p1_1_confirm_gates_and_p1_8_delete_ok_semantics() {
     let fx = fixture().await;
     let fake = spawn_fake(SAMPLE).await;
     *fake.state.forward_resp.lock().unwrap() = (200, "{\"success\":true}".into());
+    *fake.state.forward_persist.lock().unwrap() = true;
     let id = fx.add_device(&fake, "127.0.0.1", "devA", "aa:aa:aa:aa:aa:01");
     let hits0 = fake.hits();
 
@@ -721,7 +720,7 @@ async fn p1_3_readback_baseline_diff_not_substring() {
 
     // 保存前已是目标值 + 设备未落库（保存失败形态）-> 不假确认
     let cfg = format!(
-        "{{\"wps\":\"x\",\"uip\":\"192.168.1.1\",\"forwardUrl\":\"{target}\"}}\n~~--==~~--==\nt"
+        "{{\"wps\":\"x\",\"uip\":\"192.168.1.1\",\"method\":99,\"notifyUrl\":\"\",\"forwardUrl\":\"{target}\"}}\n~~--==~~--==\nt"
     );
     let r = forward_case(&cfg, false, target).await;
     assert_eq!(
@@ -763,7 +762,7 @@ async fn p1_3_readback_baseline_diff_not_substring() {
     let r = &v["results"][0];
     assert_eq!(r["status"], json!("unconfirmed"), "method=0: {raw}");
     assert!(
-        r["error"].as_str().unwrap_or("").contains("无可回读字段"),
+        r["error"].as_str().unwrap_or("").contains("回读未确认"),
         "{raw}"
     );
 }

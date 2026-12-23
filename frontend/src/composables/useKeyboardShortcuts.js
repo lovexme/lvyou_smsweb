@@ -25,7 +25,8 @@ function normalizeKey(key) {
 
 export function useKeyboardShortcuts(shortcuts) {
   function handleKeydown(e) {
-    if (e.isComposing || e.keyCode === 229) return
+    // Nested controls (e.g. sender listbox) may have already handled Space.
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
     if (e.repeat) return
     if (e.altKey || e.shiftKey) return
     if (typeof document !== 'undefined' && document.querySelector('.modal-overlay')) return
@@ -46,7 +47,7 @@ export function useKeyboardShortcuts(shortcuts) {
       if (editable && !(needCtrl && needKey === 'k')) return
       // Space 落在按钮/链接上时浏览器会激活该控件，再触发快捷键会双动作
       if (needKey === 'space' && e.target && typeof e.target.closest === 'function' &&
-          e.target.closest('button, a, [role="button"], label')) {
+          e.target.closest('button, a, [role="button"], [role="option"], [role="listbox"], label')) {
         return
       }
       e.preventDefault()

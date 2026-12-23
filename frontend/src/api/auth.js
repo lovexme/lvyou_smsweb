@@ -34,7 +34,8 @@ export async function checkAuth() {
       ok: true,
       username: data.username || '',
       expiresIn: data.expiresIn,
-      csrfCookieName: data.csrf_cookie_name
+      csrfCookieName: data.csrf_cookie_name,
+      sessionGeneration: validSessionGeneration(data.session_generation) ? data.session_generation : null
     }
   } catch (e) {
     const status = e && e.response && e.response.status
@@ -55,36 +56,86 @@ export async function restoreAuth() {
   return r.ok
 }
 
-// An interrupted logout must not silently resume a still valid HttpOnly cookie
-// on reload. Persist only the intent, never credentials or token/CSRF values.
-const LOGOUT_PENDING_KEY = 'board_mgr_logout_pending'
-let pendingInMemory = null
-
-export function hasPendingLogout() {
-  if (pendingInMemory) return true
-  let accessible = false
-  for (const storage of ['localStorage', 'sessionStorage']) {
+// The value is a non-authorizing server-generated identifier, not the actual
+// token or CSRF cookie. An old "1" marker has no bound session and must never
+// be used to retry a logout against whichever session is now in the browser.
+export const LOGOUT_PENDING_KEY = 'board_mgr_logout_pending'
+export function validSessionGeneration(value) {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+}
+// undefined: storage unavailable at startup; null: no pending logout;
+// "1": legacy/unbound intent; hex identifier: known session to revoke.
+let memoryMarker
+let writeOverride = false
+let lastReadable
+let localWritable
+function readStorage() {
+  for (const name of ['localStorage', 'sessionStorage']) {
     try {
-      const marker = window[storage].getItem(LOGOUT_PENDING_KEY)
-      accessible = true
-      if (marker === '1') return true
-    } catch { /* storage blocked: try the other store */ }
+      const storage = window[name]
+      const value = storage.getItem(LOGOUT_PENDING_KEY)
+      // Some privacy modes allow reads but deny writes. Probe a dedicated
+      // non-auth key once so a writable per-tab fallback is not ignored.
+      if (name === 'localStorage' && value === null) {
+        if (localWritable === undefined) {
+          const probeKey = 'board_mgr_logout_storage_probe'
+          try {
+            const old = storage.getItem(probeKey)
+            storage.setItem(probeKey, '1')
+            if (old === null) storage.removeItem(probeKey)
+            else storage.setItem(probeKey, old)
+            localWritable = true
+          } catch { localWritable = false }
+        }
+        if (!localWritable) continue
+      }
+      return { name, storage, value: value === null ? null : validSessionGeneration(value) ? value : '1' }
+    } catch { /* fall back only when shared storage is unavailable */ }
   }
-  // No readable storage at startup means prior logout intent cannot be
-  // confirmed. Require explicit login rather than silently resuming a cookie.
-  return !accessible && pendingInMemory !== false
+  return null
 }
 
-export function setPendingLogout(pending) {
-  pendingInMemory = pending
-  for (const storage of ['localStorage', 'sessionStorage']) {
-    try {
-      if (pending) {
-        window[storage].setItem(LOGOUT_PENDING_KEY, '1')
-      } else {
-        window[storage].removeItem(LOGOUT_PENDING_KEY)
-      }
-    } catch { /* best effort when storage is denied */ }
+export function pendingLogoutMarker() {
+  const read = readStorage()
+  if (!read) return memoryMarker
+  // A successful shared storage read is authoritative. Only retain a local
+  // override if this tab's write failed and nobody has changed that value.
+  if (writeOverride && read.value === lastReadable) return memoryMarker
+  writeOverride = false
+  memoryMarker = read.value
+  return memoryMarker
+}
+
+export function hasPendingLogout() {
+  return pendingLogoutMarker() !== null
+}
+
+export function setPendingLogout(pending, generation) {
+  const marker = pending ? (validSessionGeneration(generation) ? generation : '1') : null
+  const read = readStorage()
+  memoryMarker = marker
+  writeOverride = false
+  if (!read) return
+  try {
+    if (marker === null) read.storage.removeItem(LOGOUT_PENDING_KEY)
+    else read.storage.setItem(LOGOUT_PENDING_KEY, marker)
+  } catch {
+    // Storage may be readable but write denied. Preserve intent in memory,
+    // and try the per-tab fallback if shared storage became unwritable.
+    if (read.name === 'localStorage') {
+      localWritable = false
+      try {
+        if (marker === null) window.sessionStorage.removeItem(LOGOUT_PENDING_KEY)
+        else window.sessionStorage.setItem(LOGOUT_PENDING_KEY, marker)
+      } catch { /* memory is the remaining fallback */ }
+    }
+    writeOverride = true
+    lastReadable = read.value
+    return
+  }
+  if (read.name === 'localStorage') {
+    // Remove old per-tab shadow values: shared localStorage is authoritative.
+    try { window.sessionStorage.removeItem(LOGOUT_PENDING_KEY) } catch { /* optional fallback */ }
   }
 }
 

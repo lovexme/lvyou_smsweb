@@ -198,6 +198,8 @@ export function useMessaging() {
       _smsStateVersion.value++
       if (data?.finalize_failed) {
         setNotice(view.text + ' 发送记录未能完整保存，请核实后再操作，勿重复发送。', 'warn')
+      } else if (data?.sender_binding_unverified === true) {
+        setNotice(view.text + '（历史发送台账，未核实原发送卡号码；本次没有重新下发。）', 'warn')
       } else setNotice(view.text, view.tone)
       if (view.outcome === 'success' && unchanged()) {
         toPhone.value = ''
@@ -221,7 +223,8 @@ export function useMessaging() {
         content: text,
         slot: sender.slot,
         client_request_id: plan.clientRequestId,
-        replay_only: plan.reused
+        replay_only: plan.reused,
+        confirm_resend: forceNew && !plan.reused
       })
       if (seq !== _sessionSeq) return // 会话已清理，旧响应不写回
       const data = (resp && resp.data) || {}

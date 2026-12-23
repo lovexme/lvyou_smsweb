@@ -386,17 +386,22 @@ export function useDeviceActions() {
   const _pingBusyIds = new Set()
   async function pingOne(device) {
     if (_pingBusyIds.has(device.id)) return
+    if (!device.instance_id) {
+      setNotice('缺少设备身份，请刷新列表重新选择。', 'warn')
+      return
+    }
     _pingBusyIds.add(device.id)
     const seq = _sessionSeq
     try {
-      const resp = await pingDevice(device.id)
+      const resp = await pingDevice(device.id, device.instance_id)
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
-      if (data.ok !== true) {
-        setNotice(data.detail || data.error || `探活失败：${displayName(device)}`, 'err')
+      if (data.ok !== true || data.instance_id !== device.instance_id) {
+        setNotice(data.detail || data.error || `探活未确认：${displayName(device)}，设备身份或状态可能已变化`, 'err')
         return
       }
-      setNotice(`探活成功：${displayName(device)} 在线`, 'ok')
+      const verified = data.status === 'online' && data.identity_verified === true
+      setNotice(`探活：${displayName(device)} ${verified ? '在线且硬件身份已核实' : '可达，硬件身份未核实'}`, verified ? 'ok' : 'warn')
       await devicesStore.refresh()
     } catch (e) {
       if (seq !== _sessionSeq) return
@@ -550,12 +555,16 @@ export function useDeviceActions() {
       // v5.1.1 复核 04：逐台 status=unconfirmed（或 unconfirmed 布尔）
       // 显示「未确认」，成功计数不含未确认；有未确认/失败保留弹窗明细。
       const counts = countForwardResults(results)
-      if (results.length && counts.ok === results.length) {
-        setNotice(`转发配置完成：${counts.ok}/${results.length} 台成功（已确认）`, 'ok')
+      const verified = results.filter(r => r.ok === true && r.verified === 'readback' && !r.unconfirmed && r.status !== 'unconfirmed').length
+      const accepted = counts.ok - verified
+      if (results.length === ids.length && verified === results.length) {
+        setNotice(`转发配置完成：${verified}/${results.length} 台回读确认`, 'ok')
         forwardBusy.value = false
         closeForwardModal()
       } else {
-        const parts = [`${counts.ok}/${results.length} 台成功（已确认）`]
+        const parts = [`${verified}/${ids.length} 台回读确认`]
+        if (accepted) parts.push(`${accepted} 台设备受理（未回读确认）`)
+        if (results.length !== ids.length) parts.push('部分结果未返回，请核对设备')
         if (counts.unconfirmed) parts.push(`${counts.unconfirmed} 台未确认（未计入成功）`)
         if (counts.failed) parts.push(`${counts.failed} 台失败`)
         setNotice(

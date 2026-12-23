@@ -124,8 +124,9 @@ async function finish() {
   message.value = ''
   reveal.value = revealConfirm.value = false
   try {
+    let completed = null
     try {
-      await completeSetup(verifiedCode, password.value)
+      completed = await completeSetup(verifiedCode, password.value)
     } catch (e) {
       if (!active) return
       const status = e.response?.status
@@ -150,7 +151,9 @@ async function finish() {
     if (!active) return
     clearCredentials()
     // 只接收服务端写入的会话。浏览器不接受 Cookie 时退回常规登录。
-    const signedIn = await auth.restore(true)
+    const signedIn = completed?.ok === true
+      ? await auth.adoptSetupSession(completed)
+      : await auth.restore(true)
     if (!active) return
     if (!signedIn) return leaveForLogin('初始化已完成，请使用 UI 密码登录。')
     notice.set('UI 密码已设置', 'ok')

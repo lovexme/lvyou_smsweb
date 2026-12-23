@@ -1132,7 +1132,7 @@ impl Db {
         let (total, online): (i64, i64) = conn
             .query_row(
                 &format!(
-                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN substr(ip,1,8)<>'__stale_' AND lastSeen>0 AND lastSeen>=? THEN 1 ELSE 0 END),0) \
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN substr(ip,1,8)<>'__stale_' AND COALESCE(last_seen_source,'')<>'identity_conflict' AND lastSeen>0 AND lastSeen>=? THEN 1 ELSE 0 END),0) \
                      FROM devices{where_sql}"
                 ),
                 rusqlite::params_from_iter(
@@ -1215,6 +1215,19 @@ impl Db {
         )
     }
 
+    /// Quarantine a saved endpoint only while the same registration remains.
+    /// Preserve SIM numbers and other historical data, but do not mark online
+    /// until the row is explicitly rescanned.
+    pub(crate) fn mark_identity_conflict(&self, dev: &DeviceRecord) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let n = conn.execute(
+            "UPDATE devices SET status='offline',last_seen_source='identity_conflict',token=''
+             WHERE id=?1 AND instance_id=?2 AND ip=?3 AND COALESCE(port,80)=?4 AND COALESCE(devId,'')=?5",
+            params![dev.id,dev.instance_id,dev.ip,dev.port,dev.dev_id],
+        ).map_err(|e|e.to_string())?;
+        Ok(n==1)
+    }
+
     pub fn touch_push(
         &self,
         id: i64,
@@ -1250,7 +1263,7 @@ impl Db {
              last_heartbeat_ts=CASE WHEN ?3='heartbeat' \
                  THEN MAX(COALESCE(last_heartbeat_ts,0), ?2) \
                  ELSE COALESCE(last_heartbeat_ts,0) END \
-             WHERE id=?1 AND (?4 IS NULL OR (instance_id=?4 AND (?5='' OR (ip=?5 AND COALESCE(port,80)=?6))))",
+             WHERE id=?1 AND (?4 IS NULL OR (instance_id=?4 AND (?5='' OR (ip=?5 AND COALESCE(port,80)=?6)))) AND COALESCE(last_seen_source,'')<>'identity_conflict'",
             params![id, ts, source, bound.map(|b|b.0), bound.map(|b|b.1), bound.map(|b|b.2)],
         )
         .map_err(|e| e.to_string())?;
@@ -1308,7 +1321,7 @@ impl Db {
         content: &str,
         retention_days: i64,
     ) -> Result<(i64, bool), String> {
-        self.store_push_projected(ev, content, retention_days, |_, _| Ok(()))
+        self.store_push_projected(ev, content, retention_days, &[], |_, _| Ok(()))
     }
 
     pub(crate) fn store_push_projected(
@@ -1316,11 +1329,12 @@ impl Db {
         ev: &PushEventInsert,
         content: &str,
         retention_days: i64,
+        legacy_keys: &[String],
         project: impl FnOnce(&Connection, i64) -> Result<(), String>,
     ) -> Result<(i64, bool), String> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let scoped = Self::push_key(&tx, ev).map_err(|e| e.to_string())?;
+        let (scoped, tombstone_keys) = Self::push_key(&tx, ev, legacy_keys).map_err(|e| e.to_string())?;
         if ev.msg_type != Some(501) {
             let (id, duplicate) = Self::insert_push_event(&tx, ev, scoped.as_deref())?;
             if !duplicate {
@@ -1329,16 +1343,26 @@ impl Db {
             tx.commit().map_err(|e| e.to_string())?;
             return Ok((id, duplicate));
         }
-        let expired_id: Option<i64> = tx
-            .query_row(
-                "SELECT event_id FROM expired_sms_keys WHERE dedupe_key IN (?1,?3) AND expires_ts>?2 LIMIT 1",
-                params![scoped, ev.received_ts,ev.dedupe_key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        if let Some(id) = expired_id {
-            return Ok((id, true));
+        for key in tombstone_keys {
+            let expired: Option<(i64,i64)> = tx.query_row(
+                "SELECT event_id,expires_ts FROM expired_sms_keys WHERE dedupe_key=?1 AND expires_ts>?2",
+                params![key, ev.received_ts], |r| Ok((r.get(0)?,r.get(1)?)),
+            ).optional().map_err(|e| e.to_string())?;
+            if let Some((id,expires)) = expired {
+                // Safely promote an identified prior key to the stable scope
+                // without extending its retention. A later DHCP move can
+                // then deduplicate even after the historical event is purged.
+                if let Some(primary)=&scoped {
+                    tx.execute(
+                        "INSERT INTO expired_sms_keys(dedupe_key,event_id,expires_ts) VALUES(?1,?2,?3)
+                         ON CONFLICT(dedupe_key) DO UPDATE SET event_id=excluded.event_id,expires_ts=excluded.expires_ts
+                         WHERE expired_sms_keys.expires_ts<=?4",
+                        params![primary,id,expires,ev.received_ts],
+                    ).map_err(|e|e.to_string())?;
+                }
+                tx.commit().map_err(|e|e.to_string())?;
+                return Ok((id, true));
+            }
         }
         let (id, duplicate) = Self::insert_push_event(&tx, ev, scoped.as_deref())?;
         let cutoff = if retention_days > 0 {
@@ -1374,36 +1398,84 @@ impl Db {
         Ok((id, duplicate))
     }
 
-    // Older hashes did not distinguish devices when devId was missing.
-    // Preserve exact retries without renaming keys or rewriting historical rows.
-    fn push_key(conn: &Connection, ev: &PushEventInsert) -> rusqlite::Result<Option<String>> {
+    // Previously source-prefixed hashes for registered devices lacking devId
+    // depend on their old IP. The instance is stable; consult actual recorded
+    // source IPs only for this same registered instance (bounded DHCP history).
+    pub(crate) fn push_sources_for_instance(&self, id: i64, instance: &str) -> Result<Vec<String>, String> {
+        if instance.is_empty() { return Ok(Vec::new()); }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_ip FROM push_events WHERE device_id=?1 AND instance_id=?2 AND source_ip<>'' GROUP BY source_ip ORDER BY MAX(id) DESC LIMIT 128"
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![id, instance], |r| r.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<String>>>().map_err(|e| e.to_string())
+    }
+
+    // Match legacy rows only when the stored registration instance or the
+    // exact unknown source+devId matches. Old unbound device-only tombstones
+    // cannot establish source identity and deliberately do not suppress SMS.
+    fn push_key(conn: &Connection, ev: &PushEventInsert, legacy_keys: &[String]) -> rusqlite::Result<(Option<String>, Vec<String>)> {
         use sha2::{Digest, Sha256};
-        let old = ev.dedupe_key.trim();
-        if old.is_empty() {
-            return Ok(None);
-        }
-        let same_legacy: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM push_events WHERE dedupe_key=?1 AND
-              ( (COALESCE(instance_id,'')<>'' AND instance_id=?2)
-                OR (COALESCE(instance_id,'')='' AND
-                    ((?3<>'' AND dev_id_text=?3) OR (?3='' AND source_ip=?4)))))",
-            params![old, ev.instance_id, ev.dev_id_text, ev.source_ip],
-            |r| r.get(0),
-        )?;
-        if same_legacy {
-            return Ok(Some(old.to_owned()));
-        }
+        let base = ev.dedupe_key.trim();
+        if base.is_empty() { return Ok((None, Vec::new())); }
         let scope = if !ev.instance_id.is_empty() {
             format!("instance:{}", ev.instance_id)
+        } else {
+            format!("unbound:{}:{}:{}", ev.source_ip, ev.dev_id_text.len(), ev.dev_id_text)
+        };
+        // Match the historical suffixes as well as the unscoped pre-5.8 rows.
+        let old_scope = if !ev.instance_id.is_empty() {
+            scope.clone()
         } else if !ev.dev_id_text.is_empty() {
             format!("device:{}", ev.dev_id_text)
         } else {
             format!("source:{}", ev.source_ip)
         };
-        Ok(Some(format!(
-            "{old}|{:x}",
-            Sha256::digest(scope.as_bytes())
-        )))
+        let scoped_key = |base: &str, scope: &str| format!("{base}|{:x}", Sha256::digest(scope.as_bytes()));
+        let primary = scoped_key(base, &scope);
+        let mut tombstones = Vec::new();
+        let mut existing = None;
+        for candidate in std::iter::once(base).chain(legacy_keys.iter().map(String::as_str)) {
+            let current = scoped_key(candidate, &scope);
+            let old = scoped_key(candidate, &old_scope);
+            // The instance suffix is trustworthy regardless of base format.
+            // For unresolved events only the new scope, or the ca99705 source-
+            // prefixed primary hash, provides enough identity to use tombstones.
+            tombstones.push(current.clone());
+            if !ev.instance_id.is_empty() || candidate == base {
+                if !tombstones.contains(&old) { tombstones.push(old.clone()); }
+            }
+            if ev.instance_id.is_empty() && candidate == base && !legacy_keys.is_empty() {
+                tombstones.push(candidate.to_string());
+            }
+            for key in [current, old, candidate.to_owned()] {
+                let matches: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM push_events WHERE dedupe_key=?1 AND
+                     ((?2<>'' AND COALESCE(instance_id,'')=?2) OR
+                      (?2='' AND COALESCE(instance_id,'')='' AND COALESCE(dev_id_text,'')=?3 AND COALESCE(source_ip,'')=?4)))",
+                    params![key, ev.instance_id, ev.dev_id_text, ev.source_ip],
+                    |r| r.get(0),
+                )?;
+                if matches && existing.is_none() { existing = Some(key); }
+            }
+        }
+        if let Some(matched)=existing {
+            if matched != primary {
+                // Keep the event and its projections unchanged; rename only
+                // the key proved to represent this exact source/instance.
+                // This makes later retention tombstones independent of IP.
+                let occupied: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM push_events WHERE dedupe_key=?1)",
+                    [&primary], |r|r.get(0),
+                )?;
+                if !occupied {
+                    conn.execute("UPDATE push_events SET dedupe_key=?1 WHERE dedupe_key=?2", params![primary,matched])?;
+                    return Ok((Some(primary), tombstones));
+                }
+            }
+            return Ok((Some(matched), tombstones));
+        }
+        Ok((Some(primary), tombstones))
     }
 
     fn insert_push_event(
@@ -1613,7 +1685,7 @@ impl Db {
         let model_new = upd.model.clone().or(split_model);
         let fw_new = split_fw.or_else(|| upd.firmware_version.clone());
         let updated = conn.execute(
-            "UPDATE devices SET sim1number=?2, sim1operator=?3, sim1signal=?4,              sim1_status=?5, sim1_plmn=?6,              sim2number=?7, sim2operator=?8, sim2signal=?9,              sim2_status=?10, sim2_plmn=?11,              model=?12, firmware_version=?13, current_wifi=?14, wifi_signal=?15              WHERE id=?1 AND instance_id=?16 AND ip=?17 AND COALESCE(port,80)=?18",
+            "UPDATE devices SET sim1number=?2, sim1operator=?3, sim1signal=?4,              sim1_status=?5, sim1_plmn=?6,              sim2number=?7, sim2operator=?8, sim2signal=?9,              sim2_status=?10, sim2_plmn=?11,              model=?12, firmware_version=?13, current_wifi=?14, wifi_signal=?15              WHERE id=?1 AND instance_id=?16 AND ip=?17 AND COALESCE(port,80)=?18 AND COALESCE(last_seen_source,'')<>'identity_conflict'",
             params![
                 id,
                 pick(&upd.sim1number, &cur.sim1number),
@@ -1629,7 +1701,7 @@ impl Db {
                 pick(&model_new, &cur.model),
                 pick(&fw_new, &cur.firmware_version),
                 match &upd.current_wifi {
-                    Some(v) => v.trim().to_string(),
+                    Some(v) => v.clone(),
                     None => cur.current_wifi.clone(),
                 },
                 upd.wifi_signal.unwrap_or(cur.wifi_signal),

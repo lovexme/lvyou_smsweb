@@ -34,6 +34,7 @@ struct FakeState {
     write_count: Mutex<u32>,
     last_write_propf: Mutex<Option<String>>,
     oversized_response: Mutex<bool>,
+    oversized_preflight_response: Mutex<bool>,
 }
 
 #[derive(Clone)]
@@ -84,7 +85,8 @@ async fn fake_mgr_post(
     if let Some(r) = digest_guard(&headers) {
         return r;
     }
-    if *st.oversized_response.lock().unwrap() {
+    if (*st.oversized_response.lock().unwrap() && q.get("a").map(String::as_str)==Some("getHtmlData_propfMgr"))
+        || (*st.oversized_preflight_response.lock().unwrap() && q.get("a").map(String::as_str)==Some("getHtmlData_passwdMgr")) {
         return (StatusCode::OK, "x".repeat(2 * 1024 * 1024 + 1024)).into_response();
     }
     match q.get("a").map(|s| s.as_str()) {
@@ -118,6 +120,7 @@ async fn spawn_fake(config: &str) -> FakeDevice {
         write_count: Mutex::new(0),
         last_write_propf: Mutex::new(None),
         oversized_response: Mutex::new(false),
+        oversized_preflight_response: Mutex::new(false),
     });
     let app = Router::new()
         .route("/mgr", post(fake_mgr_post))
@@ -636,6 +639,24 @@ async fn oversized_device_response_is_rejected() {
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(v["configs"][0]["ok"], json!(false), "{raw}");
     assert_eq!(v["configs"][0]["error"], json!("设备应答过大"), "{raw}");
+}
+
+#[tokio::test]
+async fn oversized_identity_preflight_blocks_config_and_write() {
+    let mut fx = fixture().await;
+    let fake = spawn_fake(SAMPLE_CONFIG).await;
+    *fake.state.oversized_preflight_response.lock().unwrap() = true;
+    let id=fx.add_device(&fake);
+    let (_,v,raw)=fx.post("/api/devices/batch/config/read",json!({"device_ids":[id]})).await;
+    assert_eq!(v["configs"][0]["ok"], false,"{raw}");
+    assert_eq!(v["configs"][0]["error"], "设备返回格式异常，无法确认结果","{raw}");
+    assert!(v["configs"][0].get("config").is_none(),"{raw}");
+    let (_,v,raw)=fx.post("/api/devices/batch/config/preview",json!({
+        "device_ids":[id],"pattern":"dev1","replacement":"node","flags":""
+    })).await;
+    assert_eq!(v["previews"][0]["ok"], false,"{raw}");
+    assert_eq!(fake.write_count(),0);
+    assert_eq!(fx.snapshot_count(id),0);
 }
 
 #[tokio::test]

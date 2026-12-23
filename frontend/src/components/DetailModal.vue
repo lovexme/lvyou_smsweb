@@ -20,6 +20,7 @@
           </div>
           <div class="detail-item"><span class="detail-label">最近在线</span><span>{{ lastSeenText }}</span></div>
           <div class="detail-item"><span class="detail-label">在线来源</span><span>{{ lastSeenSourceText }}</span></div>
+          <div class="detail-item"><span class="detail-label">硬件身份</span><span>{{ device.identity_conflict ? '身份冲突，请重新扫描' : detail.identity_verified === true ? '设备实时身份已核实' : '未实时核实' }}</span></div>
           <div class="detail-item"><span class="detail-label">最后心跳</span><span>{{ lastHeartbeatText }}</span></div>
           <!-- v5.1.1 复核 06：型号与固件分开、PLMN 与运营商分开，
                当前 WiFi/信号来自详情 current_wifi/signal（可能为空） -->
@@ -213,7 +214,7 @@ const deviceForWifi = computed(() => ({
 }))
 const wifiItems = computed(() => (Array.isArray(props.detail.wifilist) ? props.detail.wifilist : []))
 
-const lastSeenSourceText = computed(() => ({ heartbeat: '推送心跳', probe: '主动探活', scan: '扫描发现' }[device.value.lastSeenSource] || '-'))
+const lastSeenSourceText = computed(() => ({ heartbeat: '推送心跳', probe: '主动探活', scan: '扫描发现', identity_conflict: '设备身份冲突' }[device.value.lastSeenSource] || '-'))
 const lastHeartbeatText = computed(() => {
   const ts = Number(device.value.lastHeartbeatTs)
   return ts ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }) : '-'
@@ -281,7 +282,7 @@ function kvEntries(value) {
 
 // Esc 关闭详情；确认/输入弹窗打开时 Esc 归该弹窗，不连带关详情
 function onKeydown(e) {
-  if (e.key !== 'Escape') return
+  if (e.defaultPrevented || e.key !== 'Escape') return
   if (dialogStore.confirmState || dialogStore.promptState) return
   emit('close')
 }

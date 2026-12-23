@@ -30,7 +30,7 @@
           <strong>#{{ r.id }} · {{ kind(r) }}</strong>
           <p>{{ time(r) }} · {{ versionStatus(r) }} {{ r.restorable ? '' : '· 设备身份不匹配或旧版快照' }}</p>
         </div>
-        <button class="toolbar-btn" :disabled="busy || !r.restorable" @click="compare(r)">对比当前配置</button>
+        <button class="toolbar-btn" :disabled="busy || !confirmed || !r.restorable" @click="compare(r)">对比当前配置</button>
         <div v-if="diff?.id === r.id" class="diff">
           <strong>{{ diff.changed ? '恢复后将发生以下变化' : '配置相同，无需恢复' }}</strong>
           <template v-if="diff.changed">
@@ -42,12 +42,13 @@
         </div>
       </li>
     </ul>
-    <button v-if="more" class="toolbar-btn" :disabled="!!busy" @click="load(true)">更早的版本</button>
+    <button v-if="more" class="toolbar-btn" :disabled="!!busy || !confirmed" @click="load(true)">更早的版本</button>
   </section>
 </template>
 <script setup>
 import { onMounted, onUnmounted, ref } from 'vue'
 import { api, errText } from '../api/client'
+import { validateBackupAction } from '../utils/responseContracts'
 import { fetchDevicesPage } from '../api/endpoints'
 import { useDialogStore } from '../stores'
 import { registerSessionReset } from '../utils/sessionReset'
@@ -55,9 +56,22 @@ import { registerSessionReset } from '../utils/sessionReset'
 const dialog = useDialogStore()
 let generation = 0
 const active = seq => generation === seq
-const unregisterReset = registerSessionReset(() => { generation++ })
+const unregisterReset = registerSessionReset(() => {
+  generation++
+  loadedInstance = null
+  diff.value = null
+  devices.value = []
+  deviceId.value = 0
+  rows.value = []
+  page.value = 1
+  pages.value = 0
+  q.value = ''
+  more.value = confirmed.value = false
+  busy.value = error.value = notice.value = ''
+})
 onUnmounted(() => { generation++; unregisterReset() })
 const diff = ref(null)
+let loadedInstance = null
 const changes = { added:'新增', removed:'删除', modified:'修改' }
 const templates = { added:'新增', removed:'将删除当前模板', modified:'替换', same:'无变化' }
 const versionStatus = r => ({
@@ -93,13 +107,14 @@ const post = (action, args) => {
   if (!selected?.instance_id) return Promise.reject(new Error('缺少设备身份，请重新查找设备'))
   return api.post('/api/config/backups/' + action,
     { device_id: selected.id, expected_instance_id: selected.instance_id, ...args },
-    { timeout: 120000 }).then(resp => resp.data)
+    { timeout: 120000 }).then(resp => validateBackupAction(action, resp.data))
 }
 function invalidateSelection(e) {
   if (e?.response?.status !== 409) return
   rows.value = []
   diff.value = null
   more.value = confirmed.value = false
+  loadedInstance = null
 }
 
 async function search(n) {
@@ -115,6 +130,7 @@ async function search(n) {
     pages.value = data.pages
     page.value = data.page
     deviceId.value = 0
+    loadedInstance = null
     rows.value = []
     more.value = confirmed.value = false
   } catch (e) {
@@ -130,23 +146,34 @@ function changeDevice() {
 async function load(append) {
   const seq = generation
   error.value = ''
+  const selected = devices.value.find(d => d.id === deviceId.value)
+  const identity = selected?.instance_id || null
+  const same = identity !== null && loadedInstance === identity
   if (!append) {
     diff.value = null
-    rows.value = []
-    more.value = confirmed.value = false
+    // Same-device refresh retains the last verified list but disables actions
+    // until a valid envelope arrives. Never show another device's snapshots.
+    if (!same) {
+      rows.value = []
+      more.value = false
+    }
+    confirmed.value = false
   }
-  if (!deviceId.value) return
+  if (!deviceId.value) { loadedInstance = null; return }
   busy.value = '正在读取版本…'
   try {
     const data = await post('list', append ? { before:rows.value.at(-1).id } : {})
     if (!active(seq)) return
-    rows.value = [...rows.value, ...data.items]
+    rows.value = append ? [...rows.value, ...data.items] : data.items
+    loadedInstance = identity
     confirmed.value = data.confirmed
     more.value = data.more
   } catch (e) {
     if (!active(seq)) return
     invalidateSelection(e)
-    error.value = errText(e, '读取版本失败，请重新查找设备')
+    confirmed.value = false
+    error.value = errText(e, '读取版本失败，请重新查找设备') +
+      (rows.value.length ? '（暂时显示上次列表，操作已暂停）' : '')
   } finally { if (active(seq)) busy.value = '' }
 }
 

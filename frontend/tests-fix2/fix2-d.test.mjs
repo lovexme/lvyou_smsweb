@@ -108,6 +108,8 @@ test('auth restore() ignores stale checkAuth results after login or logout', asy
     advanceSessionGeneration() {},
     setCsrfCookieName() {},
     hasPendingLogout: () => false,
+    pendingLogoutMarker: () => null,
+    validSessionGeneration: () => false,
     setPendingLogout() {},
     checkAuth: () => ++checkCount === 2
       ? Promise.resolve({ ok: true, username: 'admin' })

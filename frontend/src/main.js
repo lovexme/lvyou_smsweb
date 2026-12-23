@@ -4,6 +4,7 @@ import App from './App.vue'
 import router, { setAuthStore } from './router'
 import { useAuthStore } from './stores'
 import { setUnauthorizedHandler } from './api/client'
+import { LOGOUT_PENDING_KEY } from './api/auth'
 import { loadTheme } from './composables/useTheme'
 import './styles/app.css'
 
@@ -19,6 +20,15 @@ setAuthStore(authStore)
 setUnauthorizedHandler(() => {
   const transitioned = authStore.handleUnauthorized()
   if (transitioned && router.currentRoute.value.path !== '/login') {
+    router.push('/login')
+  }
+})
+
+// Synchronize logout intent across tabs sharing the same origin. An event
+// affects only its bound session; the store re-reads authoritative storage.
+window.addEventListener('storage', event => {
+  if (event.key !== LOGOUT_PENDING_KEY && event.key !== null) return
+  if (authStore.handleLogoutStorageChange() && router.currentRoute.value.path !== '/login') {
     router.push('/login')
   }
 })

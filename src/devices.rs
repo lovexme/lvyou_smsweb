@@ -17,7 +17,7 @@
 //!   后续扫描实现调用 `Db::insert_device` 时，`NewDevice.user/passwd`
 //!   必须是探测成功的那组，重扫不得用默认凭据覆盖已存非默认凭据。
 
-use crate::ctrl::{CtrlError, DeviceTarget};
+use crate::ctrl::{CtrlError, CtrlOutcome, DeviceTarget};
 use crate::error::ApiError;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
@@ -216,7 +216,7 @@ impl DeviceRecord {
     }
 
     pub fn derived_status_window(&self, now: i64, window_secs: i64) -> &'static str {
-        if self.ip.starts_with("__stale_") { "offline" } else { derived_status_with_window(self.last_seen, now, window_secs) }
+        if self.ip.starts_with("__stale_") || self.last_seen_source == IDENTITY_CONFLICT { "offline" } else { derived_status_with_window(self.last_seen, now, window_secs) }
     }
 
     /// 转 ctrl 层目标。user/passwd 为空时回落原版默认 admin/admin
@@ -329,6 +329,7 @@ impl DeviceRecord {
             "lastHeartbeatTs": self.last_heartbeat_ts,
             "identityUnconfirmed": self.identity_unconfirmed,
             "identity_unconfirmed": self.identity_unconfirmed,
+            "identity_conflict": self.last_seen_source == IDENTITY_CONFLICT,
             "created": self.created,
             "model": model,
             "firmware": firmware,
@@ -372,6 +373,127 @@ impl DeviceRecord {
             _ => true,
         };
         eq(dev_id, &self.dev_id) && mac_ok && eq(ip, &self.ip)
+    }
+}
+
+/// Physical evidence from a device response. Scan records may use the IP
+/// address as an identity placeholder when legacy firmware omits devId.
+fn extract_dev_ids(v: &Value) -> Vec<String> {
+    let Some(obj) = v.as_object() else { return Vec::new(); };
+    ["devId", "DEV_ID", "dev_id", "deviceId"].iter().filter_map(|key| {
+        match obj.get(*key) {
+            Some(Value::String(s)) => {
+                let s = s.trim();
+                (!s.is_empty() && s.chars().count() <= 128 && !s.chars().any(char::is_control)).then(||s.to_owned())
+            }
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        }
+    }).collect()
+}
+
+pub(crate) fn extract_consistent_dev_id(values: &[&Value]) -> Result<Option<String>, ()> {
+    let ids: Vec<_> = values.iter().flat_map(|value| extract_dev_ids(value)).collect();
+    let Some(first) = ids.first() else { return Ok(None); };
+    if ids.iter().any(|id| id != first) { return Err(()); }
+    Ok(Some(first.clone()))
+}
+
+pub(crate) const IDENTITY_CONFLICT: &str = "identity_conflict";
+
+/// Check the actual response BEFORE using any data or refreshing online state.
+/// Explicit mismatches quarantine the saved endpoint, never silently rebind it.
+/// Legacy firmware may omit identity; reachability alone is not verified identity.
+/// A previously quarantined endpoint requires an explicit rescan. Old
+/// in-flight matching replies cannot clear a newly observed conflict.
+pub(crate) fn verify_response_identity(
+    state: &crate::AppState,
+    dev: &DeviceRecord,
+    outcome: &CtrlOutcome,
+) -> Result<bool, ApiError> {
+    verify_reported_identity(state, dev, &[&outcome.raw, &outcome.value])
+}
+
+/// Same rule for authenticated Digest endpoints whose JSON data contains DEV_ID.
+pub(crate) fn verify_reported_identity(
+    state: &crate::AppState,
+    dev: &DeviceRecord,
+    values: &[&Value],
+) -> Result<bool, ApiError> {
+    let stored = dev.dev_id.trim();
+    let known = !stored.is_empty() && stored != dev.ip;
+    let ids: Vec<_> = values.iter().flat_map(|value| extract_dev_ids(value)).collect();
+    let contradictory = ids.first().is_some_and(|first| ids.iter().any(|id| id != first));
+    let mismatch = contradictory || (known && ids.iter().any(|id| id != stored));
+    let matched = known && !mismatch && ids.iter().any(|id| id == stored);
+    let db_err = |_| ApiError::internal("无法确认设备身份");
+    if mismatch {
+        if state.db.mark_identity_conflict(dev).map_err(db_err)? {
+            state.ctrl.clear_cached_token(&dev.to_target());
+        }
+        return Err(ApiError::new(StatusCode::CONFLICT,
+            "设备实际身份与登记不一致，已暂停该地址操作，请重新扫描确认"));
+    }
+    let current = state.db.get_device(dev.id).map_err(db_err)?
+        .filter(|current| current.instance_id == dev.instance_id && current.ip == dev.ip
+            && current.port == dev.port && current.dev_id == dev.dev_id
+            && current.user == dev.user && current.passwd == dev.passwd)
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "设备已变化，请重新选择"))?;
+    if current.last_seen_source == IDENTITY_CONFLICT {
+        return Err(ApiError::new(StatusCode::CONFLICT,
+            "设备身份冲突尚未解除，请重新扫描确认"));
+    }
+    Ok(matched)
+}
+
+/// Before sending a command whose response does not necessarily carry an
+/// identity, query the cheap ping command. Unavailable legacy ping does not
+/// prove identity (false), but retains prior compatibility. Explicit mismatch
+/// and already-quarantined endpoints fail closed.
+pub(crate) async fn verify_physical_target(
+    state: &crate::AppState,
+    dev: &DeviceRecord,
+) -> Result<bool, ApiError> {
+    fn unsupported(error: &CtrlError) -> bool {
+        match error {
+            CtrlError::Http { status: 404 | 405 | 501, .. } => true,
+            CtrlError::BusinessFailed { code: None | Some(101), .. } => true,
+            // Some old Digest-only firmware returns HTML or no TOKEN for
+            // passwdMgr. A subsequent authenticated legacy request still
+            // enforces the existing Digest verification; this is not a
+            // positive identity verification.
+            CtrlError::Malformed(detail) => detail.contains("passwdMgr"),
+            _ => false,
+        }
+    }
+    let ping = state.ctrl.call(&dev.to_target(), "ping", &[]).await;
+    match &ping {
+        Ok(outcome) if !extract_dev_ids(&outcome.raw).is_empty() || !extract_dev_ids(&outcome.value).is_empty() => {
+            if verify_response_identity(state, dev, outcome)? { return Ok(true); }
+        },
+        Ok(_) => {}
+        Err(e) if unsupported(e) => {}
+        Err(e) => return Err(ctrl_error_to_api(e.clone())),
+    }
+    // A functioning ping can omit devId on legacy firmware. Try one
+    // read-only stat before a sensitive operation instead of treating
+    // silence as a proven identity. This does not affect periodic probes.
+    match state.ctrl.call(&dev.to_target(), "stat", &[]).await {
+        Ok(outcome) => verify_response_identity(state, dev, &outcome),
+        Err(e) if unsupported(&e) => {
+            let current = state.db.get_device(dev.id)
+                .map_err(|_| ApiError::internal("无法确认设备身份"))?
+                .filter(|current| current.instance_id == dev.instance_id && current.ip == dev.ip
+                    && current.port == dev.port && current.dev_id == dev.dev_id
+                    && current.user == dev.user && current.passwd == dev.passwd)
+                .ok_or_else(|| ApiError::new(StatusCode::CONFLICT,"设备已变化，请重新选择"))?;
+            if current.last_seen_source == IDENTITY_CONFLICT {
+                Err(ApiError::new(StatusCode::CONFLICT,"设备身份冲突尚未解除，请重新扫描确认"))
+            } else {
+                Ok(false)
+            }
+        }
+        Err(e) => Err(ctrl_error_to_api(e)),
     }
 }
 
@@ -450,12 +572,17 @@ const SENSITIVE_KEYS: &[&str] = &[
     "auth",
     "sign",
     "pwd",
+    "wps",
     "key",
 ];
 
 fn is_sensitive_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase().replace('-', "_");
+    let normalized = k.replace('_', "");
     SENSITIVE_KEYS.contains(&k.as_str())
+        || ["signkey", "sendkey", "devicekey"].iter().any(|suffix| {
+            normalized.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with(suffix)
+        })
         || k.ends_with("_token")
         || k.ends_with("password")
         || k.ends_with("_secret")
@@ -500,18 +627,27 @@ pub(crate) fn sensitive_text_spans(input: &str) -> Vec<(String, std::ops::Range<
         if i == 0 || !is_word_byte(lb[i - 1]) {
             // Match the complete key, including compound keys handled by
             // structured redaction. Never match a substring inside a word.
+            let encoded_boundary = i == 0 || matches!(bytes[i - 1], b'?' | b'&' | b';');
             let mut key_end = i;
-            while key_end < bytes.len()
-                && (is_word_byte(bytes[key_end]) || bytes[key_end] == b'-')
-            {
-                key_end += 1;
+            while key_end < bytes.len() {
+                if is_word_byte(bytes[key_end]) || bytes[key_end] == b'-' {
+                    key_end += 1;
+                } else if encoded_boundary && bytes[key_end] == b'%' && key_end + 2 < bytes.len()
+                    && bytes[key_end + 1].is_ascii_hexdigit() && bytes[key_end + 2].is_ascii_hexdigit() {
+                    key_end += 3;
+                } else { break; }
             }
-            if key_end > i && is_sensitive_key(&input[i..key_end]) {
+            let raw_key = &input[i..key_end];
+            // Only decode well-formed URL/form keys in their own boundary.
+            // Do not percent-decode values or arbitrary JSON/log substrings.
+            let encoded = encoded_boundary && raw_key.contains('%');
+            let key = if encoded { crate::ctrl::pct_decode(raw_key) } else { raw_key.to_owned() };
+            if key_end > i && is_sensitive_key(&key) {
                 let mut k = key_end;
                 while k < bytes.len() && matches!(bytes[k], b'"' | b'\'' | b' ' | b'\t') {
                     k += 1;
                 }
-                if k < bytes.len() && matches!(bytes[k], b'=' | b':') {
+                if k < bytes.len() && (bytes[k] == b'=' || (!encoded && bytes[k] == b':')) {
                     k += 1;
                     while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
                         k += 1;
@@ -521,7 +657,7 @@ pub(crate) fn sensitive_text_spans(input: &str) -> Vec<(String, std::ops::Range<
                         k += 1;
                         Some(q)
                     } else { None };
-                    let authorization = input[i..key_end].eq_ignore_ascii_case("authorization");
+                    let authorization = key.eq_ignore_ascii_case("authorization");
                     // Preserve the Bearer scheme for diagnostics, but redact all
                     // token material. Digest/Basic credentials are redacted entirely.
                     if authorization && quote.is_none() && lb[k..].starts_with(b"bearer ") {
@@ -544,7 +680,7 @@ pub(crate) fn sensitive_text_spans(input: &str) -> Vec<(String, std::ops::Range<
                         k += 1;
                     }
                     if k > start {
-                        spans.push((input[i..key_end].to_ascii_lowercase(), start..k));
+                        spans.push((key.to_ascii_lowercase(), start..k));
                         i = k;
                         matched = true;
                     }
@@ -916,7 +1052,7 @@ pub fn decode_ssid(raw: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).trim().to_string()
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// 号码字段防御：设备偶把状态词塞进号码/运营商字段时不当号码落库。
@@ -1215,6 +1351,14 @@ mod tests {
             "monkey=banana&token=&a=1"
         );
         assert_eq!(redact_sensitive_text("普通日志一行"), "普通日志一行");
+        assert_eq!(
+            redact_sensitive_text("https://fixture.invalid/?%74oken=fixture-secret&api%5fkey=secret2&normal=value"),
+            "https://fixture.invalid/?%74oken=***&api%5fkey=***&normal=value"
+        );
+        assert_eq!(
+            redact_sensitive_text("wps=wifi-secret&signKey1=sign-secret&WDF_SIGN_KEY2=another&BARK_DEVICE_KEY0=key"),
+            "wps=***&signKey1=***&WDF_SIGN_KEY2=***&BARK_DEVICE_KEY0=***"
+        );
     }
 
     #[test]

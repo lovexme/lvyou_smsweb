@@ -821,3 +821,57 @@ async fn config_preview_concurrent_consume_single_winner() {
     let cfg = fx.mock.config_text.lock().unwrap().clone();
     assert!(cfg.contains("\"name\":\"node1\""), "{cfg}");
 }
+
+#[tokio::test]
+async fn physical_replacement_blocks_config_and_forward_before_device_write() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    let original = fx.state.db.get_device(id).unwrap().unwrap();
+    // Mock hardware retains a real known devId; DB registration is for A.
+    // No hardware is accessed outside this loopback synthetic fixture.
+    fx.state.db.lock_conn().execute("UPDATE devices SET devId='registration-A' WHERE id=?1",[id]).unwrap();
+    let forward_body=json!({"device_ids":[id],"expected_instances":{
+      (id.to_string()):original.instance_id.clone()
+    },"confirm":true,"forwardUrl":"https://example.com/new","notifyUrl":""});
+    let (_, v, raw)=post_owned(fx.app.clone(),fx.cookie.clone(),fx.csrf.clone(),
+      "/api/devices/batch/forward".into(),forward_body).await;
+    assert_eq!(v["results"][0]["ok"],false,"{raw}");
+    assert_eq!(v["results"][0]["status"],"failed","{raw}");
+    assert!(v["results"][0]["error"].as_str().unwrap_or("").contains("身份"),"{raw}");
+    let (_,v,raw)=post_owned(fx.app.clone(),fx.cookie.clone(),fx.csrf.clone(),
+      "/api/devices/batch/config/read".into(),json!({"device_ids":[id]})).await;
+    assert_eq!(v["configs"][0]["ok"],false,"{raw}");
+    assert_eq!(fx.mock.forward_config.lock().unwrap().len(),0);
+}
+
+#[tokio::test]
+async fn new_identity_conflict_after_snapshot_never_dispatches_or_rolls_back() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    let original = r#"{"wps":"fixture","uip":"192.168.1.1","name":"before"}"#;
+    *fx.mock.config_text.lock().unwrap()=original.into();
+    let mut payload=json!({"device_ids":[id],"pattern":"before","replacement":"after","flags":""});
+    let (status,preview,raw)=post_owned(fx.app.clone(),fx.cookie.clone(),fx.csrf.clone(),
+      "/api/devices/batch/config/preview".into(),payload.clone()).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(preview["previews"][0]["ok"],true,"{raw}");
+    payload["preview_id"]=preview["preview_id"].clone();
+    // Deterministically model an independently observed identity conflict
+    // immediately after the snapshot is saved and before write preflight.
+    fx.state.db.lock_conn().execute_batch(
+        "CREATE TRIGGER quarantine_on_config_snapshot AFTER INSERT ON config_snapshots
+         BEGIN UPDATE devices SET last_seen_source='identity_conflict' WHERE id=NEW.device_id; END;"
+    ).unwrap();
+    let (_,v,raw)=post_owned(fx.app.clone(),fx.cookie.clone(),fx.csrf.clone(),
+      "/api/devices/batch/config/write".into(),payload).await;
+    let row=&v["results"][0];
+    assert_eq!(row["ok"],false,"{raw}");
+    assert_eq!(row["changed"],false,"{raw}");
+    assert!(row.get("rollback").is_none(), "no dispatch means no rollback: {raw}");
+    let sid=row["snapshot_id"].as_i64().unwrap();
+    let status:String=fx.state.db.lock_conn().query_row(
+      "SELECT status FROM config_snapshots WHERE id=?1",[sid],|r|r.get(0)).unwrap();
+    assert_eq!(status,"not_dispatched");
+    assert_eq!(fx.mock.config_text.lock().unwrap().as_str(),original);
+    assert!(!fx.mock.executed.lock().unwrap().iter().any(|cmd|cmd=="updateProf"));
+}

@@ -26,11 +26,11 @@ const dragDevice = ref(null)
 const dragOverId = ref(null)
 
 function sourceLabel(d) {
-  const m = { heartbeat: ' · 心跳', probe: ' · 探活', scan: ' · 扫描' }
+  const m = { heartbeat: ' · 心跳', probe: ' · 探活', scan: ' · 扫描', identity_conflict: ' · 身份冲突（请重新扫描）' }
   return m[d.lastSeenSource] || ''
 }
 function lastSeenTitle(d) {
-  const src = { heartbeat: '推送心跳', probe: '主动探活', scan: '扫描发现' }[d.lastSeenSource] || '未知来源'
+  const src = { heartbeat: '推送心跳', probe: '主动探活', scan: '扫描发现', identity_conflict: '设备身份冲突（请重新扫描）' }[d.lastSeenSource] || '未知来源'
   const hb = Number(d.lastHeartbeatTs) ? `；最后心跳 ${new Date(Number(d.lastHeartbeatTs) * 1000).toLocaleString('zh-CN', { hour12: false })}` : ''
   return `在线来源：${src}${hb}`
 }
@@ -112,7 +112,10 @@ function handleDrop(e, targetDevice) {
         <div class="card-status" :class="d.status">
           {{ d.status === 'online' ? '在线' : '离线' }}
         </div>
-        <div v-if="d.identityUnconfirmed" class="card-status identity-unconfirmed" title="扫描无身份佐证，旧预览已失效，请核对设备后重新预览">
+        <div v-if="d.identity_conflict" class="card-status identity-unconfirmed" title="设备返回的硬件身份与登记不符，请重新扫描核对">
+          身份冲突
+        </div>
+        <div v-else-if="d.identityUnconfirmed" class="card-status identity-unconfirmed" title="扫描无身份佐证，旧预览已失效，请核对设备后重新预览">
           身份未确认
         </div>
       </div>

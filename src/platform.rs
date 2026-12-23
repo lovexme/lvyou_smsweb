@@ -521,7 +521,7 @@ async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Resp
             };
         let (total, online): (i64, i64) = conn
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN substr(ip,1,8)<>'__stale_' AND lastSeen>0 AND lastSeen>=?1 \
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN substr(ip,1,8)<>'__stale_' AND COALESCE(last_seen_source,'')<>'identity_conflict' AND lastSeen>0 AND lastSeen>=?1 \
                  THEN 1 ELSE 0 END),0) FROM devices",
                 params![cutoff],
                 |r| Ok((r.get(0)?, r.get(1)?)),

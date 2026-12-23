@@ -342,7 +342,7 @@ fn ensure_tables(state: &AppState) -> ApiResult<()> {
 /// 密钥键名未知、未真机验证，宁可过打码，reveal 通道兜底）。
 /// `wps` 为原版写入保护必填键，推测 WiFi 密码类标量，一并打码。
 fn is_config_secret_key(key: &str) -> bool {
-    let k = key.trim().to_ascii_lowercase();
+    let k = key.trim().to_ascii_lowercase().replace(['_', '-'], "");
     if k == "wps" || k == "key" {
         return true;
     }
@@ -363,7 +363,7 @@ fn is_config_secret_key(key: &str) -> bool {
     ]
     .iter()
     .any(|s| k.contains(s))
-        || k.ends_with("_key")
+        || key.trim().to_ascii_lowercase().ends_with("_key")
 }
 
 /// url/webhook 类键名判定：不整值替换为 `***`（保留结构便于排查/编辑），
@@ -371,6 +371,12 @@ fn is_config_secret_key(key: &str) -> bool {
 fn is_config_url_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
     k.contains("url") || k.contains("webhook")
+}
+
+fn is_config_secret_query_key(raw: &str) -> bool {
+    // Query names can be percent-encoded on the wire. Both masking and the
+    // hidden-value write guard must recognize the identical decoded name.
+    is_config_secret_key(&crate::ctrl::pct_decode(raw))
 }
 
 /// url/webhook 值脱敏：复用 `redact_sensitive_text` 打码 query 参数与 Bearer，
@@ -395,7 +401,7 @@ fn redact_url_value(s: &str) -> String {
         let masked_query: String = query
             .split('&')
             .map(|pair| match pair.split_once('=') {
-                Some((k, v)) if !v.is_empty() && is_config_secret_key(k) => {
+                Some((k, v)) if !v.is_empty() && is_config_secret_query_key(k) => {
                     format!("{k}=***")
                 }
                 _ => pair.to_string(),
@@ -434,6 +440,7 @@ fn redact_json_value(v: &Value) -> Value {
 /// 配置全文打码：主段 JSON 递归打码（单行紧凑 JSON 保持紧凑形态、多行 JSON
 /// 保持 pretty 排版，响应带 redacted:true）；非 JSON 段与模板段做文本脱敏。
 fn redact_config(text: &str) -> String {
+    if config_main_json(text).is_none() { return "***".to_string(); }
     let (main, rest) = match text.split_once(SEPARATOR) {
         Some((m, r)) => (m, Some(r)),
         None => (text, None),
@@ -449,7 +456,7 @@ fn redact_config(text: &str) -> String {
             };
             serialized.unwrap_or_else(|_| "***".into())
         }
-        _ => redact_sensitive_text(main),
+        _ => return "***".to_string(),
     };
     match rest {
         Some(r) => format!("{main_redacted}\n{SEPARATOR}{}", redact_sensitive_text(r)),
@@ -475,11 +482,19 @@ fn http_client() -> &'static reqwest::Client {
 
 struct DevError {
     msg: String,
+    physical_error: bool,
+    post_dispatch_identity_error: bool,
 }
 
 impl DevError {
     fn new(msg: impl Into<String>) -> Self {
-        DevError { msg: msg.into() }
+        DevError { msg: msg.into(), physical_error: false, post_dispatch_identity_error: false }
+    }
+    fn physical(error: ApiError) -> Self {
+        Self { msg: error.detail, physical_error: true, post_dispatch_identity_error: false }
+    }
+    fn post_dispatch_identity(error: ApiError) -> Self {
+        Self { msg: error.detail, physical_error: false, post_dispatch_identity_error: true }
     }
 }
 
@@ -628,6 +643,20 @@ async fn probe_device(state: &AppState, dev: &DeviceRecord) -> Result<(), DevErr
     }
 }
 
+/// If the authenticated device returned a JSON identity, inspect it before
+/// treating the command as accepted. Empty/HTML legacy responses remain
+/// unknown, not identity evidence.
+fn check_write_response_identity(state:&AppState, dev:&DeviceRecord, text:&str) -> ApiResult<()> {
+    if unambiguous_json(text) {
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            crate::devices::verify_reported_identity(
+                state, dev, &[&value, value.get("data").unwrap_or(&Value::Null)],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// 应答 JSON 明确失败标记（修 F-02）；无标记/非 JSON 返回 None（不猜）。
 fn explicit_failure(text: &str) -> Option<String> {
     let v: Value = serde_json::from_str(text).ok()?;
@@ -646,6 +675,7 @@ fn explicit_failure(text: &str) -> Option<String> {
 /// 读配置：POST /mgr?a=getHtmlData_propfMgr，body 逐字复刻原版手拼
 /// 未编码 keys（device_client.py:123），取 data.PROPF（键不对称照抄）。
 async fn read_config(state: &AppState, dev: &DeviceRecord) -> Result<String, DevError> {
+    crate::devices::verify_physical_target(state, dev).await.map_err(DevError::physical)?;
     let body = br#"keys={"keys": ["PROPF_1_1_1"]}"#.to_vec();
     let (status, text) = digest_request(
         state,
@@ -659,6 +689,7 @@ async fn read_config(state: &AppState, dev: &DeviceRecord) -> Result<String, Dev
     if status != 200 {
         return Err(DevError::new("读取配置失败"));
     }
+    if !unambiguous_json(&text) { return Err(DevError::new("设备配置应答无效或含重复字段")); }
     let v: Value = serde_json::from_str(&text).map_err(|_| DevError::new("读取配置失败"))?;
     let success = match v.get("success") {
         Some(Value::Bool(b)) => *b,
@@ -672,7 +703,16 @@ async fn read_config(state: &AppState, dev: &DeviceRecord) -> Result<String, Dev
         .get("data")
         .and_then(|d| d.get("PROPF"))
         .ok_or_else(|| DevError::new("读取配置失败"))?;
-    let _ = state.db.touch_instance(dev, now_ts(), "probe");
+    crate::devices::verify_reported_identity(
+        state, dev, &[&v, v.get("data").unwrap_or(&Value::Null)],
+    ).map_err(DevError::physical)?;
+    match state.db.touch_instance(dev, now_ts(), "probe") {
+        Ok(true) => {},
+        Ok(false) => return Err(DevError::physical(ApiError::new(
+            StatusCode::CONFLICT, "读取后设备身份已变化，请重新选择",
+        ))),
+        Err(_) => return Err(DevError::new("读取配置后无法核对设备登记信息")),
+    }
     match propf {
         Value::String(s) => Ok(s.clone()),
         other => Ok(other.to_string()),
@@ -681,6 +721,8 @@ async fn read_config(state: &AppState, dev: &DeviceRecord) -> Result<String, Dev
 
 /// 写配置：POST /mgr?a=updateProf，form hidden 三字段 + propf 全文。
 async fn write_config(state: &AppState, dev: &DeviceRecord, content: &str) -> Result<(), DevError> {
+    if config_main_json(content).is_none() { return Err(DevError::new("主配置 JSON 无效或含重复字段，已阻止写入")); }
+    crate::devices::verify_physical_target(state, dev).await.map_err(DevError::physical)?;
     let body = form_body(&[
         ("hiddenWifi".into(), "1".into()),
         ("hiddenAdminPwd".into(), "1".into()),
@@ -689,6 +731,7 @@ async fn write_config(state: &AppState, dev: &DeviceRecord, content: &str) -> Re
     ]);
     let (status, text) =
         digest_request(state, dev, "POST", "/mgr?a=updateProf", Some(body), 10).await?;
+    check_write_response_identity(state, dev, &text).map_err(DevError::post_dispatch_identity)?;
     if status != 200 {
         return Err(DevError::new(format!("写入配置失败（HTTP {status}）")));
     }
@@ -702,7 +745,7 @@ async fn write_config(state: &AppState, dev: &DeviceRecord, content: &str) -> Re
 
 fn config_main_json(content: &str) -> Option<Map<String, Value>> {
     let main = content.split(SEPARATOR).next().unwrap_or("").trim();
-    if main.is_empty() {
+    if main.is_empty() || !unambiguous_json(main) {
         return None;
     }
     match serde_json::from_str::<Value>(main) {
@@ -715,9 +758,8 @@ fn config_main_json(content: &str) -> Option<Map<String, Value>> {
 fn validate_config_content(original: &str, replaced: &str) -> Option<&'static str> {
     let original_main = config_main_json(original);
     let replaced_main = config_main_json(replaced);
-    if original_main.is_some() && replaced_main.is_none() {
-        return Some("替换后开头主配置 JSON 无效，已阻止写入");
-    }
+    if original_main.is_none() { return Some("原主配置 JSON 无效或含重复字段，已阻止写入"); }
+    if replaced_main.is_none() { return Some("替换后开头主配置 JSON 无效或含重复字段，已阻止写入"); }
     if original_main.is_some() && original.contains(SEPARATOR) && !replaced.contains(SEPARATOR) {
         return Some("替换后消息模板分隔符丢失，已阻止写入");
     }
@@ -771,7 +813,7 @@ fn extract_url_sensitive_parts(s: &str) -> UrlSensitiveParts {
             query
                 .split('&')
                 .filter_map(|pair| match pair.split_once('=') {
-                    Some((k, v)) if !v.is_empty() && is_config_secret_key(k) => {
+                    Some((k, v)) if !v.is_empty() && is_config_secret_query_key(k) => {
                         Some((k.to_string(), v.to_string()))
                     }
                     _ => None,
@@ -1087,7 +1129,7 @@ fn apply_transform(
 /// serde_json::Value silently collapses duplicate object keys. Devices may
 /// interpret the first duplicate instead of the last, so cannot preview such
 /// documents unambiguously. Validate the main JSON recursively before masking.
-fn unambiguous_main(config: &str) -> bool {
+fn unambiguous_json(input: &str) -> bool {
     use serde::de::{self, MapAccess, SeqAccess, Visitor};
     struct UniqueJson;
     impl<'de> serde::Deserialize<'de> for UniqueJson {
@@ -1120,8 +1162,12 @@ fn unambiguous_main(config: &str) -> bool {
             d.deserialize_any(UniqueVisitor)
         }
     }
+    serde_json::from_str::<UniqueJson>(input.trim()).is_ok()
+}
+
+fn unambiguous_main(config: &str) -> bool {
     let main = config.split_once(SEPARATOR).map(|(m,_)| m).unwrap_or(config);
-    serde_json::from_str::<UniqueJson>(main.trim()).is_ok()
+    unambiguous_json(main)
 }
 
 /// Validate exactly the candidate which would be written. Produce the display
@@ -1554,6 +1600,10 @@ async fn config_read(
                         _ => return json!({"id":dev.id, "ip":dev.ip,"ok":false,"error":"设备身份已变化，请重新选择设备"}),
                     };
                     match read_config(&st, &dev).await {
+                    Ok(cfg) if !reveal && config_main_json(&cfg).is_none() => json!({
+                        "id": dev.id, "ip": dev.ip, "ok": false,
+                        "error": "主配置 JSON 无效或含重复字段，无法安全脱敏；如需诊断，请明确确认查看未打码配置"
+                    }),
                     Ok(cfg) => json!({
                         "id": dev.id, "ip": dev.ip, "ok": true,
                         "config": if reveal { cfg.clone() } else { redact_config(&cfg) },
@@ -1835,27 +1885,14 @@ fn set_snapshot_status(state: &AppState, snapshot_id: i64, status: &str) {
 /// 回读一致判定：精确相等，或主 JSON 语义相等且模板段 trim 后相等
 /// （容忍设备重排版；真机是否规范化未验证，严格相等为首选判据）。
 fn config_equivalent(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    let (am, ar) = match a.split_once(SEPARATOR) {
-        Some((m, r)) => (m, r),
-        None => (a, ""),
-    };
-    let (bm, br) = match b.split_once(SEPARATOR) {
-        Some((m, r)) => (m, r),
-        None => (b, ""),
-    };
-    if ar.trim() != br.trim() {
+    let (Some(am), Some(bm)) = (config_main_json(a), config_main_json(b)) else {
+        // Exact bytes alone do not prove equivalent device semantics when a
+        // malformed or duplicate-key document is ambiguous.
         return false;
-    }
-    match (
-        serde_json::from_str::<Value>(am.trim()),
-        serde_json::from_str::<Value>(bm.trim()),
-    ) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
-    }
+    };
+    let ar = a.split_once(SEPARATOR).map(|(_, r)| r).unwrap_or("");
+    let br = b.split_once(SEPARATOR).map(|(_, r)| r).unwrap_or("");
+    am == bm && ar.trim() == br.trim()
 }
 
 /// 单台写入全流程。返回逐台 result（不含任何配置原文/密钥）。
@@ -1962,6 +1999,16 @@ async fn commit_version(
     client_ip: &str,
 ) -> Value {
     let base = |ok: bool| json!({"id": dev.id, "ip": dev.ip, "ok": ok});
+    // Reject ambiguous configuration even if a pre-5.9 snapshot/preview
+    // could have stored it. No snapshot or device write before validation.
+    if let Some(reason) = validate_config_content(
+        if action == "config_restore" { &replaced } else { &original }, &replaced,
+    ).or_else(|| validate_config_content(&original, &original)) {
+        let mut v = base(false);
+        v["error"] = json!(reason);
+        v["changed"] = json!(false);
+        return v;
+    }
     // 写前快照落库；落库失败不写设备（无恢复点不冒险）。
     let snapshot_id = match insert_snapshot(state, preview_id, dev, &original, &sha256_hex(&replaced))
     {
@@ -1985,6 +2032,23 @@ async fn commit_version(
             v
         };
     if let Err(e) = write_config(state, dev, &replaced).await {
+        // A rejected physical preflight is definitively before dispatch.
+        // Never let rollback overwrite a coincidental external configuration.
+        if e.physical_error {
+            set_snapshot_status(state, snapshot_id, "not_dispatched");
+            let mut v = base(false);
+            v["changed"] = json!(false);
+            v["snapshot_id"] = json!(snapshot_id);
+            v["error"] = json!(e.msg);
+            return v;
+        }
+        // A write response from a different/changed registration is a
+        // post-dispatch uncertainty, not a claim that no command was sent.
+        // Never send another command to an unverified target to roll back.
+        if e.post_dispatch_identity_error {
+            return fail_with_rollback(state, "下发后设备身份冲突，结果未知，未尝试覆盖配置，请人工核查设备".into(),
+                "conflict", "rollback_conflict");
+        }
         // 下发失败：设备状态未知（可能已写入），尝试回滚并必检。
         return match rollback(state, dev, &original, &replaced).await {
             RollbackOutcome::Ok => fail_with_rollback(
@@ -2403,6 +2467,7 @@ pub fn classify_forward_response(http_status: u16, text: &str) -> (ForwardStatus
             Some(format!("转发配置失败（HTTP {http_status}）")),
         );
     }
+    if !unambiguous_json(text) { return (ForwardStatus::Unconfirmed, None); }
     let Ok(v) = serde_json::from_str::<Value>(text.trim()) else {
         // 空体 / HTML / 非 JSON：无成功证据
         return (ForwardStatus::Unconfirmed, None);
@@ -2724,44 +2789,27 @@ fn consume_enhanced_forward_preview(
     Ok(identities)
 }
 
-/// v5.2.1 P1-3 转发回读判定（不用子串）：解析 PROPF 主 JSON，
-/// 目标值须以完整字段值（标量精确相等，递归查找）出现，且保存
-/// 前基线中不存在该完整值（基线差异证明本次保存生效）；保存前
-/// 已是目标值时回读一致也不能证明本次保存 -> AlreadyAtTarget。
-/// 主 JSON 解析失败/基线缺失 -> Mismatch（不假确认）。
+/// A verified write must include every requested exact top-level field
+/// (including method and empty values), and differ from a complete baseline.
+/// We only know the form field mapping; unknown firmware layout is not proof.
 enum ReadbackVerdict {
     Verified,
     AlreadyAtTarget,
     Mismatch,
-    /// 无非空目标字段（如 method=0 关闭转发、清空 URL）：
-    /// 无可回读字段，只能靠设备明确成功标记确认。
     NoFields,
 }
 
-fn config_field_values(config: &str) -> Option<Vec<String>> {
-    let main = config.split(SEPARATOR).next().unwrap_or("").trim();
-    let v: Value = serde_json::from_str(main).ok()?;
-    fn collect(v: &Value, out: &mut Vec<String>) {
-        match v {
-            Value::Object(m) => {
-                for x in m.values() {
-                    collect(x, out);
-                }
-            }
-            Value::Array(a) => {
-                for x in a {
-                    collect(x, out);
-                }
-            }
-            Value::String(s) => out.push(s.clone()),
-            Value::Number(n) => out.push(n.to_string()),
-            Value::Bool(b) => out.push(b.to_string()),
-            Value::Null => {}
+fn forward_fields(config: &str, form: &[(String, String)]) -> Option<Vec<String>> {
+    let fields = config_main_json(config)?;
+    form.iter().map(|(key, _)| {
+        match fields.get(key)? {
+            Value::String(s) => Some(s.clone()),
+            // Known form values may be scalar numeric fields (method, port).
+            // Never treat null/missing as a successfully cleared empty string.
+            Value::Number(n) if matches!(key.as_str(), "method" | "SMTP_PORT") => Some(n.to_string()),
+            _ => None,
         }
-    }
-    let mut out = Vec::new();
-    collect(&v, &mut out);
-    Some(out)
+    }).collect()
 }
 
 fn forward_readback_verdict(
@@ -2769,24 +2817,17 @@ fn forward_readback_verdict(
     after: &str,
     form: &[(String, String)],
 ) -> ReadbackVerdict {
-    let targets: Vec<&str> = form
-        .iter()
-        .filter(|(k, v)| k != "method" && !v.trim().is_empty())
-        .map(|(_, v)| v.as_str())
-        .collect();
-    if targets.is_empty() {
+    let Some(after_values) = forward_fields(after, form) else {
         return ReadbackVerdict::NoFields;
-    }
-    let (Some(base_vals), Some(after_vals)) = (
-        baseline.and_then(config_field_values),
-        config_field_values(after),
-    ) else {
-        return ReadbackVerdict::Mismatch;
     };
-    if !targets.iter().all(|t| after_vals.iter().any(|a| a == t)) {
+    let target: Vec<String> = form.iter().map(|(_, value)| value.clone()).collect();
+    if after_values != target {
         return ReadbackVerdict::Mismatch;
     }
-    if targets.iter().all(|t| base_vals.iter().any(|a| a == t)) {
+    let Some(base_values) = baseline.and_then(|cfg| forward_fields(cfg, form)) else {
+        return ReadbackVerdict::NoFields;
+    };
+    if base_values == target {
         return ReadbackVerdict::AlreadyAtTarget;
     }
     ReadbackVerdict::Verified
@@ -2900,16 +2941,63 @@ async fn do_forward(
                     }
                     // P1-3：保存前读基线配置（失败不阻断下发，
                     // 但回读将无法确认 -> unconfirmed，不假成功）
-                    let baseline = read_config(&st, dev).await.ok();
+                    let baseline = match read_config(&st, dev).await {
+                        Ok(config) => Some(config),
+                        Err(e) if e.physical_error => return forward_result(
+                            dev.id, &dev.ip, ForwardStatus::Failed, None, Some(e.msg),
+                        ),
+                        Err(_) => None,
+                    };
+                    let verified_identity = match crate::devices::verify_physical_target(&st, dev).await {
+                        Ok(verified) => verified,
+                        Err(e) => return forward_result(
+                            dev.id, &dev.ip, ForwardStatus::Failed, None, Some(e.detail),
+                        ),
+                    };
                     let body = form_body(&form);
                     match digest_request(&st, dev, "POST", "/saveForwardConfig", Some(body), 5)
                         .await
                     {
                         Ok((http_status, text)) => {
+                            if check_write_response_identity(&st, dev, &text).is_err() {
+                                return forward_result(dev.id, &dev.ip, ForwardStatus::Unconfirmed,
+                                    Some(http_status), Some("转发下发后设备身份冲突，结果未知，请人工核查".into()));
+                            }
                             let (status, err) = classify_forward_response(http_status, &text);
                             match status {
                                 ForwardStatus::Ok => {
-                                    forward_result(dev.id, &dev.ip, status, Some(http_status), None)
+                                    // Explicit firmware acknowledgement is not readback
+                                    // verification. If a known complete configuration
+                                    // contradicts it, report unconfirmed instead.
+                                    let saved = read_config(&st, dev).await;
+                                    if let Err(e) = &saved {
+                                        if e.physical_error {
+                                            return forward_result(
+                                                dev.id, &dev.ip, ForwardStatus::Unconfirmed,
+                                                Some(http_status), Some("设备已受理，但回读时设备身份或状态无法核实".to_string()),
+                                            );
+                                        }
+                                    }
+                                    let verdict = saved.as_ref().ok().map(|cfg| {
+                                        forward_readback_verdict(baseline.as_deref(), cfg, &form)
+                                    });
+                                    let mut v = match verdict {
+                                        Some(ReadbackVerdict::Mismatch) => forward_result(
+                                            dev.id, &dev.ip, ForwardStatus::Unconfirmed,
+                                            Some(http_status), Some("设备已受理，但回读配置与目标不一致".to_string()),
+                                        ),
+                                        _ => {
+                                            let mut result = forward_result(dev.id, &dev.ip, status, Some(http_status), None);
+                                            if matches!(verdict, Some(ReadbackVerdict::Verified)) {
+                                                result["verified"] = json!("readback");
+                                            } else {
+                                                result["confirmation"] = json!("device_response");
+                                            }
+                                            result
+                                        }
+                                    };
+                                    v["physical_identity_verified"] = json!(verified_identity);
+                                    v
                                 }
                                 ForwardStatus::Failed => {
                                     forward_result(dev.id, &dev.ip, status, Some(http_status), err)
@@ -2935,6 +3023,7 @@ async fn do_forward(
                                                 None,
                                             );
                                             v["verified"] = json!("readback");
+                                            v["physical_identity_verified"] = json!(verified_identity);
                                             v
                                         }
                                         ReadbackVerdict::AlreadyAtTarget => forward_result(
@@ -2953,7 +3042,7 @@ async fn do_forward(
                                             ForwardStatus::Unconfirmed,
                                             Some(http_status),
                                             Some(
-                                                "设备应答无明确成功标记；本次无可回读字段（如关闭转发/清空地址），无法确认是否保存"
+                                                "设备应答无明确成功标记；基线或回读数据无完整可回读字段，无法确认是否保存"
                                                     .to_string(),
                                             ),
                                         ),
@@ -3072,14 +3161,20 @@ async fn backup_list(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResu
     let conn = state.db.lock_conn();
     let mut stmt = conn.prepare(
         "SELECT id,ts,status,binding,CASE WHEN preview_id='manual' THEN 'manual'
-         WHEN preview_id LIKE 'restore:%' THEN 'restore' ELSE 'write' END
+         WHEN preview_id LIKE 'restore:%' THEN 'restore' ELSE 'write' END,
+         original_config,original_hash
          FROM config_snapshots WHERE device_id=?1 AND id<?2 ORDER BY id DESC LIMIT 21"
     ).map_err(err)?;
     let mut rows = stmt.query_map([id,before], |r| {
         let matches = r.get::<_,String>(3)? == binding;
+        let config = r.get_ref(5)?.as_str().ok();
+        let hash = r.get_ref(6)?.as_str().ok();
+        let valid = config.zip(hash).is_some_and(|(cfg, expected)| {
+            sha256_hex(cfg) == expected && validate_config_content(cfg,cfg).is_none()
+        });
         Ok(json!({"id":r.get::<_,i64>(0)?, "ts":r.get::<_,i64>(1)?,
             "status":r.get::<_,String>(2)?, "kind":r.get::<_,String>(4)?,
-            "restorable":matches && confirmed_device(&dev)}))
+            "restorable":matches && valid && confirmed_device(&dev)}))
     }).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
     let more = rows.len()>20;
     rows.truncate(20);
@@ -3091,7 +3186,9 @@ async fn live_backup_config(state:&AppState, dev:&DeviceRecord) -> ApiResult<Str
         return Err(ApiError::new(StatusCode::CONFLICT,"设备身份待确认"));
     }
     let current = read_config(state,dev).await
-        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY,"读取设备配置失败"))?;
+        .map_err(|e| if e.physical_error {
+            ApiError::new(StatusCode::CONFLICT, e.msg)
+        } else { ApiError::new(StatusCode::BAD_GATEWAY,"读取设备配置失败") })?;
     if config_main_json(&current).is_none() || validate_config_content(&current,&current).is_some() {
         return Err(ApiError::new(StatusCode::CONFLICT,"设备配置格式不完整，操作已停止"));
     }
@@ -3193,7 +3290,7 @@ async fn backup_action(
             Some("ok") => "恢复未通过，已回滚至恢复前的配置",
             Some("conflict") => "回滚冲突，未覆盖其他修改，请人工核查设备",
             Some(_) => "回滚失败，请人工核查设备",
-            None => "恢复前备份失败，未写入设备",
+            None => result["error"].as_str().unwrap_or("恢复前校验或备份失败，未写入设备"),
         };
         audit(&state,"config_restore_failed",Some(id),&ip,reason);
         return Ok((StatusCode::BAD_GATEWAY, Json(json!({

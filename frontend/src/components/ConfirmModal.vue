@@ -71,7 +71,7 @@ function cancel() {
 // button activation correctly cancels instead -- a global Enter handler
 // would have stolen that and confirmed the destructive action.
 function onKeydown(e) {
-  if (!confirmState.value) return
+  if (e.defaultPrevented || !confirmState.value) return
   if (e.key === 'Escape') {
     e.preventDefault()
     e.stopPropagation()

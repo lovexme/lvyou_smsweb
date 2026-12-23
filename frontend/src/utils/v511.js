@@ -174,7 +174,7 @@ export function forwardResultKind(r) {
 
 export function forwardResultLabel(r) {
   const kind = forwardResultKind(r)
-  if (kind === 'ok') return '成功（已确认）'
+  if (kind === 'ok') return r.verified === 'readback' ? '成功（回读确认）' : '设备受理（未回读确认）'
   if (kind === 'unconfirmed') {
     return '未确认' + (r && r.error ? '：' + r.error : '（设备未给出成功证据）')
   }

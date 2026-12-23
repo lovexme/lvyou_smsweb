@@ -843,11 +843,12 @@ async fn sms_bound_request_id_rejects_sender_change_even_after_cache_cleanup() {
     fx.state.db.lock_conn().execute("UPDATE devices SET sim1number='10010',sim1_status='OK',lastSeen=?1 WHERE id=?2",
         rusqlite::params![lvyou_smsweb_rust::db::now_ts(),id]).unwrap();
     let dev=fx.state.db.get_device(id).unwrap().unwrap();
-    let body=serde_json::json!({"deviceId":id,"slot":1,"phone":"10086","content":"fixture","client_request_id":"bound",
-        "expected_instance_id":dev.instance_id,"expected_number":"10010"});
+    let mut body=serde_json::json!({"deviceId":id,"slot":1,"phone":"10086","content":"fixture","client_request_id":"bound",
+        "expected_instance_id":dev.instance_id,"expected_number":" 10010 "});
     let (status, _, raw)=fx.post("/api/sms/send-direct",body.clone()).await;
     assert_eq!(status,StatusCode::OK,"{raw}");
     fx.state.db.lock_conn().execute("DELETE FROM comm_sms_requests WHERE request_key='cid:bound'",[]).unwrap();
+    body["expected_number"]=serde_json::json!("10010");
     let count=fx.mock_requests().len();
     let (_, replay,raw)=fx.post("/api/sms/send-direct",body.clone()).await;
     assert_eq!(replay["deduplicated"],true,"{raw}");
@@ -900,4 +901,188 @@ async fn ota_unresolved_claim_survives_reopen_and_manual_resolution_never_dispat
     assert_eq!(status,StatusCode::OK,"{raw}");
     let v:serde_json::Value=serde_json::from_str(&raw).unwrap();
     assert_eq!(v["results"][0]["hasUpdate"],true,"{raw}");
+}
+
+#[tokio::test]
+async fn mixed_legacy_and_bound_sms_share_pending_guard_both_directions() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    fx.state.db.lock_conn().execute(
+        "UPDATE devices SET sim1number='10010',sim1_status='OK',lastSeen=?1 WHERE id=?2",
+        rusqlite::params![lvyou_smsweb_rust::db::now_ts(),id],
+    ).unwrap();
+    let dev = fx.state.db.get_device(id).unwrap().unwrap();
+    for (index, bound_first) in [true,false].into_iter().enumerate() {
+        let legacy = serde_json::json!({"deviceId":id,"slot":1,"phone":"10086","content":format!("mixed fixture {index}")});
+        let mut modern = legacy.clone();
+        modern["expected_instance_id"] = serde_json::json!(dev.instance_id);
+        modern["expected_number"] = serde_json::json!(" 10010 ");
+        modern["client_request_id"] = serde_json::json!(format!("mixed-{index}"));
+        let (first,second) = if bound_first {(modern,legacy)} else {(legacy,modern)};
+        let guard = lvyou_smsweb_rust::db::device_write_lock(id).lock_owned().await;
+        let before = fx.mock.sms_count();
+        let (first_response, second_response) = tokio::join!(
+            fx.post("/api/sms/send-direct", first),
+            async {
+                // Wait until the first claim is durable, while blocking its
+                // hardware command. The other API shape must not claim.
+                for _ in 0..100 {
+                    let n: i64 = fx.state.db.lock_conn().query_row(
+                        "SELECT COUNT(*) FROM comm_sms_requests WHERE status='pending'",
+                        [], |r|r.get(0),
+                    ).unwrap_or(0);
+                    if n>0 { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let response=fx.post("/api/sms/send-direct",second).await;
+                drop(guard);
+                response
+            }
+        );
+        assert_eq!(first_response.0,StatusCode::OK,"{}",first_response.2);
+        assert_eq!(second_response.0,StatusCode::CONFLICT,"{}",second_response.2);
+        assert_eq!(second_response.1["status"],"pending");
+        assert_eq!(fx.mock.sms_count(),before+1);
+    }
+    // Completed cross-client no-ID retry must not send again either.
+    let legacy=serde_json::json!({"deviceId":id,"slot":1,"phone":"10086","content":"complete mixed"});
+    let mut modern=legacy.clone();
+    modern["expected_instance_id"]=serde_json::json!(dev.instance_id);
+    modern["expected_number"]=serde_json::json!("10010");
+    modern["client_request_id"]=serde_json::json!("complete-mixed");
+    assert_eq!(fx.post("/api/sms/send-direct",modern).await.0,StatusCode::OK);
+    let before=fx.mock.sms_count();
+    let (status,v,raw)=fx.post("/api/sms/send-direct",legacy).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(v["deduplicated"],true);
+    assert_eq!(fx.mock.sms_count(),before);
+}
+
+#[tokio::test]
+async fn historical_bound_sms_replay_uses_ledger_without_redispatch() {
+    use sha2::{Digest,Sha256};
+    let fx = fixture().await;
+    let id=fx.device_id;
+    fx.state.db.lock_conn().execute(
+        "UPDATE devices SET sim1number='10010',sim1_status='OK',lastSeen=?1 WHERE id=?2",
+        rusqlite::params![lvyou_smsweb_rust::db::now_ts(),id],
+    ).unwrap();
+    let dev=fx.state.db.get_device(id).unwrap().unwrap();
+    let mut body=serde_json::json!({"deviceId":id,"slot":1,"phone":"10086","content":"legacy fixture",
+        "client_request_id":"historical", "expected_instance_id":dev.instance_id,"expected_number":"10010"});
+    assert_eq!(fx.post("/api/sms/send-direct",body.clone()).await.0,StatusCode::OK);
+    let fp=format!("{:x}",Sha256::digest(format!("{id}|1|10086|legacy fixture").as_bytes()));
+    {
+        // Exact pre-sender-v2 storage shape, preserving original instance.
+        let conn=fx.state.db.lock_conn();
+        conn.execute("UPDATE comm_sms_requests SET fingerprint=?1,dedupe_fingerprint='',sender_scope='' WHERE request_key='cid:historical'",[fp]).unwrap();
+        conn.execute("UPDATE sms_sent SET request_fingerprint='',status='delivered' WHERE request_key='historical'",[]).unwrap();
+    }
+    let before=fx.mock.sms_count();
+    for replay_only in [false,true] {
+        body["replay_only"]=serde_json::json!(replay_only);
+        let (status,v,raw)=fx.post("/api/sms/send-direct",body.clone()).await;
+        assert_eq!(status,StatusCode::OK,"{raw}");
+        assert_eq!(v["status"],"delivered","{raw}");
+        assert_eq!(v["sender_binding_unverified"],true,"{raw}");
+    }
+    fx.state.db.lock_conn().execute("DELETE FROM comm_sms_requests WHERE request_key='cid:historical'",[]).unwrap();
+    let (status,v,raw)=fx.post("/api/sms/send-direct",body.clone()).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(v["status"],"delivered");
+    body["expected_instance_id"]=serde_json::json!("different-instance");
+    let (_,v,raw)=fx.post("/api/sms/send-direct",body.clone()).await;
+    assert_eq!(v["status"],"unknown","{raw}");
+    body["replay_only"]=serde_json::json!(false);
+    assert_eq!(fx.post("/api/sms/send-direct",body).await.0,StatusCode::CONFLICT);
+    assert_eq!(fx.mock.sms_count(),before);
+}
+
+#[tokio::test]
+async fn cross_client_unknown_sms_requires_deliberate_new_request() {
+    let fx=fixture().await;
+    let id=fx.device_id;
+    fx.state.db.lock_conn().execute("UPDATE devices SET sim1number='10010',sim1_status='OK',lastSeen=?1 WHERE id=?2",
+        rusqlite::params![lvyou_smsweb_rust::db::now_ts(),id]).unwrap();
+    let instance=fx.state.db.get_device(id).unwrap().unwrap().instance_id;
+    let legacy=serde_json::json!({"deviceId":id,"slot":1,"phone":"10086","content":"uncertain synthetic"});
+    let mut bound=legacy.clone();
+    bound["expected_instance_id"]=serde_json::json!(instance);
+    bound["expected_number"]=serde_json::json!("10010");
+    bound["client_request_id"]=serde_json::json!("uncertain-original");
+    fx.mock.fail_next_endpoint("sendsms-after-dispatch-503");
+    let (_,v,raw)=fx.post("/api/sms/send-direct",bound.clone()).await;
+    assert_eq!(v["status"],"unknown","{raw}");
+    assert_eq!(fx.mock.sms_count(),1);
+    // A new client ID, or legacy automatic repeat, cannot silently send;
+    // even cache loss must not bypass the persistent ledger.
+    fx.state.db.lock_conn().execute("DELETE FROM comm_sms_requests",[]).unwrap();
+    let (_,v,raw)=fx.post("/api/sms/send-direct",legacy).await;
+    assert_eq!(v["status"],"unknown","{raw}");
+    bound["client_request_id"]=serde_json::json!("uncertain-new");
+    let (s,v,raw)=fx.post("/api/sms/send-direct",bound.clone()).await;
+    assert_eq!(s,StatusCode::CONFLICT,"{raw}");
+    assert_eq!(v["status"],"unknown","{raw}");
+    assert_eq!(fx.mock.sms_count(),1);
+    // Explicitly re-send with an independent ID only after user confirmation.
+    bound["confirm_resend"]=serde_json::json!(true);
+    let (s,_,raw)=fx.post("/api/sms/send-direct",bound.clone()).await;
+    assert_eq!(s,StatusCode::OK,"{raw}");
+    assert_eq!(fx.mock.sms_count(),2);
+    // New ID remains idempotent despite deliberate resend flag.
+    assert_eq!(fx.post("/api/sms/send-direct",bound).await.0,StatusCode::OK);
+    assert_eq!(fx.mock.sms_count(),2);
+}
+
+#[tokio::test]
+async fn expired_claim_waiting_behind_device_lock_cannot_dispatch_or_release_successor() {
+    let fx=fixture().await;
+    let id=fx.device_id;
+    let body=serde_json::json!({"deviceId":id,"slot":1,"phone":"10086","content":"queued synthetic","client_request_id":"queued-generation"});
+    let guard=lvyou_smsweb_rust::db::device_write_lock(id).lock_owned().await;
+    let (a,b)=tokio::join!(
+        fx.post("/api/sms/send-direct",body.clone()),
+        async {
+            let mut old=String::new();
+            for _ in 0..100 {
+                old=fx.state.db.lock_conn().query_row(
+                    "SELECT claim_generation FROM comm_sms_requests WHERE request_key='cid:queued-generation'",
+                    [],|r|r.get::<_,String>(0)
+                ).unwrap_or_default();
+                if !old.is_empty(){break;}
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(!old.is_empty(),"original request never reached pending");
+            fx.state.db.lock_conn().execute("UPDATE comm_sms_requests SET created_ts=created_ts-3600 WHERE request_key='cid:queued-generation'",[]).unwrap();
+            let (response,_) = tokio::join!(fx.post("/api/sms/send-direct",body),async {
+                let mut successor=false;
+                for _ in 0..100 {
+                    let current=fx.state.db.lock_conn().query_row(
+                        "SELECT claim_generation FROM comm_sms_requests WHERE request_key='cid:queued-generation'",
+                        [],|r|r.get::<_,String>(0)
+                    ).unwrap_or_default();
+                    if !current.is_empty() && current!=old{successor=true;break;}
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                assert!(successor,"successor not installed");
+                drop(guard);
+            });
+            response
+        }
+    );
+    assert_eq!(a.1["status"],"not_dispatched","{}",a.2);
+    assert_eq!(b.0,StatusCode::OK,"{}",b.2);
+    assert_eq!(fx.mock.sms_count(),1);
+    let n:i64=fx.state.db.lock_conn().query_row("SELECT COUNT(*) FROM sms_sent WHERE request_key='queued-generation'",[],|r|r.get(0)).unwrap();
+    assert_eq!(n,1);
+}
+
+#[tokio::test]
+async fn wifi_preview_preserves_current_ssid_whitespace() {
+    let fx=fixture().await;
+    *fx.mock.current_wifi.lock().unwrap()=" Office ".into();
+    let (status,v,raw)=fx.post("/api/devices/batch/wifi/preview",
+        serde_json::json!({"device_ids":[fx.device_id],"ssid":"Other","pwd":"password123"})).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(v["results"][0]["current_wifi"]," Office ","{raw}");
 }

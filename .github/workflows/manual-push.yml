@@ -16,6 +16,9 @@ jobs:
   push-specific-version:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build-and-push.outputs.digest }}
+      promote: ${{ steps.promotion-eligibility.outputs.eligible }}
     permissions:
       contents: read
       packages: write
@@ -61,3 +64,29 @@ jobs:
           IMAGE: ${{ env.DOCKER_IMAGE }}
           DIGEST: ${{ steps.build-and-push.outputs.digest }}
         run: bash .github/actions/docker-check/record.sh "$IMAGE" "$DIGEST"
+
+      - name: Check promotion eligibility before queueing
+        id: promotion-eligibility
+        run: bash .github/actions/docker-check/promotion-eligible.sh
+
+  promote-main:
+    needs: push-specific-version
+    if: needs.push-specific-version.outputs.promote == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: docker-promote-hub-main
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Promote verified main aliases
+        env:
+          IMAGE: ${{ env.DOCKER_IMAGE }}
+          DIGEST: ${{ needs.push-specific-version.outputs.digest }}
+        run: bash .github/actions/docker-check/promote.sh "$IMAGE" "$DIGEST"

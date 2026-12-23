@@ -391,6 +391,7 @@ pub(crate) fn session_response(
         "username": username,
         "expiresIn": state.config.token_ttl_seconds,
         "csrf_cookie_name": &state.config.csrf_cookie_name,
+        "session_generation": auth::session_generation(&token),
     }));
     let cfg = &state.config;
     append_cookie(
@@ -437,6 +438,7 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
         "username": username,
         "expiresIn": (exp - now_ts()).max(0),
         "csrf_cookie_name": &state.config.csrf_cookie_name,
+        "session_generation": auth::session_generation(&token),
     })))
 }
 
@@ -446,48 +448,67 @@ pub async fn logout(
     ctx: Option<Extension<RequestAuditContext>>,
 ) -> ApiResult<Response> {
     let (token, via_cookie) = extract_token(&state, &headers);
-    // 审计 user：删会话前查会话用户名；无/过期会话记 ui_user 语义外
-    // 的 "-"（原版 logout 审计 user 默认 "-"，auth.py:148）。
-    let mut audit_user = "-".to_string();
+    // A browser retry must revoke only the session it originally intended to
+    // revoke. Do not interpret a new session in a shared cookie jar as that one.
+    let guarded = if let Some(expected) = headers.get("x-session-generation") {
+        let expected = expected.to_str().ok().filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| ApiError::bad_request("无效会话标识"))?;
+        if !token.is_empty() && !auth::ct_eq(expected, &auth::session_generation(&token)) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "会话已变化，旧注销请求未执行"));
+        }
+        true
+    } else {
+        false
+    };
+    let mut audit_user = None;
     if !token.is_empty() {
         let token_hash = auth::token_hash(&token);
-        match state.db.get_session(&token_hash) {
+        let (session_exists, valid_user) = match state.db.get_session(&token_hash) {
             Err(_) => return Err(ApiError::internal("服务器内部错误")),
-            Ok(Some((username, exp))) => {
-                // /api/logout 保持在中间件白名单以便过期/无效会话也能清 cookie，
-                // 但 cookie 鉴权且对应未过期有效会话时仍须校验 X-CSRF-Token
-                // （docs/contract.md F-14），防跨站请求伪造强制登出。
-                if via_cookie && exp > now_ts() {
+            Ok(Some((username, exp))) if exp > now_ts() => {
+                if via_cookie {
                     let provided = headers
                         .get("x-csrf-token")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .trim();
-                    let secret = state
-                        .csrf_secret
-                        .read()
-                        .map_err(|_| ApiError::internal("服务器内部错误"))?
-                        .clone();
+                    let secret = state.csrf_secret.read()
+                        .map_err(|_| ApiError::internal("服务器内部错误"))?.clone();
                     if !auth::csrf_matches(&secret, &token, provided) {
                         return Err(ApiError::forbidden("CSRF token 缺失或不匹配"));
                     }
                 }
-                if !username.is_empty() {
-                    audit_user = username;
-                }
+                (true, Some(username))
             }
-            Ok(None) => {
-                // 会话不存在：保持原逻辑，允许清 cookie
+            // Unauthenticated/expired requests are idempotent and must not
+            // create persistent audit rows.
+            Ok(Some(_)) => (true, None),
+            Ok(None) => (false, None),
+        };
+        // Only the request which actually deletes a valid session gets an
+        // audit row. Keep database failures fail closed.
+        if session_exists {
+            let deleted = state.db.lock_conn()
+                .execute("DELETE FROM sessions WHERE token_hash=?1", [&token_hash])
+                .map_err(|_| ApiError::internal("服务器内部错误"))?;
+            if deleted == 1 {
+                audit_user = valid_user;
             }
         }
-        // Do not confirm revocation if the durable delete failed.
-        state.db.delete_session(&token_hash)
-            .map_err(|_| ApiError::internal("服务器内部错误"))?;
     }
-    let client_ip = ctx.map(|Extension(c)| c.client_ip).unwrap_or_default();
-    platform::record_audit_as(&state, &audit_user, "logout", None, &client_ip, "result=ok");
+    if let Some(user) = audit_user {
+        let client_ip = ctx.map(|Extension(c)| c.client_ip).unwrap_or_default();
+        platform::record_audit_as(&state, &user, "logout", None, &client_ip, "result=ok");
+    }
     let mut resp = json_ok(json!({ "ok": true }));
-    clear_auth_cookies(&state, &mut resp);
+    // Legacy API clients retain the original cookie clearing contract.
+    // Guarded browser requests revoke durable credentials but never write
+    // stale cookie-clearing headers after another tab's successful login.
+    // The invalid HttpOnly cookie is harmless and expires normally; the next
+    // login overwrites it.
+    if !guarded {
+        clear_auth_cookies(&state, &mut resp);
+    }
     Ok(resp)
 }
 

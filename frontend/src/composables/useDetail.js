@@ -14,7 +14,7 @@ import {
   restartSlot,
   saveDeviceSim
 } from '../api/endpoints'
-import { ensureOk, errText, unwrap } from '../api/client'
+import { ensureOk, requireOk, errText, unwrap } from '../api/client'
 import { useDevicesStore, useDialogStore } from '../stores'
 import { isCurrentWifiSsid, wifiSsidOf, wifiStillPresent } from '../utils/v511'
 import { useLoading } from './useLoading'
@@ -113,7 +113,23 @@ export function useDetail() {
   }
 
   function _data(resp, fallback) {
-    return ensureOk(unwrap(resp), fallback)
+    return requireOk(unwrap(resp), fallback)
+  }
+
+  function _identityError() {
+    const error = new Error('设备身份已变化或无法确认，请重新打开设备详情。')
+    error.identityMismatch = true
+    return error
+  }
+
+  function _detailError(e, fallback) {
+    return e?.identityMismatch ? e.message : errText(e, fallback)
+  }
+
+  function _boundData(resp, fallback, expected, id) {
+    const data = _data(resp, fallback)
+    if (!expected || data.instance_id !== expected || Number(data.deviceId) !== Number(id)) throw _identityError()
+    return data
   }
 
   function _touchDerived(data) {
@@ -125,17 +141,25 @@ export function useDetail() {
 
   async function showDetail(device) {
     const seq = ++detailSeq
+    const expected = device.instance_id
+    // Clear the prior modal before a request for another registration, so
+    // old actions cannot be dispatched while the new identity is loading.
+    showDetailModal.value = false
+    deviceDetail.value = null
+    _resetTop5()
     loading.value = true
     try {
-      const data = _data(await fetchDeviceDetail(device.id), '获取详情失败')
+      const data = ensureOk(unwrap(await fetchDeviceDetail(device.id, expected)), '获取详情失败')
       if (seq !== detailSeq) return
-      _resetTop5()
+      if (!data?.device?.instance_id || Number(data.device.id) !== Number(device.id) ||
+          (expected && expected !== data.device.instance_id)) throw _identityError()
+      if (!Array.isArray(data.wifilist)) throw new Error('设备详情响应不完整')
       deviceDetail.value = data
       showDetailModal.value = true
     } catch (e) {
-      if (seq === detailSeq) setNotice(errText(e, '获取详情失败'), 'err')
+      if (seq === detailSeq) setNotice(_detailError(e, '获取详情失败'), 'err')
     } finally {
-      loading.value = false
+      if (seq === detailSeq) loading.value = false
     }
   }
 
@@ -144,30 +168,33 @@ export function useDetail() {
     showDetailModal.value = false
     deviceDetail.value = null
     _resetTop5()
+    loading.value = false
   }
 
   async function saveSimSingle() {
     const id = currentId()
-    if (!id) return
+    if (!id || loading.value) return
     const instance = deviceDetail.value.device.instance_id
     if (!instance) {
       setNotice('缺少设备身份，请重新打开设备详情。', 'warn')
       return
     }
+    const seq = detailSeq
     loading.value = true
     try {
-      // F7：查 ok，失败保留输入不清空、不刷新冒充成功
-      _data(await saveDeviceSim(id, {
+      const payload = {
         expected_instance_id: instance,
         sim1: deviceDetail.value.device.sim1number || '',
         sim2: deviceDetail.value.device.sim2number || ''
-      }), '保存失败')
+      }
+      _data(await saveDeviceSim(id, payload), '保存失败')
+      if (seq !== detailSeq) return
       setNotice('已保存卡号', 'ok')
       await devicesStore.refresh()
     } catch (e) {
-      setNotice(errText(e, '保存失败'), 'err')
+      if (seq === detailSeq) setNotice(_detailError(e, '保存失败'), 'err')
     } finally {
-      loading.value = false
+      if (seq === detailSeq) loading.value = false
     }
   }
 
@@ -185,18 +212,16 @@ export function useDetail() {
     const seq = detailSeq
     busy.wifi = true
     try {
-      const data = _data(await fetchWifiStore(id), 'WiFi 列表拉取失败')
+      const expected = deviceDetail.value.device.instance_id
+      const data = _boundData(await fetchWifiStore(id, expected), 'WiFi 列表拉取失败', expected, id)
       if (seq !== detailSeq || !deviceDetail.value) return false
-      if (!data.instance_id || data.instance_id !== deviceDetail.value.device.instance_id) {
-        deviceDetail.value.wifi_error = '设备身份已变化，请重新打开设备详情。'
-        return false
-      }
-      deviceDetail.value.wifilist = Array.isArray(data.wifilist) ? data.wifilist : []
+      if (!Array.isArray(data.wifilist)) throw new Error('WiFi 列表响应不完整')
+      deviceDetail.value.wifilist = data.wifilist
       delete deviceDetail.value.wifi_error
       return true
     } catch (e) {
       if (seq === detailSeq && deviceDetail.value) {
-        deviceDetail.value.wifi_error = errText(e, 'WiFi 列表拉取失败')
+        deviceDetail.value.wifi_error = _detailError(e, 'WiFi 列表拉取失败')
       }
       return false
     } finally {
@@ -345,18 +370,17 @@ export function useDetail() {
     const seq = detailSeq
     busy.ping = true
     try {
-      const data = _data(await pingDevice(id), 'Ping 失败')
+      const expected = deviceDetail.value.device.instance_id
+      const data = _boundData(await pingDevice(id, expected), 'Ping 失败', expected, id)
       if (seq !== detailSeq) return
       _touchDerived(data)
-      if (deviceDetail.value && deviceDetail.value.device && !data.status) {
-        deviceDetail.value.device.status = 'online'
-      }
-      setNotice('Ping 成功，设备在线', 'ok')
+      const verified = data.status === 'online' && data.identity_verified === true
+      setNotice(verified ? 'Ping 成功，设备在线且硬件身份已核实' : 'Ping 可达，硬件身份未核实', verified ? 'ok' : 'warn')
       // 同步列表派生状态（lastSeen 300s 窗口由后端派生）
       await devicesStore.refresh()
     } catch (e) {
       // 失败不翻绿、也不假装离线定论，保留原状态并明确提示
-      if (seq === detailSeq) setNotice(errText(e, 'Ping 失败，设备可能不在线'), 'err')
+      if (seq === detailSeq) setNotice(_detailError(e, 'Ping 失败，设备可能不在线'), 'err')
     } finally {
       if (seq === detailSeq) busy.ping = false
     }
@@ -370,7 +394,8 @@ export function useDetail() {
     busy.stat = true
     statError.value = ''
     try {
-      const data = _data(await fetchDeviceStat(id), '获取设备状态失败')
+      const expected = deviceDetail.value.device.instance_id
+      const data = _boundData(await fetchDeviceStat(id, expected), '获取设备状态失败', expected, id)
       if (seq !== detailSeq) return
       statData.value = data.stat !== undefined ? data.stat : data
       statNote.value = data.design_note || ''
@@ -378,7 +403,7 @@ export function useDetail() {
     } catch (e) {
       if (seq === detailSeq) {
         statData.value = null
-        statError.value = errText(e, '获取设备状态失败')
+        statError.value = _detailError(e, '获取设备状态失败')
       }
     } finally {
       if (seq === detailSeq) busy.stat = false
@@ -393,7 +418,8 @@ export function useDetail() {
     busy[key] = true
     cardError[slot] = ''
     try {
-      const data = _data(await fetchDeviceCard(id, slot), '获取卡信息失败')
+      const expected = deviceDetail.value.device.instance_id
+      const data = _boundData(await fetchDeviceCard(id, slot, expected), '获取卡信息失败', expected, id)
       if (seq !== detailSeq) return
       // ICCID/IMSI 后端已脱敏，原样展示不还原、不缓存全文
       cardData[slot] = data.card !== undefined ? data.card : data
@@ -401,7 +427,7 @@ export function useDetail() {
     } catch (e) {
       if (seq === detailSeq) {
         cardData[slot] = null
-        cardError[slot] = errText(e, '获取卡信息失败')
+        cardError[slot] = _detailError(e, '获取卡信息失败')
       }
     } finally {
       if (seq === detailSeq) busy[key] = false
@@ -416,20 +442,21 @@ export function useDetail() {
     busy.logMeta = true
     logError.value = ''
     try {
+      const expected = deviceDetail.value.device.instance_id
       const [switchResp, countResp] = await Promise.all([
-        fetchHttpLogSwitch(id),
-        fetchHttpLogCount(id)
+        fetchHttpLogSwitch(id, expected),
+        fetchHttpLogCount(id, expected)
       ])
       if (seq !== detailSeq) return
-      const switchData = _data(switchResp, '获取日志开关失败')
-      const countData = _data(countResp, '获取日志条数失败')
+      const switchData = _boundData(switchResp, '获取日志开关失败', expected, id)
+      const countData = _boundData(countResp, '获取日志条数失败', expected, id)
       logSwitch.value = switchData.value !== undefined ? switchData.value : switchData
       logCount.value = countData.count !== undefined ? countData.count : countData
     } catch (e) {
       if (seq === detailSeq) {
         logSwitch.value = null
         logCount.value = null
-        logError.value = errText(e, '获取 HTTP 日志信息失败')
+        logError.value = _detailError(e, '获取 HTTP 日志信息失败')
       }
     } finally {
       if (seq === detailSeq) busy.logMeta = false
@@ -449,14 +476,15 @@ export function useDetail() {
     busy.logEntry = true
     logError.value = ''
     try {
-      const data = _data(await fetchHttpLogEntry(id, idx), '获取日志条目失败')
+      const expected = deviceDetail.value.device.instance_id
+      const data = _boundData(await fetchHttpLogEntry(id, idx, 'err', expected), '获取日志条目失败', expected, id)
       if (seq !== detailSeq) return
       logEntry.value = data.entry !== undefined ? data.entry : data
     } catch (e) {
       if (seq === detailSeq) {
         // 越界/失败展示 detail，不留旧条目冒充当前 index
         logEntry.value = null
-        logError.value = errText(e, '获取日志条目失败')
+        logError.value = _detailError(e, '获取日志条目失败')
       }
     } finally {
       if (seq === detailSeq) busy.logEntry = false

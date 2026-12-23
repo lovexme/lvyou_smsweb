@@ -1,30 +1,39 @@
 <script setup>
-import { onMounted, ref } from 'vue'
-import { api } from '../api/client'
+import { onMounted, onUnmounted, ref } from 'vue'
+import { api, errText } from '../api/client'
+import { databaseHealthLabels as healthLabels, validateDatabaseReport, validateDatabaseVerify, validateDatabaseCreate } from '../utils/responseContracts'
+import { registerSessionReset } from '../utils/sessionReset'
 
 const data = ref(null), hours = ref(0), keep = ref(7)
 const busy = ref(false), error = ref(''), message = ref('')
 const fmt = ts => new Date(Number(ts)*1000).toLocaleString('zh-CN',{hour12:false})
-const healthLabels = { verified:'校验通过', invalid:'损坏或格式异常', unavailable:'无法校验', unchecked:'未校验' }
+let generation = 0
+const unregister = registerSessionReset(() => { generation++; data.value = null; busy.value = false; error.value = message.value = '' })
+onUnmounted(() => { generation++; unregister() })
 function healthLabel(row) { return healthLabels[row.health] || healthLabels.unchecked }
 async function run(action='list', row=null) {
   if (busy.value) return
+  const seq = generation
   busy.value=true
   error.value=message.value=''
   try {
     const url='/api/database'
     if (action==='verify') {
       const { data: checked } = await api.post(url+'/verify', { name: row.name }, { timeout:300000 })
-      if (checked.name !== row.name || !Object.hasOwn(healthLabels, checked.health)) throw Error()
-      row.health = checked.health
+      if (seq !== generation) return
+      const validated = validateDatabaseVerify(checked, row.name)
+      row.health = validated.health
       message.value = row.name + ' · ' + healthLabel(row)
       return
     }
     const result=action==='save'
       ? await api.post(url+'/policy',{hours:hours.value,keep:keep.value})
       : action==='create' ? await api.post(url,{}, {timeout:300000}) : await api.get(url)
+    if (seq !== generation) return
+    const validated = action==='create' ? validateDatabaseCreate(result.data, data.value) : validateDatabaseReport(result.data)
+    if (action==='save' && (validated.policy_invalid || validated.policy.hours !== hours.value || validated.policy.keep !== keep.value)) throw new Error('保存策略结果未确认')
     const dirty = data.value && (hours.value !== data.value.policy.hours || keep.value !== data.value.policy.keep)
-    data.value=result.data
+    data.value=validated
     if (!dirty || action==='save') {
       hours.value=data.value.policy.hours
       keep.value=data.value.policy.keep
@@ -32,9 +41,10 @@ async function run(action='list', row=null) {
     if(action==='create') message.value='已完成备份并通过 SQLite 快速检查。'
     if(action==='save') message.value='已保存。服务每分钟检查一次是否需要备份。'
   } catch(e) {
+    if (seq !== generation) return
     if (action==='verify') row.health='unchecked'
-    error.value=e.response?.data?.detail || '未获得操作结果，请刷新列表核对。'
-  } finally { busy.value=false }
+    error.value=errText(e, '未获得操作结果，请刷新列表核对。')
+  } finally { if (seq === generation) busy.value=false }
 }
 onMounted(()=>run())
 </script>
@@ -83,5 +93,5 @@ label{display:flex;align-items:center;gap:8px}
 input{padding:8px;border-radius:8px;color:inherit;background:var(--bg-card);border:1px solid var(--border-light);width:76px}
 .health{font-size:13px;color:var(--text-secondary)}
 .verified{color:var(--success,#15803d)}
-.failure,.invalid,.unavailable{color:var(--danger,#dc4949)}.entry code{margin-right:auto}
+.recoverable{color:var(--warning,#d97706)}.failure,.invalid,.unavailable{color:var(--danger,#dc4949)}.entry code{margin-right:auto}
 </style>

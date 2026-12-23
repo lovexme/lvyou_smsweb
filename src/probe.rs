@@ -73,7 +73,11 @@ async fn probe_device(state: Arc<AppState>, dev: crate::devices::DeviceRecord) -
     if dev.ip.starts_with("__stale_") { return ProbeResult::NoResponse; }
     let target = dev.to_target();
     match ping_with_retry(|| state.ctrl.call(&target, "ping", &[]), PROBE_RETRY_DELAY).await {
-        Ok(_) => {}
+        Ok(outcome) => {
+            if crate::devices::verify_response_identity(&state, &dev, &outcome).is_err() {
+                return ProbeResult::NoResponse;
+            }
+        }
         Err(CtrlError::Timeout | CtrlError::Connect(_))
             if dev.derived_status_window(now_ts(), state.config.heartbeat_window_secs)
                 == "online" =>
@@ -222,8 +226,11 @@ async fn recheck(state: Arc<AppState>, item: Recheck) -> bool {
     if dev.ip.starts_with("__stale_") || dev.instance_id != item.instance || dev.last_seen != item.last_seen {
         return false;
     }
-    state.ctrl.call(&dev.to_target(), "ping", &[]).await.is_ok()
-        && matches!(state.db.touch_instance(&dev, now_ts(), "probe"), Ok(true))
+    match state.ctrl.call(&dev.to_target(), "ping", &[]).await {
+        Ok(outcome) if crate::devices::verify_response_identity(&state, &dev, &outcome).is_ok() =>
+            matches!(state.db.touch_instance(&dev, now_ts(), "probe"), Ok(true)),
+        _ => false,
+    }
 }
 
 // Rechecks only use idle time before the next normal pass. The scheduler

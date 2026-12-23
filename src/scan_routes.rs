@@ -410,6 +410,26 @@ fn ensure_scan_table(conn: &rusqlite::Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// A scan worker exists only inside the current process. On startup, mark
+/// unfinished records from the previous process terminal without reusing
+/// credentials, rerunning discovery, or deleting already saved devices.
+pub(crate) fn recover_interrupted(conn: &rusqlite::Connection) -> Result<(), String> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_jobs')",
+        [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if !exists { return Ok(()); }
+    ensure_scan_table(conn)?;
+    conn.execute(
+        "UPDATE scan_jobs SET status='error',
+         progress=CASE WHEN status='saving' THEN printf(
+           '服务重启：已发现 %d 台，已保存 %d 台；剩余设备未保存',
+           found, CASE WHEN json_valid(devices_json) THEN json_array_length(devices_json) ELSE 0 END)
+         ELSE '服务重启，扫描任务已中断；请重新开始扫描' END,
+         finished_at=?1 WHERE status IN ('running','saving')",
+         [now_ts()]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+
 /// 清理过期任务（完成后保留 SCAN_TTL_SECS）与僵死 running 任务
 /// （进程中断遗留，超总时长上限仍 running 的标记 error，避免永久占位）。
 fn cleanup_scan_jobs(conn: &rusqlite::Connection) {
@@ -665,34 +685,17 @@ async fn probe_host(
     if let Ok(Ok(outcome)) =
         tokio::time::timeout(verify_timeout, state.ctrl.call(&target, "stat", &[])).await
     {
-        dev_id = extract_dev_id(&outcome.raw).or_else(|| extract_dev_id(&outcome.value));
+        dev_id = crate::devices::extract_consistent_dev_id(&[&outcome.raw, &outcome.value]).map_err(|_| ProbeFailure::Unrecognized)?;
         stat = parse_stat_update(&outcome.value);
     }
     if dev_id.is_none() {
         if let Ok(Ok(outcome)) =
             tokio::time::timeout(verify_timeout, state.ctrl.call(&target, "readcard", &["1"])).await
         {
-            dev_id = extract_dev_id(&outcome.raw).or_else(|| extract_dev_id(&outcome.value));
+            dev_id = crate::devices::extract_consistent_dev_id(&[&outcome.raw, &outcome.value]).map_err(|_| ProbeFailure::Unrecognized)?;
         }
     }
     Ok(Box::new(FoundDevice { ip, dev_id, stat }))
-}
-
-fn extract_dev_id(v: &Value) -> Option<String> {
-    let obj = v.as_object()?;
-    for key in ["devId", "DEV_ID", "dev_id", "deviceId"] {
-        match obj.get(key) {
-            Some(Value::String(s)) => {
-                let s = s.trim();
-                if !s.is_empty() && s.chars().count() <= 128 && !has_control(s) {
-                    return Some(s.to_string());
-                }
-            }
-            Some(Value::Number(n)) => return Some(n.to_string()),
-            _ => {}
-        }
-    }
-    None
 }
 
 /// 探测包装：取消/总时长到期时放弃在途探测（不计 probed，
@@ -752,6 +755,7 @@ struct ExistingDevice {
     mac: String,
     user: String,
     passwd: String,
+    identity_conflict: bool,
 }
 
 fn find_existing(
@@ -762,7 +766,7 @@ fn find_existing(
     conn.query_row(
         &format!(
             "SELECT id,COALESCE(instance_id,''),COALESCE(devId,''),COALESCE(grp,'auto'),ip,COALESCE(port,80),\
-             COALESCE(mac,''),COALESCE(user,''),COALESCE(passwd,'') \
+             COALESCE(mac,''),COALESCE(user,''),COALESCE(passwd,''),COALESCE(last_seen_source,'') \
              FROM devices WHERE {where_sql}"
         ),
         params![arg],
@@ -777,6 +781,7 @@ fn find_existing(
                 mac: r.get(6)?,
                 user: r.get(7)?,
                 passwd: r.get(8)?,
+                identity_conflict: r.get::<_,String>(9)? == crate::devices::IDENTITY_CONFLICT,
             })
         },
     )
@@ -949,7 +954,7 @@ fn save_found_locked(
                     Some(m) => !ex.mac.is_empty() && ex.mac.eq_ignore_ascii_case(m),
                     None => false,
                 };
-                let reset = dev_id_conflict || !(dev_id_confirmed || mac_confirmed);
+                let reset = dev_id_conflict || (ex.identity_conflict && !dev_id_confirmed) || !(dev_id_confirmed || mac_confirmed);
                 // 有新 devId 时新身份本身已确认（只是不继承旧行）；
                 // 无 devId 且无佐证 -> 身份未确认标记。
                 let unconfirmed = reset && found.dev_id.is_none();
@@ -1834,14 +1839,14 @@ async fn numbers(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<Resp
                COALESCE(alias,'') AS alias, COALESCE(devId,'') AS devId, \
                COALESCE(instance_id,'') AS instance_id, \
                COALESCE(sim1_status,'') AS slot_status, \
-               COALESCE(sim1_plmn,'') AS plmn, COALESCE(lastSeen,0) AS lastSeen \
+               COALESCE(sim1_plmn,'') AS plmn, COALESCE(lastSeen,0) AS lastSeen, COALESCE(last_seen_source,'') AS last_seen_source \
         FROM devices WHERE sim1number IS NOT NULL AND TRIM(sim1number)<>'' \
         UNION ALL \
         SELECT id, COALESCE(NULLIF(devId,''),ip), ip, COALESCE(grp,''), \
                TRIM(sim2number), COALESCE(sim2operator,''), 2, \
                COALESCE(alias,''), COALESCE(devId,''), \
                COALESCE(instance_id,''), COALESCE(sim2_status,''), \
-               COALESCE(sim2_plmn,''), COALESCE(lastSeen,0) \
+               COALESCE(sim2_plmn,''), COALESCE(lastSeen,0), COALESCE(last_seen_source,'') \
         FROM devices WHERE sim2number IS NOT NULL AND TRIM(sim2number)<>'' \
     )";
     let mut where_sql = String::from(" WHERE 1=1");
@@ -1880,7 +1885,7 @@ async fn numbers(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<Resp
     let mut stmt = conn
         .prepare(&format!(
             "{NUMS_CTE} SELECT deviceId,deviceName,ip,grp,number,operator,slot,alias, \
-             instance_id,slot_status,plmn,lastSeen \
+             instance_id,slot_status,plmn,lastSeen,last_seen_source \
              FROM nums{where_sql} ORDER BY deviceId ASC, slot ASC LIMIT ? OFFSET ?"
         ))
         .map_err(|_| ApiError::internal("服务器内部错误"))?;
@@ -1894,7 +1899,7 @@ async fn numbers(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<Resp
                 let slot_status = r.get::<_, String>(9)?;
                 let last_seen = r.get::<_, i64>(11)?;
                 let ip: String = r.get(2)?;
-                let online = !ip.starts_with("__stale_") && derived_status_with_window(
+                let online = !ip.starts_with("__stale_") && r.get::<_,String>(12)? != crate::devices::IDENTITY_CONFLICT && derived_status_with_window(
                     last_seen,
                     now_ts(),
                     state.config.heartbeat_window_secs,
@@ -2261,6 +2266,29 @@ mod scan_job_tests {
         )
         .unwrap();
         assert_eq!(status(), migrated);
+    }
+
+    #[test]
+    fn startup_interrupts_old_scans_and_preserves_saved_results() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        recover_interrupted(&conn).unwrap();
+        let table_exists: bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='scan_jobs')",[],|r|r.get(0)).unwrap();
+        assert!(!table_exists);
+        ensure_scan_table(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO scan_jobs(scan_id,status,found,devices_json) VALUES('old','saving',2,?1),('running','running',0,'[]'),('done','done',0,'[]')",
+            [json!([{"id":1,"ip":"192.0.2.1"}]).to_string()]
+        ).unwrap();
+        recover_interrupted(&conn).unwrap();
+        let row=conn.query_row(
+            &format!("SELECT {JOB_COLS} FROM scan_jobs WHERE scan_id='old'"),[],row_to_job
+        ).unwrap();
+        assert_eq!(row.status,"error");
+        assert!(row.finished_at>0);
+        assert_eq!(row.devices,json!([{"id":1,"ip":"192.0.2.1"}]));
+        assert!(row.progress.contains("已保存 1 台"));
+        assert_eq!(conn.query_row("SELECT count(*) FROM scan_jobs WHERE status='error'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(conn.query_row("SELECT count(*) FROM scan_jobs WHERE status='done'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     }
 
     #[test]

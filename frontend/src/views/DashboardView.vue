@@ -301,6 +301,7 @@ import {
 } from '../stores'
 import { probeSelection } from '../utils/batchProbe'
 import { BATCH_MAX, pingDevice } from '../api/endpoints'
+import { currentSessionGeneration } from '../api/client'
 import { forwardResultKind, forwardResultLabel } from '../utils/v511'
 import AppHeader from '../components/AppHeader.vue'
 import StatsGrid from '../components/StatsGrid.vue'
@@ -456,20 +457,34 @@ const probeDone = ref(0)
 let probeGeneration = 0
 async function probeSelected() {
   if (probeTotal.value || !selectedIds.value.length) return
+  const ids = [...selectedIds.value]
+  const instances = Object.fromEntries(ids.map(id => [id, devicesStore.selectedInstances[id]]))
+  if (ids.some(id => !instances[id])) {
+    useNoticeStore().set('部分设备身份缺失，请刷新列表并重新勾选。', 'warn')
+    return
+  }
   const generation = ++probeGeneration
   const active = () => generation === probeGeneration && dashboardMounted && authStore.authed
   const notice = useNoticeStore()
-  probeTotal.value = selectedIds.value.length
+  probeTotal.value = ids.length
   probeDone.value = 0
+  let unverified = 0
   try {
-    const { finished, failed } = await probeSelection(selectedIds.value, pingDevice, active,
+    const checkedPing = async id => {
+      const resp = await pingDevice(id, instances[id])
+      if (resp?.data?.ok !== true || resp.data.instance_id !== instances[id]) return { data: { ok: false } }
+      if (resp.data.identity_verified !== true) unverified++
+      return resp
+    }
+    const { finished, failed } = await probeSelection(ids, checkedPing, active,
       count => { probeDone.value = count })
     if (!active()) return
     await devicesStore.refresh()
     if (!active() || devicesStore.devicesStale) return
-    const summary = '探活成功 ' + (finished - failed.length) + '/' + finished
+    const summary = '设备可达 ' + (finished - failed.length) + '/' + finished +
+      (unverified ? '（其中 ' + unverified + ' 台硬件身份未核实）' : '')
     const detail = failed.length ? '，未确认设备 #' + failed.slice(0, 5).join('、#') + (failed.length > 5 ? ' 等' : '') : ''
-    notice.set(summary + detail, failed.length ? 'warn' : 'ok')
+    notice.set(summary + detail, failed.length || unverified ? 'warn' : 'ok')
   } finally {
     if (generation === probeGeneration) probeTotal.value = 0
   }
@@ -518,11 +533,29 @@ const selectAllText = computed(() => {
 })
 
 async function confirmResend() {
+  const generation = currentSessionGeneration()
+  const expected = [commMode.value, fromSelected.value, toPhone.value, content.value, smsPending.value]
   const ok = await dialogStore.confirm({
     title: '确认再发一条短信？', danger: true, confirmText: '再次发送',
     message: '本次将使用新的请求号。如果上一条已经发出，对方可能收到两条短信。'
   })
-  if (ok && authStore.status === 'authed') await sendAgain()
+  if (!ok || !dashboardMounted || authStore.status !== 'authed' || generation !== currentSessionGeneration()) return
+  const unchanged = () => expected[4] && [commMode.value, fromSelected.value, toPhone.value, content.value, smsPending.value]
+    .every((value, index) => value === expected[index])
+  if (!unchanged()) {
+    useNoticeStore().set('短信表单或上次状态已变化，请重新确认是否再次发送。', 'warn')
+    return
+  }
+  // Explicit retransmission may cost another message. Recheck the live
+  // session because another tab can replace the shared cookie without a
+  // local logout event; a failed /me check must not authorize a resend.
+  const sameSession = await authStore.verifyCurrentSession()
+  if (!dashboardMounted || authStore.status !== 'authed' || generation !== currentSessionGeneration()) return
+  if (!sameSession || !unchanged()) {
+    useNoticeStore().set('无法确认当前会话或表单已变化，本次未重新发送。', 'warn')
+    return
+  }
+  await sendAgain()
 }
 
 async function handleLogout() {

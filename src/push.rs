@@ -371,7 +371,7 @@ fn handle_push(
     let raw_redacted = redact_push_value(&parsed.raw_value, msg_type);
     let raw_json = raw_redacted.to_string();
     let summary = summarize(msg_type, &peer);
-    let dedupe_key = dedupe_key(
+    let primary_key = dedupe_key(
         fields,
         msg_type,
         sub_type,
@@ -386,8 +386,34 @@ fn handle_push(
         &parsed.parse_status,
         device_id.is_some(),
     );
+    // ca99705 added a source prefix even for registered devices lacking
+    // devId. Keep the base stable across DHCP for known instances while
+    // looking up both previous hash formats on a strictly verified scope.
+    let mut legacy_keys = Vec::new();
+    if parsed.parse_status != "unparsed" {
+        if device_id.is_none() {
+            legacy_keys.push(dedupe_key(
+                fields, msg_type, sub_type, code, &dev_id_text, slot, &peer,
+                &content, event_ts, &raw_json, &source_ip_text,
+                &parsed.parse_status, true,
+            ));
+        } else if dev_id_text.is_empty() {
+            let sources = match state.db.push_sources_for_instance(device_id.unwrap(), &instance_id) {
+                Ok(sources) => sources,
+                Err(_) => return ApiError::internal("服务器内部错误").into_response(),
+            };
+            for source in std::iter::once(source_ip_text.clone()).chain(sources) {
+                let old = dedupe_key(
+                    fields, msg_type, sub_type, code, &dev_id_text, slot, &peer,
+                    &content, event_ts, &raw_json, &source,
+                    &parsed.parse_status, false,
+                );
+                if !legacy_keys.contains(&old) { legacy_keys.push(old); }
+            }
+        }
+    }
     let insert = PushEventInsert {
-        dedupe_key,
+        dedupe_key: primary_key,
         msg_type,
         sub_type,
         code,
@@ -426,7 +452,7 @@ fn handle_push(
     // Acknowledge only after the raw event and all applicable projections
     // commit together. On failure no dedupe entry survives to block retry.
     let (event_id, duplicate) = match state.db.store_push_projected(
-        &insert, &projection_content, state.config.push_retention_days, |conn, id| {
+        &insert, &projection_content, state.config.push_retention_days, &legacy_keys, |conn, id| {
             event.id = id;
             match msg_type {
                 Some(502) | Some(503) => crate::inbox_routes::apply_sms_push_conn(conn, &event),
@@ -845,7 +871,7 @@ fn dedupe_key(
     // With no device identifier, otherwise identical events from separate
     // devices must not collapse before their projections even run.
     let source_scope;
-    let dev_id_text = if !resolved || dev_id_text.is_empty() {
+    let dev_id_text = if !resolved {
         source_scope = format!("source:{}:{}:{}", source_ip, dev_id_text.len(), dev_id_text);
         source_scope.as_str()
     } else { dev_id_text };

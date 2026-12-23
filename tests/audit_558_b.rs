@@ -352,6 +352,7 @@ async fn events_and_calls_large_page_does_not_overflow() {
 #[tokio::test]
 async fn wifi_delete_unconfirmed_returns_502() {
     let (addr, mock) = spawn_mock(MockConfig::default()).await;
+    mock.set_reported_dev_id(Some("mockdev558b"));
     let state = make_state();
     let device_id = state
         .db

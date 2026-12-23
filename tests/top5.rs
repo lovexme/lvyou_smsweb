@@ -675,3 +675,138 @@ async fn wifi_delete_refuses_case_ambiguous_networks() {
     assert!(!fx.mock_received_cmd("delwf"));
     assert_eq!(fx.mock.wifi_store.lock().unwrap().len(),2);
 }
+
+#[tokio::test]
+async fn physical_identity_conflict_quarantines_old_registration() {
+    let fx=fixture().await;
+    let id=fx.device_id;
+    let dev=|| fx.state.db.get_device(id).unwrap().unwrap();
+    let instance=dev().instance_id;
+    fx.state.db.lock_conn().execute(
+        "UPDATE devices SET sim1number='fixture-old',lastSeen=?2 WHERE id=?1",
+        rusqlite::params![id, lvyou_smsweb_rust::db::now_ts()]
+    ).unwrap();
+    let original_contact=dev().last_seen;
+    fx.mock.set_reported_dev_id(Some("fixture-replacement-B"));
+    let uri=|part: &str| format!("/api/devices/{id}/{part}");
+    // Stale UI selection fails before any device traffic.
+    let (status,_,_)=fx.get(&format!("{}?expected_instance_id=stale",uri("stat"))).await;
+    assert_eq!(status,StatusCode::CONFLICT);
+    assert!(fx.mock.requests_snapshot().is_empty());
+    // Same registration ID is not proof of the hardware on this IP.
+    let (status,_,_)=fx.post(&uri("ping"),serde_json::json!({"expected_instance_id":instance})).await;
+    assert_eq!(status,StatusCode::CONFLICT);
+    assert_eq!(dev().last_seen,original_contact);
+    assert_eq!(dev().last_seen_source,"identity_conflict");
+    for part in ["detail","stat","card?slot=1","wifi/store","http-log/switch","http-log/count","http-log/0"] {
+        let (status,_,raw)=fx.get(&uri(part)).await;
+        assert_eq!(status,StatusCode::CONFLICT,"{part} {raw}");
+    }
+    assert_eq!(dev().sim1number,"fixture-old");
+    assert_eq!(dev().instance_id,instance);
+    let (status,_,raw)=fx.post(&uri("restart"),serde_json::json!({"expected_instance_id":instance,"confirm":true})).await;
+    assert_eq!(status,StatusCode::CONFLICT,"{raw}");
+    assert!(!fx.mock_received_cmd("restart"));
+    // A legacy response without identity does not clear an observed conflict.
+    fx.mock.set_reported_dev_id(None);
+    assert_eq!(fx.post(&uri("ping"),serde_json::json!({})).await.0,StatusCode::CONFLICT);
+    assert!(!fx.state.db.touch_push(id,&instance,lvyou_smsweb_rust::db::now_ts(),"heartbeat").unwrap());
+    assert_eq!(dev().last_seen,original_contact);
+    let (_,list,raw)=fx.get("/api/devices").await;
+    assert_eq!(list["online_count"],0,"{raw}");
+    assert_eq!(list["items"][0]["identity_conflict"],true);
+    let (_,numbers,raw)=fx.get("/api/numbers").await;
+    assert_eq!(numbers["items"][0]["available"],false,"{raw}");
+    let (_,fleet,raw)=fx.get("/api/operations?status_only=true").await;
+    assert_eq!(fleet["devices"][0]["online"],false,"{raw}");
+    // A matching ordinary response cannot clear quarantine; a deliberate
+    // rescan with the exact original hardware ID restores the same instance.
+    fx.mock.set_reported_dev_id(Some("mockdev00001"));
+    assert_eq!(fx.post(&uri("ping"),serde_json::json!({})).await.0,StatusCode::CONFLICT);
+    let (status,start,raw)=fx.post("/api/scan/start",serde_json::json!({
+        "cidr":"127.0.0.1/32","port":dev().port,"user":"admin","password":"mock-pass"
+    })).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    let scan_id=start["scanId"].as_str().unwrap();
+    let mut complete=false;
+    for _ in 0..100 {
+        let (_,result,_)=fx.get(&format!("/api/scan/status/{scan_id}")).await;
+        if result["status"]=="done" {complete=true;break}
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert!(complete);
+    assert_eq!(dev().instance_id,instance);
+    let (status,v,raw)=fx.post(&uri("ping"),serde_json::json!({"expected_instance_id":instance})).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(v["instance_id"],instance);
+    assert_eq!(v["identity_verified"],true);
+    assert_eq!(dev().last_seen_source,"probe");
+    assert!(dev().last_seen>0);
+}
+
+#[tokio::test]
+async fn legacy_identity_omission_and_exact_ssid_preserve_compatibility() {
+    let fx=fixture().await;
+    let id=fx.device_id;
+    let instance=fx.state.db.get_device(id).unwrap().unwrap().instance_id;
+    fx.mock.set_reported_dev_id(None);
+    *fx.mock.current_wifi.lock().unwrap()=" Home ".into();
+    let (status,v,raw)=fx.get(&format!("/api/devices/{id}/stat?expected_instance_id={instance}")).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(v["identity_verified"],false);
+    assert_eq!(v["instance_id"],instance);
+    assert_eq!(v["parsed"]["current_wifi"]," Home ");
+    let dev=fx.state.db.get_device(id).unwrap().unwrap();
+    assert_eq!(dev.current_wifi," Home ");
+    assert_eq!(lvyou_smsweb_rust::devices::decode_ssid("%20%20"),"  ");
+    assert!(dev.last_seen>0);
+}
+
+#[tokio::test]
+async fn cross_module_writes_reject_physical_replacement_before_dispatch() {
+    let fx=fixture().await;
+    let id=fx.device_id;
+    let instance=fx.state.db.get_device(id).unwrap().unwrap().instance_id;
+    let mut wifi=serde_json::json!({"device_ids":[id],"ssid":"new-network","pwd":"fixture-strong-pass","expected_instances":{(id.to_string()):instance}});
+    let mut config=serde_json::json!({"device_ids":[id],"pattern":"dev1","replacement":"fixture-new","flags":"","expected_instances":{(id.to_string()):instance}});
+    let (status,preview,raw)=fx.post("/api/devices/batch/wifi/preview",wifi.clone()).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    wifi["preview_id"]=preview["preview_id"].clone();
+    let (status,preview,raw)=fx.post("/api/devices/batch/config/preview",config.clone()).await;
+    assert_eq!(status,StatusCode::OK,"{raw}");
+    assert_eq!(preview["previews"][0]["ok"],true,"{raw}");
+    config["preview_id"]=preview["preview_id"].clone();
+    fx.mock.set_reported_dev_id(Some("device-replacement"));
+    let routes=[
+        ("/api/sms/send-direct".to_string(),serde_json::json!({"deviceId":id,"slot":1,"phone":"13900000000","content":"synthetic test","client_request_id":"physical-mismatch","expected_instance_id":instance})),
+        ("/api/tel/dial".into(),serde_json::json!({"deviceId":id,"slot":1,"phone":"13900000000","expected_instance_id":instance})),
+        ("/api/tel/hangup".into(),serde_json::json!({"deviceId":id,"slot":1,"expected_instance_id":instance})),
+        (format!("/api/devices/{id}/restart"),serde_json::json!({"confirm":true,"expected_instance_id":instance})),
+        (format!("/api/devices/{id}/wifi/delete"),serde_json::json!({"ssid":"mockwifi","confirm":true,"expected_instance_id":instance})),
+        (format!("/api/devices/{id}/sim"),serde_json::json!({"sim1":"13900000000","sim2":"","expected_instance_id":instance})),
+        ("/api/devices/batch/ota/upgrade".into(),serde_json::json!({"device_ids":[id],"confirm":true,"expected_instances":{(id.to_string()):instance}})),
+        ("/api/devices/batch/wifi".into(),wifi),
+        ("/api/devices/batch/config/write".into(),config),
+        ("/api/devices/batch/forward".into(),serde_json::json!({"device_ids":[id],"confirm":true,"expected_instances":{(id.to_string()):instance},"forwardUrl":"https://example.invalid/fixture","notifyUrl":""})),
+    ];
+    for (path,body) in routes {
+        // Start each route in a previously unaware registration, so this
+        // exercises the actual hardware evidence, not simply the quarantine.
+        fx.state.db.lock_conn().execute(
+            "UPDATE devices SET last_seen_source='probe',lastSeen=?2,sim1number='13800000001' WHERE id=?1",
+            rusqlite::params![id,lvyou_smsweb_rust::db::now_ts()]
+        ).unwrap();
+        fx.mock.requests.lock().unwrap().clear();
+        let (status,v,raw)=fx.post(&path,body).await;
+        assert!(status.is_client_error() || status.is_server_error() || v["results"][0]["ok"]==false,
+            "{path} {status} {raw}");
+        assert_eq!(fx.state.db.get_device(id).unwrap().unwrap().last_seen_source,"identity_conflict",
+            "{path} did not evaluate actual hardware identity; {status} {raw}");
+        for r in fx.mock.requests_snapshot() {
+            assert!(!["a=sendsms","cmd=teldial","cmd=telhangup","cmd=restart","cmd=delwf","a=updatePhnum","a=updOtaOnline","a=apadd","a=updateProf"].iter().any(|command|r.query.contains(command))
+                && r.path!="/saveForwardConfig","{path}: mutating request present {r:?}");
+        }
+    }
+    assert_eq!(fx.mock.sms_count(),0);
+    assert!(fx.mock.dial_log.lock().unwrap().is_empty());
+}

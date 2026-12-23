@@ -72,6 +72,7 @@ async fn fixture_n(n: usize) -> Fixture {
             "[::1]:0".parse().unwrap()
         };
         let (addr, mock) = spawn_mock_on(MockConfig::default(), bind).await;
+        mock.set_reported_dev_id(Some(&format!("mockdev{i:05}")));
         addrs.push(addr);
         mocks.push(mock);
     }

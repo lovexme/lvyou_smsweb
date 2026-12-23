@@ -98,6 +98,8 @@ impl AppState {
         {
             let conn = db.lock_conn();
             operations::init(&conn).map_err(|e| e.to_string())?;
+            snapshots::migrate_existing_optional_tables(&conn).map_err(|e| e.to_string())?;
+            scan_routes::recover_interrupted(&conn)?;
         }
         let (password_hash, csrf_secret) = setup::credentials(&config, &db)?;
         // v1.2 A路：推送保留期启动清理（BMPUSHRETENTIONDAYS>0；

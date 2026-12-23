@@ -38,6 +38,7 @@ use crate::db::now_ts;
 use crate::devices::{
     ctrl_error_detail, ctrl_error_to_api, derived_status, extract_wifi_list, mask_card_value,
     parse_readcard_update, parse_stat_update, redact_sensitive_text, redact_value, DeviceRecord,
+    verify_response_identity, verify_physical_target,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::AppState;
@@ -251,6 +252,33 @@ fn get_device_or_404(state: &AppState, id: i64) -> ApiResult<DeviceRecord> {
         .ok_or_else(|| ApiError::not_found("设备不存在"))
 }
 
+/// A manual read that omits identity can be cross-checked via ping/stat
+/// before displaying or saving its result. Periodic ping never uses this path.
+async fn verify_manual_read(
+    state: &AppState,
+    dev: &DeviceRecord,
+    outcome: &crate::ctrl::CtrlOutcome,
+) -> ApiResult<bool> {
+    if verify_response_identity(state, dev, outcome)? {
+        Ok(true)
+    } else {
+        verify_physical_target(state, dev).await
+    }
+}
+fn validate_expected_query(dev: &DeviceRecord, uri: &Uri) -> ApiResult<()> {
+    let params = query_params(uri);
+    let mut provided = params.iter().filter(|(key,_)| key == "expected_instance_id");
+    if let Some((_, expected)) = provided.next() {
+        if expected.trim().is_empty() || provided.next().is_some() {
+            return Err(ApiError::bad_request("expected_instance_id 不合法"));
+        }
+        if expected != &dev.instance_id {
+            return Err(ApiError::new(StatusCode::CONFLICT, TARGET_CHANGED));
+        }
+    }
+    Ok(())
+}
+
 fn query_params(uri: &Uri) -> Vec<(String, String)> {
     let Some(q) = uri.query() else {
         return Vec::new();
@@ -392,6 +420,7 @@ pub const DETAIL_STAT_TIMEOUT_MS: u64 = 3000;
 async fn device_detail(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> ApiResult<Response> {
     let id = parse_id(&id)?;
     let _guard = crate::db::device_write_lock(id).lock_owned().await;
@@ -401,16 +430,28 @@ async fn device_detail(
         .map_err(|_| ApiError::internal("服务器内部错误"))?
         // 原版详情 404 文案（contract.md §1.3 #10），保持对等
         .ok_or_else(|| ApiError::not_found("Device not found"))?;
+    validate_expected_query(&dev, &uri)?;
     let target = dev.to_target();
     let stat_timeout = Duration::from_millis(DETAIL_STAT_TIMEOUT_MS).min(state.ctrl.timeout);
     let (stat_res, wifi_res) = tokio::join!(
         tokio::time::timeout(stat_timeout, state.ctrl.call(&target, "stat", &[])),
         state.ctrl.call(&target, "askwfstore", &[]),
     );
+    let mut identity_verified = false;
+    if let Ok(Ok(ref outcome)) = stat_res {
+        identity_verified = verify_response_identity(&state, &dev, outcome)?;
+    }
+    let current = get_device_or_404(&state, id)?;
     let (wifilist, wifi_error) = match wifi_res {
-        Ok(outcome) => (extract_wifi_list(&outcome.value), None),
+        Ok(outcome) => {
+            identity_verified |= verify_response_identity(&state, &current, &outcome)?;
+            (extract_wifi_list(&outcome.value), None)
+        },
         Err(e) => (json!([]), Some(ctrl_error_detail(&e))),
     };
+    if !identity_verified && (wifi_error.is_none() || matches!(stat_res, Ok(Ok(_)))) {
+        identity_verified = verify_physical_target(&state, &current).await?;
+    }
     let mut dev = dev;
     if wifi_error.is_none() && !matches!(stat_res, Ok(Ok(_))) {
         dev.last_seen = now_ts();
@@ -460,6 +501,7 @@ async fn device_detail(
         "forwardconfig_note": "转发配置结构化读取为后续阶段（v1.1），当前不返回冒充数据",
         "wifilist": wifilist,
         "stat_source": stat_source,
+        "identity_verified": identity_verified,
     });
     if let Some(err) = wifi_error {
         body["wifi_error"] = json!(err);
@@ -514,6 +556,7 @@ async fn tel_hangup(
             return Err(ApiError::new(StatusCode::CONFLICT, "所选卡槽号码已变化，请重新选择"));
         }
     }
+    verify_physical_target(&state, &dev).await?;
     let slot_s = slot.to_string();
     // v5.1.1（03）：受理≠完成，透传设备 type 并按 status 语义返回。
     match state
@@ -522,6 +565,9 @@ async fn tel_hangup(
         .await
     {
         Ok(outcome) => {
+            if verify_response_identity(&state, &dev, &outcome).is_err() {
+                return Ok((StatusCode::BAD_GATEWAY, Json(json!({"ok":false,"status":"unknown","detail":"返回设备身份不一致，操作结果未确认","deviceId":device_id,"slot":slot}))).into_response());
+            }
             let _ = state.db.touch_instance(&dev, now_ts(), "probe");
             let status = outcome.call_status();
             audit(
@@ -606,19 +652,24 @@ async fn tel_hangup(
 async fn wifi_store(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> ApiResult<Response> {
     let id = parse_id(&id)?;
+    let _guard = crate::db::device_write_lock(id).lock_owned().await;
     let dev = get_device_or_404(&state, id)?;
+    validate_expected_query(&dev, &uri)?;
     let outcome = state
         .ctrl
         .call(&dev.to_target(), "askwfstore", &[])
         .await
         .map_err(ctrl_error_to_api)?;
+    let identity_verified = verify_manual_read(&state, &dev, &outcome).await?;
     saved_for_device(state.db.touch_instance(&dev, now_ts(), "probe"))?;
     Ok(json_ok(json!({
         "ok": true,
         "deviceId": id,
         "instance_id": dev.instance_id,
+        "identity_verified": identity_verified,
         "code": outcome.code,
         "wifilist": extract_wifi_list(&outcome.value),
     })))
@@ -674,7 +725,12 @@ async fn wifi_delete(
     // Some firmware may fold SSID case when deleting: if a distinct name
     // differs only in case, refusing is safer than risking both networks.
     let before = match state.ctrl.call(&dev.to_target(), "askwfstore", &[]).await {
-        Ok(pre) => wifi_store_ssids(&pre.value),
+        Ok(pre) => {
+            if !verify_response_identity(&state, &dev, &pre)? {
+                verify_physical_target(&state, &dev).await?;
+            }
+            wifi_store_ssids(&pre.value)
+        },
         Err(_) => None,
     };
     // The baseline query awaits the device. Recheck the endpoint after that wait.
@@ -704,12 +760,15 @@ async fn wifi_delete(
         .await
     {
         Ok(outcome) => {
+            if verify_response_identity(&state, &dev, &outcome).is_err() {
+                return Ok((StatusCode::BAD_GATEWAY, Json(json!({"ok":false,"status":"unconfirmed","unconfirmed":true,"verified":false,"detail":"返回设备身份不一致，操作结果未确认","deviceId":id,"ssid":ssid}))).into_response());
+            }
             let _ = state.db.touch_instance(&dev, now_ts(), "probe");
             // 删除后回读核对：形态正常且目标消失才 verified；
             // 仍存在/回读失败/形态不明一律 unconfirmed。
             let readback = state.ctrl.call(&dev.to_target(), "askwfstore", &[]).await;
             let (ok, status, verified, error) = match &readback {
-                Ok(rb) => match wifi_store_ssids(&rb.value) {
+                Ok(rb) if verify_response_identity(&state, &dev, rb).is_ok() => match wifi_store_ssids(&rb.value) {
                     Some(ssids) if ssids.iter().any(|x| x == &ssid) => (
                         false,
                         "unconfirmed",
@@ -724,7 +783,7 @@ async fn wifi_delete(
                         Some("删除后回读 askwfstore 形态不明，结果未确认"),
                     ),
                 },
-                Err(_) => (
+                _ => (
                     false,
                     "unconfirmed",
                     false,
@@ -864,10 +923,16 @@ async fn restart_device(
             http_status: StatusCode::CONFLICT,
         };
     }
+    if let Err(e) = verify_physical_target(state, dev).await {
+        return RestartResult { status: crate::ctrl::CallStatus::Failed, device_type: None, code: None, note: String::new(), error: Some(e.detail), http_status: e.status };
+    }
     // confirm 门已在 handler 校验；此处用 call_typed 透传 type，
     // 不再受理（401）即 ok 冒充完成。
     match state.ctrl.call_typed(&dev.to_target(), cmd, params).await {
         Ok(outcome) => {
+            if verify_response_identity(state, dev, &outcome).is_err() {
+                return RestartResult { status: crate::ctrl::CallStatus::Unknown, device_type: None, code: None, note: String::new(), error: Some("返回设备身份不一致，操作结果未确认".into()), http_status: StatusCode::BAD_GATEWAY };
+            }
             let _ = state.db.touch_instance(dev, now_ts(), "probe");
             RestartResult {
                 status: outcome.call_status(),
@@ -1324,15 +1389,18 @@ async fn batch_slot_restart(
 async fn device_stat(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> ApiResult<Response> {
     let id = parse_id(&id)?;
     let _guard = crate::db::device_write_lock(id).lock_owned().await;
     let dev = get_device_or_404(&state, id)?;
+    validate_expected_query(&dev, &uri)?;
     let outcome = state
         .ctrl
         .call(&dev.to_target(), "stat", &[])
         .await
         .map_err(ctrl_error_to_api)?;
+    let identity_verified = verify_response_identity(&state, &dev, &outcome)?;
     let now = now_ts();
     saved_for_device(state.db.touch_instance(&dev, now, "probe"))?;
     let upd = parse_stat_update(&outcome.value);
@@ -1342,6 +1410,8 @@ async fn device_stat(
     Ok(json_ok(json!({
         "ok": true,
         "deviceId": id,
+        "instance_id": dev.instance_id,
+        "identity_verified": identity_verified,
         "code": outcome.code,
         "status": derived_status(now, now),
         "lastSeen": now,
@@ -1379,12 +1449,14 @@ async fn device_card(
     };
     let _guard = crate::db::device_write_lock(id).lock_owned().await;
     let dev = get_device_or_404(&state, id)?;
+    validate_expected_query(&dev, &uri)?;
     let slot_s = slot.to_string();
     let outcome = state
         .ctrl
         .call(&dev.to_target(), "readcard", &[&slot_s])
         .await
         .map_err(ctrl_error_to_api)?;
+    let identity_verified = verify_manual_read(&state, &dev, &outcome).await?;
     let now = now_ts();
     saved_for_device(state.db.touch_instance(&dev, now, "probe"))?;
     // readcard 顺带回写该槽状态/PLMN/号码（防御性解析，缺失不清空；
@@ -1396,6 +1468,8 @@ async fn device_card(
     Ok(json_ok(json!({
         "ok": true,
         "deviceId": id,
+        "instance_id": dev.instance_id,
+        "identity_verified": identity_verified,
         "slot": slot,
         "code": outcome.code,
         "status": derived_status(now, now),
@@ -1411,18 +1485,24 @@ async fn device_ping(
     State(state): State<Arc<AppState>>,
     addr: ClientIp,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> ApiResult<Response> {
     let ip = client_ip(&addr);
     let id = parse_id(&id)?;
+    let _guard = crate::db::device_write_lock(id).lock_owned().await;
     let dev = get_device_or_404(&state, id)?;
+    crate::comm_routes::verify_instance(&dev, &parse_body(&body)?)?;
     match state.ctrl.call(&dev.to_target(), "ping", &[]).await {
         Ok(outcome) => {
+            let identity_verified = verify_response_identity(&state, &dev, &outcome)?;
             let now = now_ts();
             saved_for_device(state.db.touch_instance(&dev, now, "probe"))?;
             audit(&state, "ping", Some(id), &ip, "ok");
             Ok(json_ok(json!({
                 "ok": true,
                 "deviceId": id,
+        "instance_id": dev.instance_id,
+        "identity_verified": identity_verified,
                 "code": outcome.code,
                 "status": derived_status(now, now),
                 "lastSeen": now,
@@ -1451,17 +1531,23 @@ async fn http_log_switch(
     State(state): State<Arc<AppState>>,
     addr: ClientIp,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> ApiResult<Response> {
     let ip = client_ip(&addr);
     let id = parse_id(&id)?;
+    let _guard = crate::db::device_write_lock(id).lock_owned().await;
     let dev = get_device_or_404(&state, id)?;
+    validate_expected_query(&dev, &uri)?;
     match state.ctrl.call(&dev.to_target(), "askreqlog", &[]).await {
         Ok(outcome) => {
+            let identity_verified = verify_manual_read(&state, &dev, &outcome).await?;
             saved_for_device(state.db.touch_instance(&dev, now_ts(), "probe"))?;
             audit(&state, "http_log_switch_read", Some(id), &ip, "ok");
             Ok(json_ok(json!({
                 "ok": true,
                 "deviceId": id,
+        "instance_id": dev.instance_id,
+        "identity_verified": identity_verified,
                 "code": outcome.code,
                 "value": redact_value(&outcome.value),
             })))
@@ -1485,16 +1571,20 @@ async fn http_log_count(
     State(state): State<Arc<AppState>>,
     addr: ClientIp,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> ApiResult<Response> {
     let ip = client_ip(&addr);
     let id = parse_id(&id)?;
+    let _guard = crate::db::device_write_lock(id).lock_owned().await;
     let dev = get_device_or_404(&state, id)?;
+    validate_expected_query(&dev, &uri)?;
     match state
         .ctrl
         .call(&dev.to_target(), "askhttplogcnt", &[])
         .await
     {
         Ok(outcome) => {
+            let identity_verified = verify_manual_read(&state, &dev, &outcome).await?;
             saved_for_device(state.db.touch_instance(&dev, now_ts(), "probe"))?;
             audit(&state, "http_log_count_read", Some(id), &ip, "ok");
             let count = match &outcome.value {
@@ -1505,6 +1595,8 @@ async fn http_log_count(
             Ok(json_ok(json!({
                 "ok": true,
                 "deviceId": id,
+        "instance_id": dev.instance_id,
+        "identity_verified": identity_verified,
                 "code": outcome.code,
                 "count": count,
                 "value": redact_value(&outcome.value),
@@ -1548,7 +1640,9 @@ async fn http_log_entry(
     if kind != "ok" && kind != "err" {
         return Err(ApiError::bad_request("kind 必须为 ok 或 err"));
     }
+    let _guard = crate::db::device_write_lock(id).lock_owned().await;
     let dev = get_device_or_404(&state, id)?;
+    validate_expected_query(&dev, &uri)?;
     let index_s = index.to_string();
     match state
         .ctrl
@@ -1556,6 +1650,7 @@ async fn http_log_entry(
         .await
     {
         Ok(outcome) => {
+            let identity_verified = verify_manual_read(&state, &dev, &outcome).await?;
             saved_for_device(state.db.touch_instance(&dev, now_ts(), "probe"))?;
             // v5.1.1（08）：日志末尾无记录不是网关错误。
             if outcome.no_record {
@@ -1569,6 +1664,8 @@ async fn http_log_entry(
                 return Ok(json_ok(json!({
                     "ok": true,
                     "deviceId": id,
+        "instance_id": dev.instance_id,
+        "identity_verified": identity_verified,
                     "kind": kind,
                     "index": index,
                     "code": 200,
@@ -1587,6 +1684,8 @@ async fn http_log_entry(
             Ok(json_ok(json!({
                 "ok": true,
                 "deviceId": id,
+        "instance_id": dev.instance_id,
+        "identity_verified": identity_verified,
                 "kind": kind,
                 "index": index,
                 "code": outcome.code,

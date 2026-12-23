@@ -309,7 +309,7 @@ async fn preview_cannot_bypass_redaction_by_renaming_secret_key() {
 #[tokio::test]
 async fn config_read_redacts_url_and_webhook_query_secrets() {
     let mut fx = fixture().await;
-    let cfg = "{\"wps\":\"wifi-secret-123\",\"uip\":\"192.168.1.1\",\"url\":\"http://x/cb?token=abc&ok=1\",\"webhook\":\"https://u:pass99@hook.example.com/cb?key=ksecret&bot_token=btok77&mode=fast\"}";
+    let cfg = "{\"wps\":\"wifi-secret-123\",\"uip\":\"192.168.1.1\",\"url\":\"http://x/cb?token=abc&ok=1\",\"webhook\":\"https://u:pass99@hook.example.com/cb?key=ksecret&bot_token=btok77&mode=fast&%74oken=SYNTHETIC_ENCODED_SECRET\"}";
     let fake = spawn_fake(cfg).await;
     let id = fx.add_device(&fake);
 
@@ -323,7 +323,7 @@ async fn config_read_redacts_url_and_webhook_query_secrets() {
     let item = &v["configs"][0];
     assert_eq!(item["ok"], json!(true), "{raw}");
     assert_eq!(item["redacted"], json!(true), "{raw}");
-    for secret in ["abc", "pass99", "ksecret", "btok77", "wifi-secret-123"] {
+    for secret in ["abc", "pass99", "ksecret", "btok77", "wifi-secret-123", "SYNTHETIC_ENCODED_SECRET"] {
         assert!(
             !raw.contains(secret),
             "config/read 响应不应包含敏感值 {secret}: {raw}"
@@ -333,9 +333,16 @@ async fn config_read_redacts_url_and_webhook_query_secrets() {
     // url/webhook 应保留主体结构并只对敏感参数/凭据打码，而不是整值替换成 "***"。
     assert!(cfg_out.contains("http://x/cb?token=***&ok=1"), "{cfg_out}");
     assert!(
-        cfg_out.contains("https://***@hook.example.com/cb?key=***&bot_token=***&mode=fast"),
+        cfg_out.contains("https://***@hook.example.com/cb?key=***&bot_token=***&mode=fast&%74oken=***"),
         "{cfg_out}"
     );
+    // Encoded query keys are guarded exactly like plain query keys; no
+    // raw regex hit can mutate/unwrap a hidden credential in the preview.
+    let (_, preview, raw) = fx.post("/api/devices/batch/config/preview",json!({
+        "device_ids":[id],"pattern":"SYNTHETIC_ENCODED_SECRET","replacement":"new","flags":""
+    })).await;
+    assert_eq!(preview["previews"][0]["ok"], false, "{raw}");
+    assert!(!raw.contains("SYNTHETIC_ENCODED_SECRET"), "{raw}");
 }
 
 #[test]

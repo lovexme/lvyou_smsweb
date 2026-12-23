@@ -258,6 +258,7 @@ function onKeydown(e) {
     case ' ':
       if (idx < 0) break
       e.preventDefault()
+      e.stopPropagation()
       select(idx === 0 ? null : options.value[idx - 1])
       break
   }

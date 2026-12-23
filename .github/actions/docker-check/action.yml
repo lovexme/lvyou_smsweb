@@ -31,6 +31,10 @@ runs:
         done
         echo "version=$version" >> "$GITHUB_OUTPUT"
 
+    - name: Check floating-tag promotion ordering
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/promotion-smoke.sh"
+
     - name: Validate all three Compose definitions
       shell: bash
       run: |

@@ -550,3 +550,61 @@ async fn deployment_diagnostics_require_login_and_expose_no_secrets() {
     assert!(data["network"]["mode"].is_string());
     assert!(data["checks"]["ipv6Listening"].is_null());
 }
+
+#[tokio::test]
+async fn unauthenticated_logout_does_not_amplify_audit_and_guarded_logout_revokes_only_original_session() {
+    let state = test_state("Str0ng!pass");
+    let app = build_app(state.clone());
+    let count_logout = || state.db.lock_conn().query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE action='logout'", [], |r| r.get::<_, i64>(0),
+    ).unwrap();
+    let baseline = count_logout();
+    for _ in 0..20 {
+        let (status, headers, _) = send(&app, req(Method::POST, "/api/logout", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cookie_pair(&headers, "board_mgr_auth").unwrap(), "board_mgr_auth=");
+    }
+    assert_eq!(count_logout(), baseline);
+
+    let (status, cookies_a, body_a) = login(&app, "Str0ng!pass").await;
+    assert_eq!(status, StatusCode::OK);
+    let a: serde_json::Value = serde_json::from_str(&body_a).unwrap();
+    let generation_a = a["session_generation"].as_str().unwrap();
+    let (status, cookies_b, body_b) = login(&app, "Str0ng!pass").await;
+    assert_eq!(status, StatusCode::OK);
+    let b: serde_json::Value = serde_json::from_str(&body_b).unwrap();
+    let generation_b = b["session_generation"].as_str().unwrap();
+    assert_ne!(generation_a, generation_b);
+    let request = |cookies: &axum::http::HeaderMap, generation: &str, csrf_ok: bool| {
+        let mut r = req(Method::POST, "/api/logout", None);
+        let auth = cookie_pair(cookies, "board_mgr_auth").unwrap();
+        let csrf = cookie_pair(cookies, "board_mgr_csrf").unwrap();
+        r.headers_mut().insert(header::COOKIE, format!("{auth}; {csrf}").parse().unwrap());
+        r.headers_mut().insert("x-session-generation", generation.parse().unwrap());
+        if csrf_ok { r.headers_mut().insert("x-csrf-token", csrf.split_once('=').unwrap().1.parse().unwrap()); }
+        r
+    };
+    let me = |cookies: &axum::http::HeaderMap| {
+        let mut r = req(Method::GET, "/api/me", None);
+        r.headers_mut().insert(header::COOKIE, cookie_pair(cookies, "board_mgr_auth").unwrap().parse().unwrap());
+        r
+    };
+    // A stale retry hits B's shared browser cookie, not its original cookie.
+    let (status, headers, _) = send(&app, request(&cookies_b, generation_a, true)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    assert_eq!(count_logout(), baseline);
+    assert_eq!(send(&app, me(&cookies_b)).await.0, StatusCode::OK);
+    assert_eq!(send(&app, request(&cookies_a, generation_a, false)).await.0, StatusCode::FORBIDDEN);
+    // Actual original-session logout: durable revocation without late cookie
+    // clearing headers that could erase B's new cookie.
+    let (status, headers, _) = send(&app, request(&cookies_a, generation_a, true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    assert_eq!(count_logout(), baseline + 1);
+    assert_eq!(send(&app, me(&cookies_a)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, me(&cookies_b)).await.0, StatusCode::OK);
+    let (status, _, _) = send(&app, request(&cookies_a, generation_a, true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(count_logout(), baseline + 1);
+}

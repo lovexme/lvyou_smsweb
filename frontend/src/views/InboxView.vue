@@ -86,15 +86,15 @@
       <button class="toolbar-btn" @click="reload(page)">重试</button>
     </div>
 
-    <div v-else-if="loading && items.length === 0" class="empty-state">
+    <div v-if="loading && items.length === 0" class="empty-state">
       <p>加载中…</p>
     </div>
 
-    <div v-else-if="items.length === 0" class="empty-state">
+    <div v-else-if="items.length === 0 && !error" class="empty-state">
       <p>{{ emptyText }}</p>
     </div>
 
-    <ul v-else class="msg-list">
+    <ul v-else-if="items.length" class="msg-list">
       <li
         v-for="item in items"
         :key="item.id"
@@ -219,6 +219,7 @@ let readQueue = Promise.resolve()
 const queuedReads = new Set()
 let loadSeq = 0
 let inFlight = false
+let hasLoaded = false
 async function reload(targetPage = 1, quiet = false) {
   if (authStore.status === 'guest') return
   const seq = ++loadSeq
@@ -252,13 +253,14 @@ async function reload(targetPage = 1, quiet = false) {
     if (!items.value.some(row => row.id === expandedId.value)) expandedId.value = null
     error.value = ''
     stale.value = false
+    hasLoaded = true
   } catch (e) {
     if (!current()) return
-    if (quiet && items.value.length) { stale.value = true; return }
-    error.value = errText(e, tab.value === 'inbox' ? '收件箱加载失败' : '发送记录加载失败')
-    items.value = []
-    total.value = 0
-    pages.value = 0
+    // Keep last valid data and counts on proxy/malformed response. Never
+    // depict a failed request as an empty inbox or a successful mark-read.
+    stale.value = hasLoaded
+    if (quiet && hasLoaded && !error.value) return
+    error.value = errText(e, tab.value === 'inbox' ? '收件箱加载失败，请刷新核对' : '发送记录加载失败，请刷新核对')
   } finally {
     if (current()) { loading.value = false; inFlight = false }
   }
@@ -267,6 +269,11 @@ async function reload(targetPage = 1, quiet = false) {
 function switchTab(next) {
   if (tab.value === next) return
   items.value = []
+  total.value = 0
+  pages.value = 0
+  page.value = 1
+  hasLoaded = false
+  stale.value = false
   expandedId.value = null
   tab.value = next
   keyword.value = ''
@@ -297,6 +304,8 @@ const _unregisterSessionReset = registerSessionReset(() => {
   queuedReads.clear()
   marking.value = false
   stale.value = false
+  hasLoaded = false
+  inFlight = false
   clearTimeout(searchTimer)
   tab.value = 'inbox'
   items.value = []
@@ -334,7 +343,8 @@ function updateRead(item) {
       const data = item ? await markInboxRead(id) : await markAllInboxRead()
       if (generation !== session) return
       unreadRevision++
-      if (Number.isFinite(data.unread_count)) unreadCount.value = data.unread_count
+      // API validates explicit ok=true and authoritative count beforehand.
+      unreadCount.value = data.unread_count
       if (tab.value === 'inbox') {
         for (const row of items.value) {
           if (!item || row.id === id) row.is_read = true

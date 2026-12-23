@@ -2,6 +2,7 @@
 // 后端：src/inbox_routes.rs。登录态/CSRF 由 client.js 拦截器统一处理。
 // 禁批量导出：本模块不提供任何导出函数，UI 亦无导出入口。
 import { api, ensureOk, errText, unwrap } from './client'
+import { validateInboxPage, validateSentPage, validateMarkRead } from '../utils/responseContracts'
 
 const T_NORMAL = { timeout: 30000 }
 
@@ -36,25 +37,25 @@ function cleanParams(params) {
 // -> {items,total,page,page_size,pages,unread_count,retention_days}
 export async function listInbox(params = {}) {
   const resp = await api.get('/api/inbox', { ...T_NORMAL, params: cleanParams(params) })
-  return unwrap(resp)
+  return validateInboxPage(unwrap(resp))
 }
 
 // POST /api/inbox/{id}/read -> {ok, unread_count}
 export async function markInboxRead(id) {
   const resp = await api.post(`/api/inbox/${encodeURIComponent(id)}/read`, undefined, T_NORMAL)
-  return ensureOk(unwrap(resp), '标记已读失败')
+  return validateMarkRead(ensureOk(unwrap(resp), '标记已读失败'))
 }
 
 // POST /api/inbox/read-all {device_id?} -> {ok, updated, unread_count}
 export async function markAllInboxRead(deviceId) {
   const body = deviceId ? { device_id: deviceId } : {}
   const resp = await api.post('/api/inbox/read-all', body, T_NORMAL)
-  return ensureOk(unwrap(resp), '全部标记已读失败')
+  return validateMarkRead(ensureOk(unwrap(resp), '全部标记已读失败'), true)
 }
 
 // GET /api/sms/sent?page&page_size&q&device_id&status
 // -> {items,total,page,page_size,pages,unmatched_count,unmatched_events}
 export async function listSent(params = {}) {
   const resp = await api.get('/api/sms/sent', { ...T_NORMAL, params: cleanParams(params) })
-  return unwrap(resp)
+  return validateSentPage(unwrap(resp))
 }

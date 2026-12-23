@@ -107,8 +107,17 @@ fn stamp(path: &Path) -> ResultBox<Stamp> {
 enum Health {
     Unchecked,
     Verified,
+    Recoverable,
     Invalid,
     Unavailable,
+}
+
+impl Health {
+    // A historical snapshot that can be migrated is a recovery point too.
+    // Retention must not discard it just because its schema predates this app.
+    fn healthy(self) -> bool {
+        matches!(self, Self::Verified | Self::Recoverable)
+    }
 }
 
 static CHECKS: Mutex<Vec<(PathBuf, Stamp, Health)>> = Mutex::new(Vec::new());
@@ -201,7 +210,7 @@ const LAZY_TABLES: &[(&str, &str)] = &[
     ("sms_sent_mr", "sent_id device_id slot peer_norm mr created_ts updated_ts"),
     ("sms_part_receipts", "sent_id mr sms_st event_ts"),
     ("comm_ota_pending", "instance_id device_id candidate created_ts"),
-    ("comm_sms_requests", "request_key fingerprint device_id status http_status response_json created_ts updated_ts"),
+    ("comm_sms_requests", "request_key fingerprint dedupe_fingerprint sender_scope claim_generation device_id status http_status response_json created_ts updated_ts"),
     ("comm_wifi_previews", "preview_id device_ids_json ssid pwd_hash used created_ts expires_ts identities_json"),
     ("config_previews", "preview_id created_ts expires_ts kind device_ids pattern replacement flags preset binding_hash items consumed"),
     ("config_snapshots", "id ts preview_id device_id ip original_config original_hash replaced_hash status binding"),
@@ -209,6 +218,34 @@ const LAZY_TABLES: &[(&str, &str)] = &[
     ("batch_jobs", "id owner kind start_ms end_ms run results"),
     ("scan_jobs", "scan_id status progress cidr total probed found failed save_failed devices_json cancel_requested created_at finished_at failure_reasons_json"),
 ];
+
+// Only explicitly supported lazy migrations are admissible. Do not assume
+// an arbitrary missing field can be synthesized by the application.
+const OPTIONAL_MIGRATIONS: &[(&str, &str, &str)] = &[
+    ("comm_wifi_previews", "identities_json", "TEXT NOT NULL DEFAULT ''"),
+    ("comm_sms_requests", "dedupe_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ("comm_sms_requests", "sender_scope", "TEXT NOT NULL DEFAULT ''"),
+    ("comm_sms_requests", "claim_generation", "TEXT NOT NULL DEFAULT ''"),
+    ("sms_sent", "request_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ("sms_sent", "sender_scope", "TEXT NOT NULL DEFAULT ''"),
+    ("config_snapshots", "binding", "TEXT NOT NULL DEFAULT ''"),
+    ("scan_jobs", "failure_reasons_json", "TEXT NOT NULL DEFAULT '{}'"),
+];
+
+/// Run after core schema initialization, before the service accepts HTTP
+/// requests or starts the first scheduled backup. No feature table is created
+/// solely for backup compatibility. Legacy proof fields receive the same
+/// fail-closed defaults as their corresponding lazy route migrations.
+pub(crate) fn migrate_existing_optional_tables(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let tables = schema(&tx)?;
+    for (table, column, declaration) in OPTIONAL_MIGRATIONS {
+        if tables.contains_key(*table) && !has(&tables, table, column) {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"))?;
+        }
+    }
+    tx.commit()
+}
 
 fn valid_credentials(conn: &Connection, upgrade: bool) -> rusqlite::Result<bool> {
     let hash = conn
@@ -262,9 +299,24 @@ fn valid_schema(conn: &Connection, tables: &Schema, upgrade: bool) -> rusqlite::
     if upgrade {
         // The v3 migration introduced these four tables. Older databases may
         // lack them but cannot contain structurally incomplete copies of them.
-        return Ok(PUSH_TABLES.iter().all(|(table, columns)| {
-            (version < 3 && !tables.contains_key(*table)) || has(tables, table, columns)
-        }));
+        let pre_binding = historical_version(conn)?.is_some_and(|v| v < (5, 5, 7));
+        for (table, columns) in PUSH_TABLES {
+            if version < 3 && !tables.contains_key(*table) {
+                continue;
+            }
+            // Verified against the published 5.5.5 schema: the original
+            // sms_sent table had neither dev_id_text nor instance_id. Startup
+            // adds both with empty defaults; no history may be invented.
+            let complete = if *table == "sms_sent" && pre_binding {
+                has(tables, table, "id request_key device_id slot phone content status detail created_ts updated_ts last_event_id")
+            } else {
+                has(tables, table, columns)
+            };
+            if !complete || !primary_key(conn, table, "id")? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
     }
     for (table, key) in [
         ("sessions", "token_hash"),
@@ -286,10 +338,75 @@ fn valid_schema(conn: &Connection, tables: &Schema, upgrade: bool) -> rusqlite::
         && PUSH_TABLES
             .iter()
             .all(|(t, c)| has(tables, t, c) && has(tables, t, "instance_id"))
+        && has(tables, "sms_sent", "request_fingerprint sender_scope")
         && has(tables, "call_records", "started_estimated")
         && LAZY_TABLES
             .iter()
             .all(|(t, c)| !tables.contains_key(*t) || has(tables, t, c)))
+}
+
+fn release_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = raw.split('.');
+    let version = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    parts.next().is_none().then_some(version)
+}
+
+fn historical_version(conn: &Connection) -> rusqlite::Result<Option<(u32, u32, u32)>> {
+    let marker: Option<String> = conn.query_row(
+        "SELECT value FROM settings WHERE key='lvyou_service_version'", [], |r| r.get(0)
+    ).optional()?;
+    // The tagged 5.5.5 source did not have upgrade.rs or this marker. A
+    // markerless operational backup can be recognized only if its complete
+    // business schema matches the known historical format below.
+    Ok(match marker.as_deref() {
+        None => Some((5, 5, 5)),
+        Some(raw) => release_version(raw),
+    })
+}
+
+/// Historical *operational* snapshots still need intact business tables,
+/// primary keys and credentials. Only fields added by known migrations may
+/// be absent. In contrast to upgrade backups, this cannot treat missing SMS
+/// tables as valid merely because a user_version number is old.
+fn valid_historical_snapshot(conn: &Connection, tables: &Schema) -> rusqlite::Result<bool> {
+    if !has(tables, "settings", "key value") {
+        return Ok(false);
+    }
+    let Some(version) = historical_version(conn)? else {
+        return Ok(false);
+    };
+    let current = release_version(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0));
+    // Snapshots were introduced in 5.5.5. Some older 5.5 installations also
+    // have compatible manually named recovery copies; require their actual
+    // structures rather than inferring validity from a version marker.
+    if version < (5, 5, 0) || version >= current {
+        return Ok(false);
+    }
+    let mut migrated = tables.clone();
+    for (table, column, _) in OPTIONAL_MIGRATIONS {
+        if let Some(columns) = migrated.get_mut(*table) {
+            columns.insert((*column).into());
+        }
+    }
+    // 5.5.7's upgrade explicitly added registration bindings to history.
+    // A legacy value is never inferred: startup uses an empty binding.
+    if version < (5, 5, 7) {
+        for (table, _) in PUSH_TABLES {
+            if let Some(columns) = migrated.get_mut(*table) {
+                columns.insert("instance_id".into());
+            }
+        }
+        if let Some(columns) = migrated.get_mut("fleet_history") {
+            columns.insert("instance_id".into());
+        }
+        if let Some(columns) = migrated.get_mut("call_records") {
+            columns.insert("started_estimated".into());
+        }
+        if let Some(columns) = migrated.get_mut("sms_sent") {
+            columns.insert("dev_id_text".into());
+        }
+    }
+    valid_schema(conn, &migrated, false)
 }
 
 fn validate_copy_against(
@@ -322,9 +439,23 @@ fn inspect(path: &Path) -> Health {
     let Ok(before) = stamp(path) else {
         return Health::Unavailable;
     };
-    let result = match validate_copy(path, false) {
-        Ok(true) => Health::Verified,
-        Ok(false) => Health::Invalid,
+    let result = match (|| -> rusqlite::Result<Health> {
+        let conn = Connection::open_with_flags(
+            path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let tables = schema(&conn)?;
+        if conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? != "ok" {
+            return Ok(Health::Invalid);
+        }
+        if valid_schema(&conn, &tables, false)? {
+            Ok(Health::Verified)
+        } else if valid_historical_snapshot(&conn, &tables)? {
+            Ok(Health::Recoverable)
+        } else {
+            Ok(Health::Invalid)
+        }
+    })() {
+        Ok(result) => result,
         Err(e)
             if matches!(
                 e.sqlite_error_code(),
@@ -358,7 +489,7 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64) -> ResultBox<bool> {
         {
             if ts - time < (p.hours * 3600) as i64 {
                 let path = dir.join(&name);
-                if status(&path) == Health::Verified || inspect(&path) == Health::Verified {
+                if status(&path).healthy() || inspect(&path).healthy() {
                     return Ok(false);
                 }
                 eprintln!("自动备份 {name} 不可用，准备重新备份");
@@ -377,7 +508,7 @@ fn create(db: &Path, auto: bool, p: Policy, ts: i64) -> ResultBox<bool> {
             let path = dir.join(name);
             if kept >= p.keep {
                 fs::remove_file(path)?;
-            } else if inspect(&path) == Health::Verified {
+            } else if inspect(&path).healthy() {
                 kept += 1;
             }
         }
@@ -505,12 +636,16 @@ async fn report(s: Arc<AppState>, manual: bool) -> ApiResult<Json<Value>> {
         let dir = directory(path);
         let saved = stored_policy(&s).map_err(failure)?;
         let p = saved.unwrap_or(DISABLED);
-        if manual {
+        let created_snapshot = if manual {
             let _guard = LOCK.try_lock().map_err(|_| {
                 ApiError::new(axum::http::StatusCode::CONFLICT, "备份或校验正在进行")
             })?;
-            create(path, false, p, now_ts()).map_err(failure)?;
-        }
+            let ts = now_ts();
+            if !create(path, false, p, ts).map_err(failure)? {
+                return Err(ApiError::internal("本次未生成备份，请刷新核对"));
+            }
+            Some(format!("manual-{ts}.sqlite"))
+        } else { None };
         let rows = list(&dir).map_err(failure)?;
         let items: Vec<_> = rows
             .iter()
@@ -524,6 +659,7 @@ async fn report(s: Arc<AppState>, manual: bool) -> ApiResult<Json<Value>> {
             .collect();
         Ok(Json(json!({
             "policy":p, "policy_invalid":saved.is_none(), "items":items, "total":rows.len(), "directory":dir,
+            "created_snapshot":created_snapshot,
             "last_error":s.db.get_setting("snapshot_error_v55").unwrap_or_default()
         })))
     })
@@ -759,6 +895,170 @@ mod tests {
         assert!(validate_copy(&path, true)?);
         assert!(!validate_copy(&path, false)?);
         drop(conn);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_repairs_existing_lazy_schema_before_first_backup() -> ResultBox<()> {
+        let dir = std::env::temp_dir().join(format!("lv59-old-lazy-{}", crate::auth::new_token()?));
+        fs::create_dir(&dir)?;
+        let path = dir.join("data.db");
+        let state = fixture_state(&path);
+        let original_hash = state.db.get_setting(crate::auth::SETTING_PASSWORD_HASH)?;
+        {
+            let conn = state.db.lock_conn();
+            conn.execute_batch(
+                "ALTER TABLE sms_sent DROP COLUMN sender_scope;
+                 ALTER TABLE sms_sent DROP COLUMN request_fingerprint;
+                 CREATE TABLE comm_sms_requests(
+                    request_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+                    device_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+                    http_status INTEGER NOT NULL DEFAULT 0, response_json TEXT NOT NULL DEFAULT '',
+                    created_ts INTEGER NOT NULL, updated_ts INTEGER NOT NULL);
+                 INSERT INTO comm_sms_requests(request_key,fingerprint,device_id,created_ts,updated_ts)
+                    VALUES('old','old-hash',42,10,20);
+                 CREATE TABLE comm_wifi_previews(
+                    preview_id TEXT PRIMARY KEY, device_ids_json TEXT NOT NULL,
+                    ssid TEXT NOT NULL, pwd_hash TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0,
+                    created_ts INTEGER NOT NULL, expires_ts INTEGER NOT NULL);
+                 INSERT INTO comm_wifi_previews VALUES('old','[42]','fixture','hash',0,10,20);
+                 CREATE TABLE config_snapshots(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                    preview_id TEXT NOT NULL DEFAULT '', device_id INTEGER NOT NULL,
+                    ip TEXT NOT NULL DEFAULT '', original_config TEXT NOT NULL,
+                    original_hash TEXT NOT NULL, replaced_hash TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending');
+                 INSERT INTO config_snapshots(ts,device_id,original_config,original_hash)
+                    VALUES(10,42,'fixture','hash');
+                 CREATE TABLE scan_jobs(
+                    scan_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'running',
+                    progress TEXT NOT NULL DEFAULT '',cidr TEXT NOT NULL DEFAULT '',
+                    total INTEGER NOT NULL DEFAULT 0,probed INTEGER NOT NULL DEFAULT 0,
+                    found INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0,
+                    save_failed INTEGER NOT NULL DEFAULT 0,devices_json TEXT NOT NULL DEFAULT '[]',
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0,
+                    finished_at INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO scan_jobs(scan_id,status,found,devices_json) VALUES('old','done',1,'[{\"id\":42}]');",
+            )?;
+        }
+        state.db.set_setting("lvyou_service_version", "5.5.4")?;
+        drop(state);
+
+        // Historical file verification is read-only and recognizes precisely
+        // these known migration fields, not a missing business table or field.
+        let backups = directory(&path);
+        fs::create_dir(&backups)?;
+        let historical = backups.join("manual-100.sqlite");
+        Connection::open(&path)?.execute("VACUUM INTO ?1", [historical.to_str().unwrap()])?;
+        let bytes = fs::read(&historical)?;
+        assert_eq!(inspect(&historical), Health::Recoverable);
+        assert_eq!(fs::read(&historical)?, bytes);
+        assert!(!validate_copy(&historical, false)?);
+
+        let cfg = crate::config::Config::from_map(&std::collections::HashMap::from([
+            ("BMDB".into(), path.to_string_lossy().into_owned()),
+            ("BMUIPASS".into(), "not-the-original-password".into()),
+        ]))?;
+        let restarted = crate::upgrade::start(cfg.clone())?;
+        assert_eq!(restarted.db.get_setting(crate::auth::SETTING_PASSWORD_HASH)?, original_hash);
+        assert!(crate::upgrade::has_upgrade_backup(&path).unwrap_or(false));
+        {
+            let conn = restarted.db.lock_conn();
+            let tables = schema(&conn)?;
+            for (table, col, _) in OPTIONAL_MIGRATIONS {
+                assert!(has(&tables, table, col), "{table}.{col} not migrated");
+            }
+            assert_eq!(conn.query_row("SELECT identities_json FROM comm_wifi_previews WHERE preview_id='old'",[],|r|r.get::<_,String>(0))?, "");
+            assert_eq!(conn.query_row("SELECT dedupe_fingerprint || sender_scope || claim_generation FROM comm_sms_requests WHERE request_key='old'",[],|r|r.get::<_,String>(0))?, "");
+            assert_eq!(conn.query_row("SELECT binding FROM config_snapshots WHERE device_id=42",[],|r|r.get::<_,String>(0))?, "");
+            assert_eq!(conn.query_row("SELECT found FROM scan_jobs WHERE scan_id='old'",[],|r|r.get::<_,i64>(0))?, 1);
+            assert_eq!(conn.query_row("SELECT failure_reasons_json FROM scan_jobs WHERE scan_id='old'",[],|r|r.get::<_,String>(0))?, "{}");
+        }
+
+        // No scan/config/WiFi route has been visited since successful upgrade.
+        let p = Policy { hours: 6, keep: 2 };
+        assert!(create(&path, false, p, 101)?);
+        assert!(create(&path, true, p, 102)?);
+        for name in ["manual-101.sqlite", "auto-102.sqlite"] {
+            assert_eq!(inspect(&backups.join(name)), Health::Verified);
+        }
+        drop(restarted);
+        drop(crate::upgrade::start(cfg)?); // same-version restart is idempotent
+
+        // A historical file with missing core SMS content, or an unknown
+        // missing config field, is not a recoverable snapshot.
+        let invalid = backups.join("manual-99.sqlite");
+        fs::copy(&historical, &invalid)?;
+        Connection::open(&invalid)?.execute_batch("DROP TABLE sms_inbox")?;
+        assert_eq!(inspect(&invalid), Health::Invalid);
+        fs::copy(&historical, &invalid)?;
+        Connection::open(&invalid)?.execute_batch("ALTER TABLE config_snapshots DROP COLUMN original_config")?;
+        assert_eq!(inspect(&invalid), Health::Invalid);
+        // A current snapshot cannot claim historical compatibility to hide a
+        // lost field. Its service version is already the current version.
+        let current = backups.join("manual-101.sqlite");
+        Connection::open(&current)?.execute_batch("ALTER TABLE config_snapshots DROP COLUMN binding")?;
+        assert_eq!(inspect(&current), Health::Invalid);
+
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn markerless_555_business_schema_migrates_without_losing_history() -> ResultBox<()> {
+        let dir = std::env::temp_dir().join(format!("lv59-old-555-{}", crate::auth::new_token()?));
+        fs::create_dir(&dir)?;
+        let path = dir.join("data.db");
+        drop(fixture_state(&path));
+        // Match the published v5.5.5 source's business table layout
+        // (60187d25793769ebceaa917e5425dfba12e9b69f), including lack of a
+        // lvyou_service_version setting and the pre-instance fleet-history PK.
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(
+            "DELETE FROM settings WHERE key='lvyou_service_version';
+             ALTER TABLE sms_sent DROP COLUMN request_fingerprint;
+             ALTER TABLE sms_sent DROP COLUMN sender_scope;
+             ALTER TABLE sms_sent DROP COLUMN instance_id;
+             ALTER TABLE sms_sent DROP COLUMN dev_id_text;
+             ALTER TABLE sms_inbox DROP COLUMN instance_id;
+             ALTER TABLE call_records DROP COLUMN instance_id;
+             DROP TABLE fleet_history;
+             CREATE TABLE fleet_history(device_id INTEGER NOT NULL,ts INTEGER NOT NULL,
+               online INTEGER NOT NULL,issues TEXT NOT NULL,signal INTEGER,change TEXT NOT NULL,
+               PRIMARY KEY(device_id,ts));
+             INSERT INTO sms_sent(request_key,device_id,slot,phone,content,status)
+               VALUES('old-fixture',42,1,'10086','old-sent','accepted');
+             INSERT INTO sms_inbox(device_id,slot,peer,content) VALUES(42,1,'10086','old-inbox');
+             INSERT INTO call_records(device_id,slot,peer,state) VALUES(42,1,'10086','ended');
+             INSERT INTO fleet_history VALUES(42,100,1,'[]',80,'fixture');",
+        )?;
+        assert!(validate_copy(&path, true)?);
+        assert!(!validate_copy(&path, false)?);
+        let copied = dir.join("old-manual.sqlite");
+        conn.execute("VACUUM INTO ?1", [copied.to_str().unwrap()])?;
+        drop(conn);
+        assert_eq!(inspect(&copied), Health::Recoverable);
+        let cfg = crate::config::Config::from_map(&std::collections::HashMap::from([
+            ("BMDB".into(), path.to_string_lossy().into_owned()),
+            ("BMUIPASS".into(), "not-the-original-password".into()),
+        ]))?;
+        let state = crate::upgrade::start(cfg)?;
+        {
+            let conn = state.db.lock_conn();
+            assert_eq!(conn.query_row("SELECT content FROM sms_sent WHERE request_key='old-fixture'",[],|r|r.get::<_,String>(0))?, "old-sent");
+            assert_eq!(conn.query_row("SELECT request_fingerprint || sender_scope || instance_id || dev_id_text FROM sms_sent WHERE request_key='old-fixture'",[],|r|r.get::<_,String>(0))?, "");
+            assert_eq!(conn.query_row("SELECT content FROM sms_inbox",[],|r|r.get::<_,String>(0))?, "old-inbox");
+            assert_eq!(conn.query_row("SELECT state FROM call_records",[],|r|r.get::<_,String>(0))?, "ended");
+            assert_eq!(conn.query_row("SELECT signal FROM fleet_history WHERE device_id=42",[],|r|r.get::<_,i64>(0))?, 80);
+        }
+        assert!(create(&path, false, DISABLED, 100)?);
+        assert_eq!(inspect(&directory(&path).join("manual-100.sqlite")), Health::Verified);
+        // Lack of the marker does not waive a missing business payload field.
+        Connection::open(&copied)?.execute_batch("ALTER TABLE sms_inbox DROP COLUMN content")?;
+        assert_eq!(inspect(&copied), Health::Invalid);
+        assert!(!validate_copy(&copied, true)?);
+        drop(state);
         fs::remove_dir_all(dir)?;
         Ok(())
     }
