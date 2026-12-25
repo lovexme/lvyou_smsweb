@@ -304,7 +304,7 @@ impl CtrlClient {
 
     /// 通用 /ctrl 调用：GET /ctrl?token=&cmd=&p1..p7。
     /// token 顺序：缓存（TTL 30 分钟）→ target.token → fetch_token。
-    /// token 失效（HTTP401 / type=401+code=100 / note 含 invalid token）清缓存重抓重试一次，不循环。
+    /// token 失效（HTTP401，或 code=100 且 type=401/note 含 invalid token）清缓存重抓重试一次，不循环。
     /// 业务判定绝不假成功：仅整数 code=0 成功；code!=0 BusinessFailed；缺 code/非 JSON Malformed。
     pub async fn call(
         &self,
@@ -618,22 +618,17 @@ fn store_token(tokens: &Mutex<HashMap<String, (String, Instant)>>, key: String, 
     guard.insert(key, (token, Instant::now()));
 }
 
-/// token 失效判定（基于完整设备应答契约）：
-/// AuthFailed（HTTP401）恒失效；业务 code=100 需同时满足 type=401 或 note 含
-/// "invalid token"；其他业务失败仅在 detail 含 "invalid token" 时判定。
-/// 任意 code=100 不判定失效，避免清缓存后重放 teldial/restart 等非幂等命令。
+/// token 失效判定（只认明确契约，防非幂等命令被设备应答触发重放）：
+/// AuthFailed（HTTP401）恒失效；业务失败仅 code=100 且同时满足 type=401 或
+/// note 含 "invalid token" 才判定。其他任意 code 即使 note/detail 含
+/// "invalid token" 也不判定——已执行的 teldial/restart/发短信不得因设备
+/// 应答文本被自动重发一次。
 fn is_token_invalid(f: &CtrlFailure) -> bool {
     match &f.error {
         CtrlError::AuthFailed(_) => true,
         CtrlError::BusinessFailed {
             code: Some(100), ..
-        } => {
-            f.device_type == Some(401)
-                || f.note.to_ascii_lowercase().contains("invalid token")
-        }
-        CtrlError::BusinessFailed { detail, .. } => {
-            detail.to_ascii_lowercase().contains("invalid token")
-        }
+        } => f.device_type == Some(401) || f.note.to_ascii_lowercase().contains("invalid token"),
         _ => false,
     }
 }
@@ -1005,8 +1000,26 @@ mod tests {
         assert!(is_token_invalid(&CtrlFailure::bare(CtrlError::AuthFailed(
             "401".into()
         ))));
-        // 其他业务失败 detail 含 invalid token 仍判定失效（原有语义）。
-        assert!(is_token_invalid(&biz_failure(7, "invalid token", None, "")));
+        // P2-3 回归：非 100 的任意 code 即使 detail/note 含 invalid token
+        // 也不判定失效，防已执行的非幂等命令被设备应答触发重放。
+        assert!(!is_token_invalid(&biz_failure(
+            7,
+            "invalid token",
+            None,
+            ""
+        )));
+        assert!(!is_token_invalid(&biz_failure(
+            7,
+            "",
+            Some(402),
+            "invalid token"
+        )));
+        assert!(!is_token_invalid(&biz_failure(
+            1,
+            "Invalid token.",
+            Some(401),
+            "Invalid token."
+        )));
     }
 
     #[test]

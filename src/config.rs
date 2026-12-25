@@ -441,10 +441,25 @@ impl Config {
         map: &mut HashMap<String, String>,
         env: impl IntoIterator<Item = (String, String)>,
     ) -> Result<(), ConfigError> {
+        // 安全开关与密钥类：空环境变量是显式关闭/清除，必须覆盖配置文件，
+        // 否则编排里清空想关掉 BMINSECURE_DEFAULT_PASSWORD 等会被静默忽略。
+        const EMPTY_ENV_CLEARS: [&str; 4] = [
+            "BMINSECURE_DEFAULT_PASSWORD",
+            "BMDEVALLOWLOOPBACK",
+            "BMPUSHSECRET",
+            "BMMETRICS_TOKEN",
+        ];
         for (k, v) in env {
-            // 空环境变量（容器/编排常注入 KEY= 空值）视为未设置：不得把配置文件里的
-            // 非空设置清空（含 BMREQUIREDB 的单调保护，空值也不应让启动失败）。
-            if v.trim().is_empty() && map.get(&k).is_some_and(|old| !old.trim().is_empty()) {
+            // 其余键的空环境变量（容器/编排常注入 KEY= 空值）视为未设置：不得把
+            // 配置文件里的非空设置清空（含 BMREQUIREDB 单调保护）。被保留时告警，
+            // 避免运维以为清空已生效。
+            if v.trim().is_empty()
+                && !EMPTY_ENV_CLEARS.contains(&k.as_str())
+                && map.get(&k).is_some_and(|old| !old.trim().is_empty())
+            {
+                eprintln!(
+                    "警告: 环境变量 {k} 为空，已保留 BMCONFIG 配置文件中的非空值；如需改值请显式设置，安全开关/密钥类可用空值关闭"
+                );
                 continue;
             }
             if k == "BMREQUIREDB" {
@@ -528,6 +543,29 @@ mod tests {
         Config::overlay_env(&mut empty, [("BMSETUPMODE".into(), String::new())]).unwrap();
         assert_eq!(empty.get("BMSETUPMODE").map(String::as_str), Some(""));
         assert!(!Config::from_map(&empty).unwrap().setup_code_required);
+    }
+
+    #[test]
+    fn empty_env_clears_security_switches_and_secrets_from_file() {
+        // P2-1 回归：安全开关/密钥类空 env 必须能关掉配置文件里的值。
+        let mut map = parse_config_text(
+            "BMINSECURE_DEFAULT_PASSWORD=1\nBMDEVALLOWLOOPBACK=1\nBMPUSHSECRET=old-push-secret-value-0123456789\nBMMETRICS_TOKEN=old-metrics-token-value-0123456789",
+        );
+        Config::overlay_env(
+            &mut map,
+            [
+                ("BMINSECURE_DEFAULT_PASSWORD".into(), String::new()),
+                ("BMDEVALLOWLOOPBACK".into(), "  ".into()),
+                ("BMPUSHSECRET".into(), String::new()),
+                ("BMMETRICS_TOKEN".into(), String::new()),
+            ],
+        )
+        .unwrap();
+        let cfg = Config::from_map(&map).unwrap();
+        assert!(!cfg.insecure_default_password);
+        assert!(!cfg.dev_allow_loopback);
+        assert!(cfg.push_secret.is_empty());
+        assert!(cfg.metrics_token.is_empty());
     }
 
     #[test]

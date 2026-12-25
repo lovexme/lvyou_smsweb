@@ -236,6 +236,12 @@ async function reload() {
 
 function switchTab(next) {
   if (tab.value === next) return
+  // 切 tab 先清旧 tab 列表：同 tab 刷新失败保留旧列表，但旧数据不得
+  // 按新 tab 模板渲染冒充新 tab 内容（请求失败时错位列表会永久保留）。
+  items.value = []
+  total.value = 0
+  pages.value = 0
+  errorText.value = ''
   tab.value = next
   page.value = 1
   reload()
