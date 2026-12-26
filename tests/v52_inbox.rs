@@ -937,3 +937,46 @@ async fn nullable_legacy_rows_do_not_hide_the_entire_page() {
     assert_eq!(code, StatusCode::OK);
     assert_eq!(inbox["items"][0]["content"], "old");
 }
+
+#[tokio::test]
+async fn confirmed_read_scope_respects_search_cutoff_and_new_arrivals() {
+    let state = make_state();
+    inbox_routes::ensure_tables(&state).unwrap();
+    let app = inbox_app(state.clone());
+    let now = now_ts();
+    let insert = |content: &str, ts: i64| {
+        exec(&state, "INSERT INTO sms_inbox(peer,content,received_ts) VALUES ('demo',?1,?2)", &[&content, &ts]);
+    };
+    insert("other", now - 400 * 86400);
+    insert("a%_1", now);
+    insert("az1", now);
+    insert("a%_2", now - 400 * 86400);
+    let (_, _, page) = send(&app, Method::GET, "/api/inbox?read_scope=1&q=a%25_&page_size=1", None, None, None).await;
+    let scope = &page["read_scope"];
+    assert_eq!(scope["q"], "a%_");
+    assert_eq!(scope["unread"], 2);
+    assert_eq!(scope["expired"], 1);
+    insert("a%_3", now);
+    for body in [json!({}), json!({"q":"", "unread":2}), json!({"device_id":3})] {
+        let (status, _, _) = send(&app, Method::POST, "/api/inbox/read-matching",
+            Some(body.to_string()), None, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, _, _) = send(&app, Method::POST, "/api/inbox/read-all",
+        Some(scope.to_string()), None, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, result) = send(&app, Method::POST, "/api/inbox/read-matching",
+        Some(scope.to_string()), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["updated"], 2);
+    let (_, _, all) = send(&app, Method::GET, "/api/inbox?read_scope=1", None, None, None).await;
+    assert_eq!(result["unread_count"], 3);
+    assert_eq!(all["read_scope"]["unread"], 3);
+    assert_eq!(all["read_scope"]["expired"], 1);
+    assert_eq!(query_i64(&state, "SELECT COUNT(*) FROM sms_inbox WHERE is_read=0 AND content IN ('other','az1','a%_3')", &[]), 3);
+    exec(&state, "UPDATE sms_inbox SET is_read=1 WHERE content='other'", &[]);
+    let (status, _, _) = send(&app, Method::POST, "/api/inbox/read-matching",
+        Some(all["read_scope"].to_string()), None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(query_i64(&state, "SELECT COUNT(*) FROM sms_inbox WHERE is_read=0", &[]), 2);
+}

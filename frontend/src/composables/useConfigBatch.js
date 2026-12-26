@@ -1,3 +1,4 @@
+import { normalizeBatchResults, batchIssues, validPreview } from '../utils/responseContracts'
 import { computed, ref } from 'vue'
 import { storeToRefs } from 'pinia'
 
@@ -190,7 +191,7 @@ export function useConfigBatch() {
       const resp = await readDeviceConfigs({ device_ids: ids, expected_instances: instances }, reveal ? { reveal: true, confirm: true } : {})
       if (seq !== _seq) return
       const data = (resp && resp.data) || {}
-      configData.value = Array.isArray(data.configs) ? data.configs : []
+      configData.value = normalizeBatchResults(ids, data, 'configRead')
       configRevealed.value = reveal
       configStep.value = 'edit'
       const firstOk = configData.value.find(item => item.ok)
@@ -218,14 +219,15 @@ export function useConfigBatch() {
   }
 
   function _applyPreviewResponse(data, snapshot) {
-    if (!data.preview_id) {
+    const preview = normalizeBatchResults(snapshot.ids, data, 'configPreview')
+    if (!validPreview(snapshot.ids, data, preview)) {
       _snapshot.value = null
       configPreviewData.value = []
-      setNotice('预览未返回 preview_id，无法写入，请重新预览', 'err')
+      setNotice('预览结果不完整或目标不符，无法写入，请重新预览', 'err')
       return false
     }
     _snapshot.value = { ...snapshot, previewId: data.preview_id }
-    configPreviewData.value = Array.isArray(data.previews) ? data.previews : []
+    configPreviewData.value = preview
     configWriteResults.value = []
     configStep.value = 'preview'
     const firstChanged = configPreviewData.value.find(item => item.ok && item.changed)
@@ -352,7 +354,7 @@ export function useConfigBatch() {
             })
       if (seq !== _seq) return
       const data = (resp && resp.data) || {}
-      const results = Array.isArray(data.results) ? data.results : []
+      const results = normalizeBatchResults(snap.ids, data, 'config')
       configWriteResults.value = results
       configStep.value = 'result'
       // preview_id 已消费，作废快照；再次写入必须重新预览。
@@ -361,6 +363,7 @@ export function useConfigBatch() {
       const rolledBack = results.filter(item => item.rolled_back || item.rollback === 'ok').length
       const rollbackFailed = results.filter(item => item.rollback === 'failed').length
       const parts = [`${okCount}/${results.length} 台成功`]
+      if (okCount < results.length) parts.push(batchIssues(results))
       if (rolledBack) parts.push(`${rolledBack} 台已回滚原配置`)
       if (rollbackFailed) parts.push(`${rollbackFailed} 台回滚失败，需人工处理（见快照 id）`)
       setNotice(

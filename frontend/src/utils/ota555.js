@@ -15,12 +15,21 @@ export function pendingText(row) {
 
 // A missing, duplicate or malformed per-device result must consume its previous confirmation.
 export function mergeUpgradeResults(checked, ids, results) {
+  const targets = new Set(ids)
+  const validIds = Array.isArray(results) && results.every(row => targets.has(row?.id))
   return checked.map(previous => {
     if (!ids.includes(previous.id)) return previous
-    const matches = results.filter(row => row?.id === previous.id)
+    const matches = validIds ? results.filter(row => row.id === previous.id) : []
     const row = matches[0]
-    if (matches.length === 1 && ['upgraded','latest','pending','unknown','error','failed'].includes(row.status)) {
-      return { ...row, hasUpdate: false }
+    if (matches.length === 1) {
+      const upgraded = row.ok === true && row.status === 'upgraded' && row.verified === true &&
+        row.readback_status === 'verified' && row.currentVer === previous.newVer &&
+        row.newVer === previous.newVer && !isPending(row)
+      const latest = row.ok === false && row.status === 'latest' &&
+        row.upgrade_triggered === false && row.upgrade_status === 'not_started' && !isPending(row)
+      if (upgraded || latest || (row.ok === false && ['pending', 'unknown', 'error', 'failed'].includes(row.status))) {
+        return { ...row, hasUpdate: false }
+      }
     }
     return {
       id: previous.id, ip: previous.ip, newVer: previous.newVer,

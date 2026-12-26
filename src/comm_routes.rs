@@ -1549,20 +1549,21 @@ async fn sms_submit(state: Arc<AppState>, addr: ClientIp, body: Value) -> ApiRes
                 StatusCode::CONFLICT,
                 Json(json!({
                     "ok": false, "status": "pending", "deduplicated": true,
-                    "detail": "相同短信正在发送中，请勿重复提交"
+                    "dispatched": false,
+                    "detail": "相同短信正在发送中，本次未下发，请查询原记录"
                 })),
             )
                 .into_response());
         }
         ClaimOutcome::RecentDuplicate => {
             return Ok((StatusCode::CONFLICT,Json(json!({
-                "ok":false,"status":"unknown","deduplicated":true,
+                "ok":false,"status":"unknown","deduplicated":true,"dispatched":false,
                 "detail":"近期相同短信已提交，本次未下发，请先核实发送记录"
             }))).into_response());
         }
         ClaimOutcome::UnresolvedEarlier => {
             return Ok((StatusCode::CONFLICT,Json(json!({
-                "ok":false,"status":"unknown","deduplicated":true,
+                "ok":false,"status":"unknown","deduplicated":true,"dispatched":false,
                 "detail":"相同短信曾经下发但结果尚未确认，本次未下发；核实记录后如确需再发，请明确确认新请求"
             }))).into_response());
         }

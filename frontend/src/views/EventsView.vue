@@ -8,7 +8,7 @@
       :is-dark="isDark"
       @scan="startScanAdd"
       @cancel-scan="cancelScanAdd"
-      @refresh="reload"
+      @refresh="reload()"
       @logout="handleLogout"
       @toggle-theme="toggleTheme"
       @open-settings="$router.push('/settings')"
@@ -81,7 +81,7 @@
 
     <p v-if="errorText" class="ev-error" role="alert">
       {{ errorText }}
-      <button class="toolbar-btn" @click="reload">重试</button>
+      <button class="toolbar-btn" @click="reload(retryPage)">重试</button>
     </p>
     <p v-if="loading && !items.length" class="ev-empty" role="status">加载中...</p>
     <p v-else-if="!items.length && !errorText" class="ev-empty">
@@ -147,6 +147,7 @@ import AppHeader from '../components/AppHeader.vue'
 import Pagination from '../components/Pagination.vue'
 import { useDeviceActions } from '../composables/useDeviceActions'
 import { useTheme } from '../composables/useTheme'
+import { validateTimelineFilters } from '../utils/responseContracts'
 import { registerSessionReset } from '../utils/sessionReset'
 import {
   fetchEvents,
@@ -191,23 +192,25 @@ const typeOptions = computed(() =>
 function toEpoch(local) {
   if (!local) return ''
   const ms = new Date(local).getTime()
-  return Number.isNaN(ms) ? '' : Math.floor(ms / 1000)
+  return Math.floor(ms / 1000)
 }
 
 let loadSeq = 0
-async function reload() {
+const retryPage = ref(1)
+async function reload(targetPage = page.value) {
   const seq = ++loadSeq
   loading.value = true
   errorText.value = ''
   try {
     const common = {
-      page: page.value,
+      page: targetPage,
       pageSize: pageSize.value,
       deviceId: deviceId.value.trim(),
       from: toEpoch(fromLocal.value),
       to: toEpoch(toLocal.value),
       q: q.value
     }
+    validateTimelineFilters(common)
     const data =
       tab.value === 'events'
         ? await fetchEvents({ ...common, type: typeFilter.value })
@@ -217,18 +220,16 @@ async function reload() {
             state: stateFilter.value
           })
     if (seq !== loadSeq) return
+    if (data.total > 0 && targetPage > data.pages) return await reload(data.pages)
+    page.value = data.total > 0 ? data.page : 1
     items.value = data.items
     total.value = data.total
     pages.value = data.pages
-    // 末页删空/过滤收缩时夹紧页码重取（与设备列表同纪律）
-    if (data.total > 0 && page.value > data.pages) {
-      page.value = data.pages
-      await reload()
-    }
   } catch (e) {
     if (seq !== loadSeq) return
     // 失败保留上一页列表并展示 detail，不清空冒充无记录
-    errorText.value = apiErrorText(e, '加载失败')
+    retryPage.value = targetPage
+    errorText.value = apiErrorText(e, '加载失败') + (items.value.length ? '，已保留上次结果' : '')
   } finally {
     if (seq === loadSeq) loading.value = false
   }
@@ -248,8 +249,7 @@ function switchTab(next) {
 }
 
 function applyFilters() {
-  page.value = 1
-  reload()
+  reload(1)
 }
 
 function resetFilters() {
@@ -260,13 +260,11 @@ function resetFilters() {
   stateFilter.value = ''
   fromLocal.value = ''
   toLocal.value = ''
-  page.value = 1
-  reload()
+  reload(1)
 }
 
 function changePage(next) {
-  page.value = next
-  reload()
+  reload(next)
 }
 
 async function handleLogout() {
@@ -294,7 +292,7 @@ const _unregisterSessionReset = registerSessionReset(() => {
 })
 // 仅在时间线首页、窗口可见且筛选框没有正在编辑时刷新。
 function followLatest() {
-  if (document.hidden || page.value !== 1 || loading.value || authStore.status !== 'authed') return
+  if (document.hidden || errorText.value || page.value !== 1 || loading.value || authStore.status !== 'authed') return
   if (document.activeElement?.matches('input,select,textarea') || document.querySelector('.modal-overlay')) return
   reload()
 }

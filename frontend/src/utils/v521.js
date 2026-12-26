@@ -119,8 +119,14 @@ export function smsStatusView(data) {
 // catch 路径：先读 body status（后端 502 明确失败带 status=failed、
 // 结果不明带 status=unknown），body 有明确状态就以它为准，不看
 // HTTP 码猜；body 无 status 才退回超时/断网/5xx=未确认、4xx=失败。
-export function smsErrorView(e) {
+export function smsErrorView(e, { resending = false } = {}) {
   const body = (e && e.response && e.response.data) || null
+  // A deduplicated conflict describes the earlier request. Restore its id
+  // only when the server explicitly ruled out dispatching the new attempt.
+  if (resending && e?.response?.status === 409 && body?.deduplicated === true &&
+      body.dispatched === false && ['pending', 'unknown'].includes(body.status)) {
+    return _viewForStatus('not_dispatched', body)
+  }
   if (body && SMS_STATUSES.has(body.status)) return _viewForStatus(body.status, body)
   if (body && body.ok === false) return _viewForStatus('failed', body)
   if (isUnknownSmsError(e)) {

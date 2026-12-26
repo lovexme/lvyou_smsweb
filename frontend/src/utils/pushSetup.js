@@ -14,11 +14,10 @@ export function normalizeHostInput(raw) {
   let s = String(raw ?? '').trim()
   if (!s) return { ok: false, host: '', port: null, error: '请填写服务器 IP 或域名' }
   s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
-  // 去掉 userinfo
+  // 先截取地址，再去掉 userinfo，路径或查询参数中的 @ 不属于主机名。
+  s = s.split(/[/?#]/)[0].trim()
   const at = s.lastIndexOf('@')
   if (at >= 0) s = s.slice(at + 1)
-  // 去掉 path/query/fragment
-  s = s.split(/[/?#]/)[0].trim()
   if (!s) return { ok: false, host: '', port: null, error: '请填写服务器 IP 或域名' }
   if (/\s/.test(s)) return { ok: false, host: '', port: null, error: '地址不能包含空格' }
 
@@ -90,22 +89,22 @@ function cleanPath(path, fallback) {
 export function buildDevicePushUrl({ host, port, endpoint } = {}) {
   const h = normalizeHostInput(host)
   if (!h.ok) return { ok: false, url: '', error: h.error }
-  const p = normalizePort(port ?? h.port)
+  const p = normalizePort(h.port ?? port)
   if (!p.ok) return { ok: false, url: '', error: p.error }
   const path = cleanPath(endpoint, DEFAULT_PUSH_ENDPOINT)
   return { ok: true, url: `http://${hostForUrl(h.host)}:${p.port}${path}`, error: '' }
 }
 
 // 路径 secret 方式：把模板里的 secret 占位符换成 <密钥> 展示占位，
-// 绝不填真实值。模板缺省时按 <endpoint>/<密钥> 展示（仅指引形态，
+// 绝不填真实值。模板缺省时按 /api/push/<密钥> 展示（仅指引形态，
 // 以服务端 path_endpoint_template 为准）。
-export function buildPathSecretUrl({ host, port, endpoint, pathTemplate } = {}) {
+export function buildPathSecretUrl({ host, port, pathTemplate } = {}) {
   const h = normalizeHostInput(host)
   if (!h.ok) return { ok: false, url: '', error: h.error }
-  const p = normalizePort(port ?? h.port)
+  const p = normalizePort(h.port ?? port)
   if (!p.ok) return { ok: false, url: '', error: p.error }
   let path = cleanPath(pathTemplate, '')
-  if (!path) path = `${cleanPath(endpoint, DEFAULT_PUSH_ENDPOINT)}/${SECRET_PLACEHOLDER}`
+  if (!path) path = '/api/push/' + SECRET_PLACEHOLDER
   else path = path.replace(PLACEHOLDER_RE, SECRET_PLACEHOLDER)
   return { ok: true, url: `http://${hostForUrl(h.host)}:${p.port}${path}`, error: '' }
 }

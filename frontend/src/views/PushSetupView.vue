@@ -80,11 +80,11 @@
         <div v-if="!status.secret_configured || !status.enabled" class="guide-box">
           <h4>服务端配置指引（BMPUSHSECRET）</h4>
           <ol>
-            <li>在服务端环境变量文件（0600 权限，如 systemd 的 env 文件 / Docker 的 <code>deploy/.env</code>）中设置强随机密钥，示例形态（请替换为你自己的随机值，不要照抄）：</li>
+            <li>请在 NAS 项目环境变量、Compose 的 <code>deploy/.env</code> 或 systemd 环境文件中设置至少 32 个字符的随机密钥。环境文件权限设为 0600。</li>
           </ol>
           <pre class="code-block">BMPUSHSECRET=&lt;在此填入强随机密钥，勿提交到仓库/勿发到聊天&gt;</pre>
           <ol start="2">
-            <li>重启服务后回到本页点「重新查询」，状态应变为已启用且密钥已配置。</li>
+            <li>Docker 用户请保留原数据卷，在面板重新部署容器或执行 <code>docker compose up -d</code>，只点重启不会加载新环境变量。原生安装请重启服务。回到本页点「重新查询」确认密钥已配置。</li>
             <li>密钥只保存在服务端与设备侧配置里；本页不展示、不保存密钥，也不要把密钥填进本页任何输入框。</li>
           </ol>
         </div>
@@ -134,6 +134,7 @@
           <span>服务器 IP / 域名</span>
           <input
             v-model="host"
+            @change="splitHostPort"
             class="form-input"
             type="text"
             placeholder="如 192.168.1.10 或 nas.local"
@@ -240,6 +241,7 @@ import {
   formatTs,
   heartbeatText,
   isLikelyPrivateHost,
+  normalizeHostInput,
   pushStatusView,
   retentionText
 } from '../utils/pushSetup'
@@ -263,6 +265,13 @@ const badgeClass = computed(
 const host = ref(typeof window !== 'undefined' ? window.location.hostname : '')
 const port = ref(typeof window !== 'undefined' && window.location.port ? window.location.port : '')
 
+function splitHostPort() {
+  const parsed = normalizeHostInput(host.value)
+  if (!parsed.ok) return
+  host.value = parsed.host
+  if (parsed.port !== null) port.value = String(parsed.port)
+}
+
 const headerResult = computed(() =>
   buildDevicePushUrl({ host: host.value, port: port.value, endpoint: status.value?.endpoint })
 )
@@ -270,7 +279,6 @@ const pathResult = computed(() =>
   buildPathSecretUrl({
     host: host.value,
     port: port.value,
-    endpoint: status.value?.endpoint,
     pathTemplate: status.value?.path_endpoint_template
   })
 )

@@ -63,7 +63,10 @@ test('路径 secret：只拼 <密钥> 占位，模板占位符全形态替换', 
     assert.equal(r.url, 'http://192.168.1.10:8000/api/push/device/<密钥>', tpl)
   }
   const fallback = buildPathSecretUrl({ host: '192.168.1.10', port: 8000 })
-  assert.equal(fallback.url, 'http://192.168.1.10:8000/api/push/device/<密钥>')
+  assert.equal(fallback.url, 'http://192.168.1.10:8000/api/push/<密钥>')
+  const pasted = { host: 'http://192.168.1.10:18081/path?text=@other', port: 8000 }
+  assert.equal(buildPathSecretUrl(pasted).url, 'http://192.168.1.10:18081/api/push/<密钥>')
+  assert.equal(buildDevicePushUrl(pasted).url, 'http://192.168.1.10:18081/api/push/device')
 })
 
 test('内网判定：私网/回环/.local 为内网，公网 IP/域名警告', () => {

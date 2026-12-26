@@ -456,9 +456,12 @@ async fn sms_pending_lease_expired_recovers_fresh_dedups() {
                "content": "inflight-fresh", "client_request_id": "req-fresh"}),
         json!({"deviceId": id, "slot": 1, "phone": "13800138000",
                "content": "inflight-fresh"}),
+        json!({"deviceId": id, "slot": 1, "phone": "13800138000",
+               "content": "inflight-fresh", "client_request_id": "new-resend", "confirm_resend": true}),
     ] {
         let (status, v, raw) = fx.post("/api/sms/send-direct", body).await;
         assert_eq!(status, StatusCode::CONFLICT, "未过期仍去重: {raw}");
+        assert_eq!(v["dispatched"], false, "{raw}");
         assert_eq!(v["status"], "pending", "{raw}");
         assert_eq!(v["ok"], false, "{raw}");
     }

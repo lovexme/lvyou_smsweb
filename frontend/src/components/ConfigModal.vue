@@ -138,7 +138,7 @@ function rollbackText(r) {
               <div class="config-device-header">
                 <span class="mono">{{ r.ip || ('#' + r.id) }}</span>
                 <span :class="['config-status', r.ok ? 'ok' : 'err']">
-                  {{ r.ok ? (r.changed ? '已写入' : '无变更') : '失败' }}
+                  {{ r.ok ? (r.changed ? '已写入' : '无变更') : (r.unconfirmed ? '未确认' : '失败') }}
                 </span>
                 <span class="config-result-meta">
                   <span v-if="rollbackText(r)" :class="{ 'rollback-failed': r.rollback === 'failed' }">

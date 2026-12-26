@@ -210,14 +210,19 @@ impl Config {
     /// 从键值表构建（便于测试注入）。缺省值对齐原版 config.py。
     pub fn from_map(map: &HashMap<String, String>) -> Result<Self, ConfigError> {
         let get = |k: &str| map.get(k).cloned();
-        let ui_user = get("BMUIUSER").unwrap_or_else(|| "admin".to_string());
-        let ui_user = ui_user.trim().to_owned();
-        if ui_user.is_empty() {
-            return Err(ConfigError("BMUIUSER 不能为空或全为空格".to_string()));
+        // Some panels inject KEY= for fields left blank. Only ordinary
+        // optional settings default here, not paths, passwords or cookie names.
+        let optional = |k: &str| get(k).filter(|v| !v.trim().is_empty());
+        let db_path = get("BMDB").unwrap_or_else(|| "/opt/board-manager/data/data.db".to_string());
+        // The volume checks and backup code require a real file, not a SQLite URI.
+        if db_path.trim().is_empty() || db_path.trim() == ":memory:" || db_path.starts_with("file:") {
+            return Err(ConfigError("BMDB 请指定持久卷内的数据库文件路径，不能留空或使用内存库、SQLite URI。请核对原挂载。".into()));
         }
+        let ui_user = optional("BMUIUSER").unwrap_or_else(|| "admin".to_string());
+        let ui_user = ui_user.trim().to_owned();
         // 缺省为空，只有服务入口确认的空库可使用数据卷设置码初始化。
         let ui_pass = get("BMUIPASS").unwrap_or_default();
-        let token_ttl_seconds: i64 = match get("BMTOKENTTL") {
+        let token_ttl_seconds: i64 = match optional("BMTOKENTTL") {
             Some(v) => v
                 .trim()
                 .parse()
@@ -227,7 +232,7 @@ impl Config {
         if token_ttl_seconds <= 0 {
             return Err(ConfigError("BMTOKENTTL 必须为正整数（秒）".to_string()));
         }
-        let port: u16 = match get("SERVER_PORT").or_else(|| get("BMPORT")) {
+        let port: u16 = match optional("SERVER_PORT").or_else(|| optional("BMPORT")) {
             Some(v) if v.bytes().all(|b| b.is_ascii_digit()) => v
                 .parse()
                 .map_err(|_| ConfigError("SERVER_PORT 须为 1 到 65535 的整数".to_string()))?,
@@ -283,9 +288,7 @@ impl Config {
             setup_lan_only,
             setup_explicit_open,
             scan_cidr: get("BMSCANCIDR").unwrap_or_default(),
-            db_path: PathBuf::from(
-                get("BMDB").unwrap_or_else(|| "/opt/board-manager/data/data.db".to_string()),
-            ),
+            db_path: PathBuf::from(db_path),
             static_dir: get("BMSTATIC")
                 .filter(|v| !v.trim().is_empty())
                 .map(PathBuf::from),
@@ -301,7 +304,7 @@ impl Config {
             dev_allow_loopback: get("BMDEVALLOWLOOPBACK")
                 .map(|v| truthy(&v))
                 .unwrap_or(false),
-            ctrl_timeout_ms: match get("BMCTRLTIMEOUTMS") {
+            ctrl_timeout_ms: match optional("BMCTRLTIMEOUTMS") {
                 Some(v) => v
                     .trim()
                     .parse()
@@ -611,7 +614,26 @@ mod tests {
         }
         map.remove("BMPUSHRETENTIONDAYS");
         map.insert("BMUIUSER".into(), "  ".into());
-        assert!(Config::from_map(&map).is_err());
+        assert_eq!(Config::from_map(&map).unwrap().ui_user, "admin");
+    }
+
+    #[test]
+    fn panel_empty_settings_and_nonpersistent_databases() {
+        let mut map = HashMap::new();
+        for key in ["SERVER_PORT", "BMPORT", "BMTOKENTTL", "BMCTRLTIMEOUTMS", "BMUIUSER"] {
+            map.insert(key.into(), String::new());
+        }
+        let c = Config::from_map(&map).unwrap();
+        assert_eq!((c.port, c.token_ttl_seconds, c.ctrl_timeout_ms), (8000, 7200, 8000));
+        assert_eq!(c.ui_user, "admin");
+        map.insert("BMPORT".into(), "18080".into());
+        assert_eq!(Config::from_map(&map).unwrap().port, 18080);
+        for path in ["", "  ", ":memory:", "file::memory:", "file:foo?mode=memory"] {
+            map.insert("BMDB".into(), path.into());
+            assert!(Config::from_map(&map).unwrap_err().to_string().contains("BMDB"));
+        }
+        map.insert("BMDB".into(), "/data/green mail.db".into());
+        assert_eq!(Config::from_map(&map).unwrap().db_path, PathBuf::from("/data/green mail.db"));
     }
 
     #[test]

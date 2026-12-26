@@ -28,3 +28,20 @@ test('主动重发被拒绝时保留原先未确认的请求', () => {
   assert.equal(check.reused, true)
   assert.equal(check.clientRequestId, 'first')
 })
+
+test('主动重发冲突只在服务端明确未下发时恢复原请求号', () => {
+  for (const status of ['pending', 'unknown']) {
+    for (const dispatched of [false, undefined, true]) {
+      const state = createSmsSendState()
+      planSmsAttempt(state, 'msg', 0, () => 'first')
+      markSmsOutcome(state, 'msg', 'unknown', 1)
+      planSmsAttempt(state, 'msg', 6000, () => 'again', { forceNew: true })
+      const data = { status, ok: false, dispatched, deduplicated: true }
+      const view = smsErrorView({ response: { status: 409, data } }, { resending: true })
+      markSmsOutcome(state, 'msg', view.outcome, 6001)
+      const check = planSmsAttempt(state, 'msg', 6002, () => 'other')
+      assert.equal(check.reused, true)
+      assert.equal(check.clientRequestId, dispatched === false ? 'first' : 'again')
+    }
+  }
+})

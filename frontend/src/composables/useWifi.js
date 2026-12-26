@@ -1,3 +1,4 @@
+import { normalizeBatchResults, batchIssues, validPreview } from '../utils/responseContracts'
 import { computed, ref } from 'vue'
 import { storeToRefs } from 'pinia'
 
@@ -124,14 +125,15 @@ export function useWifi() {
       })
       if (seq !== _previewSeq) return
       const data = (response && response.data) || {}
-      if (!data.preview_id) {
+      const preview = normalizeBatchResults(form.ids, data, 'wifiPreview')
+      if (!validPreview(form.ids, data, preview) || preview.some(r => r.ok && r.new_wifi !== form.ssid)) {
         _snapshot.value = null
         wifiPreviewResults.value = []
-        setNotice('预览未返回 preview_id，无法执行，请重新预览', 'err')
+        setNotice('预览结果不完整或目标不符，请重新预览', 'err')
         return
       }
       _snapshot.value = { ...form, previewId: data.preview_id }
-      wifiPreviewResults.value = Array.isArray(data.results) ? data.results : []
+      wifiPreviewResults.value = preview
       wifiApplyResults.value = []
       const missing = wifiPreviewResults.value.filter(r => !r.ok).length
       setNotice(
@@ -171,7 +173,7 @@ export function useWifi() {
       })
       if (seq !== _previewSeq) return
       const data = (response && response.data) || {}
-      const list = Array.isArray(data.results) ? data.results : []
+      const list = normalizeBatchResults(snap.ids, data, 'wifi', snap.ssid)
       wifiApplyResults.value = list
       // preview_id 单次使用：无论成败都作废，重试必须重新预览。
       _snapshot.value = null
@@ -184,7 +186,7 @@ export function useWifi() {
       } else {
         // 部分/全部失败：保留弹窗与逐台明细，不假成功、不清表单。
         setNotice(
-          `WiFi 配置完成：${okCount}/${list.length} 台成功，失败明细见弹窗（重试需重新预览）`,
+          `WiFi 配置完成：${okCount}/${list.length} 台成功，${batchIssues(list)}，明细见弹窗（重试需重新预览）`,
           okCount ? 'warn' : 'err'
         )
         await devicesStore.refresh()

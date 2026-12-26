@@ -544,6 +544,12 @@ async fn events_and_calls_api_filters_pagination_raw_gate() {
     );
 
     let app = events_routes::router().with_state(state.clone());
+    for endpoint in ["events", "calls"] {
+        for filter in ["device_id=abc", "device_id=0", "device_id=1.5", "from=bad", "to=-1", "from=2&to=1"] {
+            let (status, _) = get_json(app.clone(), &format!("/api/{endpoint}?{filter}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint} {filter}");
+        }
+    }
     // 全量 + 分页信封，raw 默认不返回
     let (status, body) = get_json(app.clone(), "/api/events?page=1&page_size=2").await;
     assert_eq!(status, StatusCode::OK);

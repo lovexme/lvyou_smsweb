@@ -17,6 +17,7 @@ import {
   setDeviceAlias,
   setDeviceGroup
 } from '../api/endpoints'
+import { normalizeBatchResults } from '../utils/responseContracts'
 import { displayName } from '../utils/format'
 import { clampPage, planToggleSelectAll } from '../utils/v511'
 import { useNoticeStore } from './notice'
@@ -45,6 +46,20 @@ export const useDevicesStore = defineStore('devices', () => {
   const groupFilter = ref('all')
   const selectedIds = ref([])
   const selectedInstances = ref({})
+  const selectedLabels = ref({})
+  let displayedQuery = ''
+  let displayedGroup = 'all'
+
+  function selectionMatchesFilter() {
+    if (displayedQuery === searchText.value.trim() && displayedGroup === groupFilter.value) return true
+    useNoticeStore().set('筛选结果尚未更新，请刷新后再选择设备。', 'warn')
+    return false
+  }
+
+  function keepVisibleSelection() {
+    const visible = new Set(devices.value.map(d => d.id))
+    replaceSelection(selectedIds.value.filter(id => visible.has(id)))
+  }
 
   // 跨页保留勾选时的设备身份，后台刷新不能悄悄替换选中目标。
   function replaceSelection(ids) {
@@ -53,6 +68,11 @@ export const useDevicesStore = defineStore('devices', () => {
     selectedInstances.value = Object.fromEntries(ids.map(id => [
       id, Object.hasOwn(previous, id) ? previous[id] : page.get(id)
     ]))
+    selectedLabels.value = Object.fromEntries(ids.map(id => {
+      const device = devices.value.find(d => d.id === id && d.instance_id === selectedInstances.value[id])
+      const label = device ? [...new Set([displayName(device), device.ip, device.grp].filter(Boolean))].join(' · ') : ''
+      return [id, label || selectedLabels.value[id] || '']
+    }))
     selectedIds.value = ids
   }
   const loading = ref(false)
@@ -120,12 +140,14 @@ export const useDevicesStore = defineStore('devices', () => {
     devicesStale.value = false
   }
 
-  async function _refreshDevicePage(seq, extra, visible = () => true) {
+  async function _refreshDevicePage(seq, extra, visible = () => true, target = devicesPage.value) {
     const active = () => seq === _refreshSeq && visible()
     try {
-      const page = await _fetchClamped(fetchDevicesPage, devicesPage.value, devicesPageSize.value, extra, active)
+      const page = await _fetchClamped(fetchDevicesPage, target, devicesPageSize.value, extra, active)
       if (!active()) return false
       _applyDevicePage(page)
+      displayedQuery = extra.q
+      displayedGroup = extra.group
       return true
     } catch (e) {
       if (!active()) return false
@@ -134,10 +156,10 @@ export const useDevicesStore = defineStore('devices', () => {
     }
   }
 
-  async function _refreshNumberPage(seq, extra, visible = () => true) {
+  async function _refreshNumberPage(seq, extra, visible = () => true, target = numbersPage.value) {
     const active = () => seq === _refreshSeq && visible()
     try {
-      const page = await _fetchClamped(fetchNumbersPage, numbersPage.value, numbersPageSize.value, extra, active)
+      const page = await _fetchClamped(fetchNumbersPage, target, numbersPageSize.value, extra, active)
       if (!active()) return false
       numbers.value = page.items
       numbersTotal.value = page.total
@@ -170,7 +192,8 @@ export const useDevicesStore = defineStore('devices', () => {
     }
   }
 
-  async function refresh() {
+  // Keep the committed page and its list together until the request succeeds.
+  async function refresh({ devicePage, numberPage } = {}) {
     const notice = useNoticeStore()
     const seq = ++_refreshSeq
     loading.value = true
@@ -179,8 +202,8 @@ export const useDevicesStore = defineStore('devices', () => {
       // Device data becomes visible as soon as its own request finishes. An
       // unavailable or slow numbers endpoint must not hold that snapshot back.
       const [devResult, numResult] = await Promise.allSettled([
-        _refreshDevicePage(seq, extra),
-        _refreshNumberPage(seq, extra)
+        _refreshDevicePage(seq, extra, undefined, devicePage),
+        _refreshNumberPage(seq, extra, undefined, numberPage)
       ])
       if (seq !== _refreshSeq) return false
       const httpStatus = result => result.reason?.response?.status
@@ -207,35 +230,38 @@ export const useDevicesStore = defineStore('devices', () => {
 
   let _searchDebounce = null
   let resetting = false
+  function clearFilteredSelection() {
+    if (!selectedIds.value.length) return
+    clearSelection()
+    useNoticeStore().set('筛选条件已更改，已取消之前勾选的设备。', 'info')
+  }
   watch(searchText, () => {
     if (resetting) return
+    clearFilteredSelection()
     if (_searchDebounce) clearTimeout(_searchDebounce)
     _searchDebounce = setTimeout(() => {
       _searchDebounce = null
-      devicesPage.value = 1
-      numbersPage.value = 1
-      refresh()
+      refresh({ devicePage: 1, numberPage: 1 })
     }, 250)
   }, { flush: 'sync' })
   watch(groupFilter, () => {
     if (resetting) return
-    devicesPage.value = 1
-    numbersPage.value = 1
-    refresh()
+    clearFilteredSelection()
+    clearTimeout(_searchDebounce)
+    _searchDebounce = null
+    refresh({ devicePage: 1, numberPage: 1 })
   }, { flush: 'sync' })
 
   function setDevicesPage(n) {
     const target = Math.max(1, Math.min(devicesPages.value || 1, Number(n) || 1))
     if (target === devicesPage.value) return
-    devicesPage.value = target
-    refresh()
+    return refresh({ devicePage: target })
   }
 
   function setNumbersPage(n) {
     const target = Math.max(1, Math.min(numbersPages.value || 1, Number(n) || 1))
     if (target === numbersPage.value) return
-    numbersPage.value = target
-    refresh()
+    return refresh({ numberPage: target })
   }
 
   // 返回是否成功选中；达上限明确拦截并提示，不静默超限等后端 400。
@@ -246,6 +272,7 @@ export const useDevicesStore = defineStore('devices', () => {
       replaceSelection(selectedIds.value.filter(item => item !== id))
       return true
     }
+    if (!selectionMatchesFilter()) return false
     if (selectedIds.value.length >= BATCH_MAX) {
       notice.set(`单次批量操作最多 ${BATCH_MAX} 台，已达上限，请先取消部分选择`, 'warn')
       return false
@@ -258,6 +285,7 @@ export const useDevicesStore = defineStore('devices', () => {
   // 64 台，再点取消本页已选的 64 台（旧逻辑因本页未全选而永远加选、
   // 无法取消）。规则见 utils/v511.js planToggleSelectAll，有测试覆盖。
   function toggleSelectAll() {
+    if (!selectionMatchesFilter()) return false
     const notice = useNoticeStore()
     const plan = planToggleSelectAll(
       selectedIds.value,
@@ -376,12 +404,7 @@ export const useDevicesStore = defineStore('devices', () => {
     try {
       const response = await batchDeleteDevices(ids, expected)
       if (session !== deleteSession) return null
-      const rows = response?.data?.results
-      const results = ids.map(id => {
-        const matches = Array.isArray(rows) ? rows.filter(row => row?.id === id) : []
-        return matches.length === 1 && typeof matches[0].ok === 'boolean'
-          ? matches[0] : { id, ok: false, error: '结果未确认，请刷新核对' }
-      })
+      const results = normalizeBatchResults(ids, response?.data, 'delete')
       const deletedIds = new Set(results.filter(r => r.ok).map(r => r.id))
       const failed = results.filter(r => !r.ok)
       replaceSelection(selectedIds.value.filter(id => !deletedIds.has(id) || selectedInstances.value[id] !== expected[id]))
@@ -422,6 +445,8 @@ export const useDevicesStore = defineStore('devices', () => {
     resetting = true
     searchText.value = ''; groupFilter.value = 'all'
     resetting = false
+    displayedQuery = ''
+    displayedGroup = 'all'
     replaceSelection([]); loading.value = false
   }
 
@@ -441,6 +466,8 @@ export const useDevicesStore = defineStore('devices', () => {
     groupFilter,
     selectedIds,
     selectedInstances,
+    selectedLabels,
+    keepVisibleSelection,
     loading,
     uniqueGroups,
     onlineCount,

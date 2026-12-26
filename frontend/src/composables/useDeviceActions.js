@@ -1,3 +1,4 @@
+import { normalizeBatchResults, batchIssues } from '../utils/responseContracts'
 import { computed, ref } from 'vue'
 import { storeToRefs } from 'pinia'
 
@@ -176,7 +177,7 @@ export function useDeviceActions() {
     }
     const ok = await dialogStore.confirm({
       title: '批量删除',
-      message: `确认删除所选 ${ids.length} 台设备？仅删除本系统记录，不影响设备本身。`,
+      message: `确认删除所选 ${ids.length} 台设备？仅删除本系统记录，不影响设备本身。${targetSummary(ids)}`,
       confirmText: '删除',
       danger: true
     })
@@ -189,6 +190,12 @@ export function useDeviceActions() {
       return
     }
     await devicesStore.batchDeleteSelected(ids, expected)
+  }
+
+  function targetSummary(ids) {
+    const visible = new Set(devicesStore.devices.map(d => d.id))
+    const outside = ids.filter(id => !visible.has(id)).length
+    return (outside ? '其中 ' + outside + ' 台在其他页。' : '') + '设备编号 ' + ids.join('、')
   }
 
   function _guardBatch(label) {
@@ -214,7 +221,7 @@ export function useDeviceActions() {
       setNotice(`${verb}已下发：${okCount}/${results.length} 台`, 'ok')
     } else {
       setNotice(
-        `${verb}已下发：${okCount}/${results.length} 台，失败 ${failed.length} 台，明细见弹窗`,
+        `${verb}已下发：${okCount}/${results.length} 台，${batchIssues(results)}，明细见弹窗`,
         okCount ? 'warn' : 'err'
       )
     }
@@ -240,21 +247,21 @@ export function useDeviceActions() {
       message:
         `确认重启所选 ${ids.length} 台设备？\n` +
         '设备重启期间将离线，短信/拨号/转发会中断；若设备 IP 变化可能失联，需重新扫描。\n' +
-        `本次仅重启确认的 ${ids.length} 台。`,
+        `本次仅重启确认的 ${ids.length} 台。${targetSummary(ids)}`,
       confirmText: `重启 ${ids.length} 台`,
       danger: true
     })
     if (!ok || seq !== _sessionSeq || restartBusy.value) return
+    if (selectedIds.value.length !== ids.length || ids.some(id => devicesStore.selectedInstances[id] !== expected[id])) {
+      setNotice('设备或选择已变化，请重新勾选后确认。', 'warn')
+      return
+    }
     restartBusy.value = true
     try {
       const resp = await batchRestartDevices(ids, expected)
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
-      const results = Array.isArray(data.results) ? data.results : []
-      if (!results.length) {
-        setNotice('批量重启未返回逐台结果，结果未确认，请刷新核对', 'warn')
-        return
-      }
+      const results = normalizeBatchResults(ids, data, 'restart')
       _showBatchResults(`批量重启结果（${ids.length} 台）`, results, '重启命令')
       await devicesStore.refresh()
     } catch (e) {
@@ -284,21 +291,21 @@ export function useDeviceActions() {
       message:
         `确认重启所选 ${ids.length} 台设备的 SIM${slot} 卡槽？\n` +
         '卡槽重启期间该卡将断网片刻，短信/拨号可能中断。\n' +
-        `本次仅重启确认的 ${ids.length} 台 SIM${slot}。`,
+        `本次仅重启确认的 ${ids.length} 台 SIM${slot}。${targetSummary(ids)}`,
       confirmText: `重启 ${ids.length} 台卡槽`,
       danger: true
     })
     if (!ok || seq !== _sessionSeq || restartBusy.value) return
+    if (selectedIds.value.length !== ids.length || ids.some(id => devicesStore.selectedInstances[id] !== expected[id])) {
+      setNotice('设备或选择已变化，请重新勾选后确认。', 'warn')
+      return
+    }
     restartBusy.value = true
     try {
       const resp = await batchRestartSlot(ids, slot, expected)
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
-      const results = Array.isArray(data.results) ? data.results : []
-      if (!results.length) {
-        setNotice('批量卡槽重启未返回逐台结果，结果未确认，请刷新核对', 'warn')
-        return
-      }
+      const results = normalizeBatchResults(ids, data, 'restart')
       _showBatchResults(`批量卡槽重启结果（SIM${slot}，${ids.length} 台）`, results, '卡槽重启命令')
       await devicesStore.refresh()
     } catch (e) {
@@ -422,6 +429,8 @@ export function useDeviceActions() {
       return
     }
     simInstances = Object.fromEntries(ids.map(id => [id, devicesStore.selectedInstances[id]]))
+    sim1Input.value = ''
+    sim2Input.value = ''
     _simIds.value = ids
     simResults.value = []
     showSimModal.value = true
@@ -430,6 +439,8 @@ export function useDeviceActions() {
   function closeSimModal() {
     if (simBusy.value) return
     showSimModal.value = false
+    sim1Input.value = ''
+    sim2Input.value = ''
     simResults.value = []
     _simIds.value = []; simInstances = null
   }
@@ -465,7 +476,7 @@ export function useDeviceActions() {
       const resp = await batchSimDevices({ device_ids: ids, sim1, sim2, expected_instances: expected })
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
-      const results = Array.isArray(data.results) ? data.results : []
+      const results = normalizeBatchResults(ids, data, 'sim')
       simResults.value = results
       const okCount = results.filter(r => r.ok).length
       if (results.length && okCount === results.length) {
@@ -474,7 +485,7 @@ export function useDeviceActions() {
         closeSimModal()
       } else {
         setNotice(
-          `SIM 配置完成：${okCount}/${results.length} 台成功，失败明细见弹窗`,
+          `SIM 配置完成：${okCount}/${results.length} 台成功，${batchIssues(results)}，明细见弹窗`,
           okCount ? 'warn' : 'err'
         )
       }
@@ -550,7 +561,7 @@ export function useDeviceActions() {
       const resp = await batchForwardDevices({ device_ids: ids, expected_instances: forwardInstances, forwardUrl, notifyUrl })
       if (seq !== _sessionSeq) return
       const data = (resp && resp.data) || {}
-      const results = Array.isArray(data.results) ? data.results : []
+      const results = normalizeBatchResults(ids, data, 'forward')
       forwardResults.value = results
       // v5.1.1 复核 04：逐台 status=unconfirmed（或 unconfirmed 布尔）
       // 显示「未确认」，成功计数不含未确认；有未确认/失败保留弹窗明细。
@@ -564,7 +575,6 @@ export function useDeviceActions() {
       } else {
         const parts = [`${verified}/${ids.length} 台回读确认`]
         if (accepted) parts.push(`${accepted} 台设备受理（未回读确认）`)
-        if (results.length !== ids.length) parts.push('部分结果未返回，请核对设备')
         if (counts.unconfirmed) parts.push(`${counts.unconfirmed} 台未确认（未计入成功）`)
         if (counts.failed) parts.push(`${counts.failed} 台失败`)
         setNotice(

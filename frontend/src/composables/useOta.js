@@ -1,3 +1,4 @@
+import { normalizeBatchResults } from '../utils/responseContracts'
 import { ref } from 'vue'
 import { canUpgrade, isPending, mergeUpgradeResults } from '../utils/ota555'
 import { storeToRefs } from 'pinia'
@@ -112,7 +113,7 @@ export function useOta() {
       if (seq !== _checkSeq) return
       const data = (response && response.data) || {}
       _checkIds.value = ids
-      otaResults.value = Array.isArray(data.results) ? data.results : []
+      otaResults.value = normalizeBatchResults(ids, data, 'otaCheck')
       _setPhase(isRecheck ? 'rechecked' : 'checked')
       const updatable = otaResults.value.filter(canUpgrade).length
       const failed = otaResults.value.filter(r => !r.ok).length

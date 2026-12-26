@@ -101,6 +101,7 @@
 </template>
 
 <script setup>
+import { normalizeBatchResults, validPreview } from '../utils/responseContracts'
 import { computed, onUnmounted, reactive, ref } from 'vue'
 import {
   FORWARD_METHODS,
@@ -196,9 +197,9 @@ async function doPreview() {
     payload.expected_instances = { ...props.expectedInstances }
     const data = await previewEnhancedForward(payload)
     if (seq !== _sessionSeq) return
-    if (!data || !data.preview_id) {
+    if (!validPreview(props.deviceIds, data, data?.devices)) {
       preview.value = null
-      errorText.value = '预览未返回 preview_id，无法执行，请重新预览'
+      errorText.value = '预览结果不完整或目标不符，无法执行，请重新预览'
       return
     }
     preview.value = data
@@ -225,8 +226,8 @@ async function doExecute() {
     const payload = buildForwardPayload(props.deviceIds, method.value, form)
     const data = await executeEnhancedForward(payload, preview.value.preview_id)
     if (seq !== _sessionSeq) return
-    results.value = data.results || []
-    emit('done', data)
+    results.value = normalizeBatchResults(props.deviceIds, data, 'forward')
+    emit('done', { ...data, ok: results.value.every(r => r.ok), results: results.value })
   } catch (e) {
     if (seq !== _sessionSeq) return
     // 409：预览过期/设备集或身份变化/参数不一致 -> 失效重预览

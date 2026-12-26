@@ -36,6 +36,7 @@ test('rapid unread expansions serialize writes without dropping or repeating a r
   let release
   const ctx = {
     session: 1, queuedReads: new Set(), readQueue: Promise.resolve(), marking: ref(false),
+    readScope: ref(null), confirming: ref(false),
     unreadRevision: 0, unreadCount: ref(2), tab: ref('inbox'), items: ref(rows), unreadOnly: ref(false),
     inFlight: false, page: ref(1), error: ref(''),
     markInboxRead(id) {
@@ -63,6 +64,7 @@ test('a failed unread write does not prevent the next queued row from being mark
   let rejectFirst
   const ctx = {
     session: 1, queuedReads: new Set(), readQueue: Promise.resolve(), marking: ref(false),
+    readScope: ref(null), confirming: ref(false),
     unreadRevision: 0, unreadCount: ref(2), tab: ref('inbox'), items: ref(rows),
     unreadOnly: ref(false), inFlight: false, page: ref(1), error: ref(''),
     errText: e => e.message,

@@ -103,6 +103,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/inbox", get(list_inbox))
         .route("/api/inbox/{id}/read", post(mark_read))
         .route("/api/inbox/read-all", post(mark_all_read))
+        .route("/api/inbox/read-matching", post(mark_matching_read))
         .route("/api/sms/sent", get(list_sent))
 }
 
@@ -1197,6 +1198,76 @@ fn internal() -> ApiError {
     ApiError::internal("服务器内部错误")
 }
 
+fn inbox_match(index: usize) -> String {
+    format!("(peer LIKE ?{index} ESCAPE '\\' OR content LIKE ?{index} ESCAPE '\\' \
+              OR dev_id_text LIKE ?{index} ESCAPE '\\')")
+}
+
+fn read_cutoff(days: i64) -> i64 {
+    if days == 0 { 0 } else { now_ts() - days * 86_400 }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReadScope {
+    q: String,
+    through_id: i64,
+    unread: i64,
+    expired: i64,
+}
+
+// Cap the mutation at the highest matching unread id seen when displaying
+// the count. New arrivals while the confirmation dialog is open stay unread.
+fn read_scope(
+    conn: &rusqlite::Connection, q: &str, through: i64, days: i64,
+) -> rusqlite::Result<ReadScope> {
+    let filter = if q.is_empty() { "1".to_string() } else { inbox_match(3) };
+    let sql = format!(
+        "SELECT COALESCE(MAX(id),0), COUNT(*),
+                COUNT(CASE WHEN received_ts>0 AND received_ts<?1 THEN 1 END)
+         FROM sms_inbox WHERE is_read=0 AND id<=?2 AND {filter}"
+    );
+    let cutoff = read_cutoff(days);
+    let pattern = like_escape(q);
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&cutoff, &through];
+    if !q.is_empty() { args.push(&pattern); }
+    conn.query_row(&sql, rusqlite::params_from_iter(args), |row| {
+        Ok(ReadScope {
+            q: q.to_owned(), through_id: row.get(0)?, unread: row.get(1)?, expired: row.get(2)?,
+        })
+    })
+}
+
+async fn mark_matching_read(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult<Response> {
+    let scope: ReadScope = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::bad_request("请刷新收件箱后重新确认标记范围"))?;
+    if scope.through_id <= 0 || scope.unread <= 0 || scope.q != scope.q.trim() {
+        return Err(ApiError::bad_request("标记范围无效，请刷新收件箱"));
+    }
+    ensure_tables(&state).map_err(|_| internal())?;
+    let mut db = state.db.lock_conn();
+    let tx = db.transaction().map_err(|_| internal())?;
+    let current = read_scope(&tx, &scope.q, scope.through_id, retention_days(&state))
+        .map_err(|_| internal())?;
+    if current.through_id != scope.through_id || current.unread != scope.unread
+        || current.expired != scope.expired
+    {
+        return Err(ApiError::new(StatusCode::CONFLICT, "未读短信或保留期限已变化，请刷新后重新确认"));
+    }
+    let sql = "UPDATE sms_inbox SET is_read=1 WHERE is_read=0 AND id<=?1";
+    let updated = if scope.q.is_empty() {
+        tx.execute(sql, [scope.through_id])
+    } else {
+        tx.execute(&format!("{sql} AND {}", inbox_match(2)),
+            rusqlite::params![scope.through_id, like_escape(&scope.q)])
+    }.map_err(|_| internal())?;
+    if updated as i64 != current.unread { return Err(internal()); }
+    let unread: i64 = tx.query_row("SELECT COUNT(*) FROM sms_inbox WHERE is_read=0", [], |r| r.get(0))
+        .map_err(|_| internal())?;
+    tx.commit().map_err(|_| internal())?;
+    Ok(json_ok(json!({"ok":true, "updated":updated, "unread_count":unread})))
+}
+
 /// GET /api/inbox?page&page_size&q&device_id&unread
 /// -> {items,total,page,page_size,pages,unread_count}
 /// item: id/device_id/devId/slot/peer/content/received_ts/event_ts/is_read
@@ -1228,10 +1299,7 @@ async fn list_inbox(
     }
     if !keyword.is_empty() {
         let i = params.len() + 1;
-        conds.push(format!(
-            "(peer LIKE ?{i} ESCAPE '\\' OR content LIKE ?{i} ESCAPE '\\' \
-             OR dev_id_text LIKE ?{i} ESCAPE '\\')"
-        ));
+        conds.push(inbox_match(i));
         params.push(Box::new(like_escape(&keyword)));
     }
     let where_sql = if conds.is_empty() {
@@ -1249,6 +1317,10 @@ async fn list_inbox(
             |r| r.get(0),
         )
         .map_err(|_| internal())?;
+    // Header polling only needs the badge count, not another full search.
+    let scope = if device_id.is_none() && q.get("read_scope").is_some_and(|v| v == "1") {
+        Some(read_scope(&conn, &keyword, i64::MAX, retention_days(&state)).map_err(|_| internal())?)
+    } else { None };
     // unread_count 按 device_id 口径（徽标语义），不受 q/unread 过滤影响。
     let unread_count: i64 = match device_id {
         Some(d) => conn.query_row(
@@ -1312,6 +1384,7 @@ async fn list_inbox(
         "pages": pages,
         "unread_count": unread_count,
         "retention_days": retention_days(&state),
+        "read_scope": scope,
     })))
 }
 
@@ -1361,6 +1434,9 @@ async fn mark_all_read(State(state): State<Arc<AppState>>, body: Bytes) -> ApiRe
             serde_json::from_slice(&body).map_err(|_| ApiError::bad_request("请求体格式错误"))?;
         if !v.is_object() {
             return Err(ApiError::bad_request("请求体必须为对象"));
+        }
+        if v.get("q").is_some() || v.get("through_id").is_some() {
+            return Err(ApiError::bad_request("按条件标记已读请使用 read-matching 接口"));
         }
         match v.get("device_id").or_else(|| v.get("deviceId")) {
             None | Some(Value::Null) => None,

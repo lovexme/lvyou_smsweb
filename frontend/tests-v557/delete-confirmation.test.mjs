@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { normalizeBatchResults } from '../src/utils/responseContracts.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -82,7 +83,7 @@ test('a closed, replaced or unbound WiFi detail cannot dispatch a delayed confir
 
 test('partial and stale batch replies never clear an unconfirmed or newly selected device', async () => {
   const ctx = {
-    BATCH_MAX: 64, selectedIds: {value: [7,8,9]}, selectedInstances: {value: { 7:'a',8:'b',9:'c' }},
+    normalizeBatchResults, BATCH_MAX: 64, selectedIds: {value: [7,8,9]}, selectedInstances: {value: { 7:'a',8:'b',9:'c' }},
     replaceSelection(ids) { ctx.selectedIds.value = ids }, useNoticeStore: () => ({ set() {} }),
     batchDeleteDevices: () => new Promise(resolve => { ctx.reply = resolve }), refresh() {}
   }

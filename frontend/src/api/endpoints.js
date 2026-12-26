@@ -5,7 +5,7 @@
 // 调用方必须查 ok 字段、不得假成功。
 import { api } from './client'
 import { withConfirm } from '../utils/v521'
-import { validatePage, isId } from '../utils/responseContracts'
+import { validateRequestedPage, isId } from '../utils/responseContracts'
 
 // 阶段2：全部批量端点上限统一 64 台（删除/WiFi/SIM/转发/配置/OTA/重启）。
 export const BATCH_MAX = 64
@@ -99,7 +99,7 @@ function _pageParams({ page = 1, pageSize = 100, q = '', group = '', keyword = '
 export async function fetchDevicesPage(options = {}) {
   const params = _pageParams(options)
   const resp = await api.get('/api/devices', { params, ...T_NORMAL })
-  const data = validatePage(resp.data, r => isId(r.id))
+  const data = validateRequestedPage(resp.data, params, r => isId(r.id))
   return {
     items: data.items,
     total: data.total,
@@ -114,7 +114,7 @@ export async function fetchDevicesPage(options = {}) {
 export async function fetchNumbersPage(options = {}) {
   const params = _pageParams(options)
   const resp = await api.get('/api/numbers', { params, ...T_NORMAL })
-  const data = validatePage(resp.data)
+  const data = validateRequestedPage(resp.data, params, r => isId(r.deviceId))
   return {
     items: data.items,
     total: data.total,

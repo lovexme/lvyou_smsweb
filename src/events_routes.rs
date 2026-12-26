@@ -679,6 +679,25 @@ fn q_i64(q: &HashMap<String, String>, key: &str) -> Option<i64> {
     q.get(key).and_then(|v| v.trim().parse::<i64>().ok())
 }
 
+fn validate_filters(q: &HashMap<String, String>) -> ApiResult<()> {
+    for key in ["device_id", "from", "to", "type", "msg_type"] {
+        if let Some(raw) = q.get(key) {
+            if raw.is_empty() { continue; }
+            let value = raw.trim();
+            let n = q_i64(q, key);
+            if !value.bytes().all(|b| b.is_ascii_digit()) || n.is_none()
+                || (key == "device_id" && n == Some(0))
+            {
+                return Err(ApiError::bad_request(format!("参数 {key} 不合法")));
+            }
+        }
+    }
+    if matches!((q_i64(q, "from"), q_i64(q, "to")), (Some(a), Some(b)) if a > b) {
+        return Err(ApiError::bad_request("开始时间不能晚于结束时间"));
+    }
+    Ok(())
+}
+
 fn paging(q: &HashMap<String, String>) -> (i64, i64) {
     let page = q_i64(q, "page").unwrap_or(1).max(1);
     let page_size = q_i64(q, "page_size").unwrap_or(50).clamp(1, 1000);
@@ -715,6 +734,7 @@ async fn list_events(
     ctx: Option<Extension<RequestAuditContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
+    validate_filters(&q)?;
     let (page, page_size) = paging(&q);
     let want_raw = q
         .get("raw")
@@ -887,6 +907,7 @@ async fn list_calls(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
+    validate_filters(&q)?;
     let (page, page_size) = paging(&q);
     let conn = state.db.lock_conn();
     ensure_tables_conn(&conn).map_err(|_| ApiError::internal("服务器内部错误"))?;

@@ -1,7 +1,7 @@
 [package]
 name = "lvyou-smsweb-rust"
 # /api/health 自动使用此版本，发布时同步 frontend/package.json 和 Cargo.lock。
-version = "5.9.1"
+version = "5.9.2"
 edition = "2021"
 description = "lovexme/lvyou_smsweb Rust 重写"
 license = "MIT"

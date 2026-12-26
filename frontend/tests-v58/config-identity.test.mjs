@@ -3,23 +3,24 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { ref, computed, reactive } from 'vue'
+import { normalizeBatchResults, batchIssues, validPreview } from '../src/utils/responseContracts.js'
 
 const source = file => readFileSync(new URL('../src/composables/' + file, import.meta.url), 'utf8')
 const plain = value => JSON.parse(JSON.stringify(value))
 
-function configHarness() {
+function configHarness(previewIds = [7, 9]) {
   const calls = []
   const ids = ref([7, 9])
   const devices = reactive({ selectedInstances: { 7: 'off-page-instance', 9: 'current-instance' } })
   const ctx = {
-    ref, computed, BATCH_MAX: 64, apiErrorText: String,
+    ref, computed, normalizeBatchResults, batchIssues, validPreview, BATCH_MAX: 64, apiErrorText: String,
     registerSessionReset() {}, useNotice: () => ({ setNotice() {} }),
     storeToRefs: () => ({ selectedIds: ids, selectedCount: computed(() => ids.value.length) }),
     useDevicesStore: () => devices,
     useDialogStore: () => ({ confirm: () => new Promise(resolve => { ctx.confirm = resolve }) }),
     async previewDeviceConfig(payload) {
       calls.push(['preview', plain(payload)])
-      return { data: { preview_id: 'fixture', previews: [{ id: 7, ok: true, changed: true }] } }
+      return { data: { preview_id: 'fixture', previews: previewIds.map(id => ({ id, ok: true, changed: true, replaced: '{}' })) } }
     },
     async writeDeviceConfig(payload) {
       calls.push(['write', plain(payload)])
@@ -72,7 +73,7 @@ test('config confirmation is stale if selection or session changes while dialog 
 test('basic forwarding captures identity at modal open, not when dispatching', async () => {
   const calls = []
   const ctx = {
-    _guardBatch: () => [7, 9], setNotice() {}, ref, URL,
+    normalizeBatchResults, _guardBatch: () => [7, 9], setNotice() {}, ref, URL,
     devicesStore: { selectedInstances: { 7: 'old-before-modal', 9: 'off-page' }, refresh() {} },
     _forwardIds: ref([]), forwardInstances: null, forwardResults: ref([]), showForwardModal: ref(false),
     forwardBusy: ref(false), forwardUrlInput: ref('https://example.com/path'), notifyUrlInput: ref(''),
@@ -91,4 +92,20 @@ test('basic forwarding captures identity at modal open, not when dispatching', a
   ctx.devicesStore.selectedInstances[7] = 'new-after-modal'
   await ctx.applyForwardBatch()
   assert.deepEqual(calls[0].expected_instances, { 7: 'old-before-modal', 9: 'off-page' })
+})
+
+test('missing, duplicate or unexpected preview ids invalidate a prior confirmation', async () => {
+  for (const invalid of [[7], [7, 7], [7, 9, 11], []]) {
+    const ids = [7, 9]
+    const { config, calls } = configHarness(ids)
+    config.openConfigModal()
+    config.configPattern.value = 'old'
+    await config.previewConfig()
+    assert.equal(config.configCanWrite.value, true)
+    ids.splice(0, ids.length, ...invalid)
+    await config.previewConfig()
+    assert.equal(config.configCanWrite.value, false)
+    await config.writeConfigs()
+    assert.equal(calls.length, 2)
+  }
 })

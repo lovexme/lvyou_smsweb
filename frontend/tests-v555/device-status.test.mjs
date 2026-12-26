@@ -162,3 +162,32 @@ test('号码轮询只查号码，失败保留时间及旧行，切页或登出�
   assert.deepEqual(store.numbers.value, [])
   assert.equal(store.numbersUpdatedAt.value, null)
 })
+
+test('device and number pagination commit only on success and keep cross-page selection visible', async () => {
+  let fail = false
+  const fetch = async ({ page: n }) => {
+    if (fail && n === 2) throw Error('offline')
+    return { ...page(n, true), page: n, pages: 2, total: 101, items: [{ id: n, instance_id: 'i' + n, ip: 'lan' + n }] }
+  }
+  const store = await fixture({ devices: fetch, numbers: fetch })
+  await store.refresh()
+  store.toggleSelect(1)
+  fail = true
+  await store.setDevicesPage(2)
+  await store.setNumbersPage(2)
+  assert.equal(store.devicesPage.value, 1)
+  assert.equal(store.numbersPage.value, 1)
+  assert.equal(store.devices.value[0].id, 1)
+  assert.equal(store.numbers.value[0].id, 1)
+  fail = false
+  await store.setDevicesPage(2)
+  await store.setNumbersPage(2)
+  assert.equal(store.devicesPage.value, 2)
+  assert.equal(store.numbersPage.value, 2)
+  store.toggleSelect(2)
+  assert.equal(store.selectedLabels.value[1], 'lan1')
+  assert.deepEqual(store.selectedIds.value, [1, 2])
+  store.keepVisibleSelection()
+  assert.deepEqual(store.selectedIds.value, [2])
+  assert.deepEqual(store.selectedInstances.value, { 2: 'i2' })
+})

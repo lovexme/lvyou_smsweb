@@ -56,17 +56,19 @@
         <button
           v-if="tab === 'inbox'"
           class="toolbar-btn"
-          :disabled="loading || marking || !(unreadCount > 0)"
-          @click="updateRead(null)"
+          :disabled="!canMarkScope"
+          @click="confirmRead()"
         >
-          全部已读
+          {{ keyword.trim() ? '匹配项已读' : '全部已读' }}{{ canMarkScope ? ' (' + readScope.unread + ')' : '' }}
         </button>
         <button class="toolbar-btn" :disabled="loading" @click="reload(page)">刷新</button>
       </div>
     </div>
 
     <p class="retention-hint">
-      {{ retentionDays > 0 ? '已读短信保留 ' + retentionDays + ' 天' : '已读短信不自动清理' }} · 前台每 10 秒自动刷新
+      {{ retentionDays > 0 ? '已读短信保留 ' + retentionDays + ' 天' : '已读短信不自动清理' }}
+      <span v-if="tab === 'inbox' && unreadOnly"> · 展开后保留未读，读完可点「标为已读」</span>
+      <span v-else> · 前台每 10 秒自动刷新</span>
       <span v-if="stale" role="status"> · 刷新失败，暂时显示上次结果</span>
     </p>
 
@@ -132,7 +134,7 @@
         </button>
         <button
           v-if="tab === 'inbox' && !item.is_read"
-          class="toolbar-btn mark-read-btn" :disabled="marking"
+          class="toolbar-btn mark-read-btn" :disabled="marking || confirming"
           @click="updateRead(item)"
         >
           标为已读
@@ -162,6 +164,7 @@ import { useRouter } from 'vue-router'
 import AppHeader from '../components/AppHeader.vue'
 import Pagination from '../components/Pagination.vue'
 import { useAuthStore } from '../stores'
+import { useDialogStore } from '../stores/dialog'
 import { useTheme } from '../composables/useTheme'
 import { registerSessionReset } from '../utils/sessionReset'
 import {
@@ -169,11 +172,12 @@ import {
   errText,
   listInbox,
   listSent,
-  markAllInboxRead,
+  markMatchingRead,
   markInboxRead,
   sentStatusMeta
 } from '../api/inbox'
 
+const dialog = useDialogStore()
 const router = useRouter()
 const authStore = useAuthStore()
 const { isDark, toggleTheme } = useTheme()
@@ -196,6 +200,11 @@ const error = ref('')
 const expandedId = ref(null)
 const stale = ref(false)
 const marking = ref(false)
+const confirming = ref(false)
+const readScope = ref(null)
+const canMarkScope = computed(() => tab.value === 'inbox' && !stale.value &&
+  !loading.value && !marking.value && !confirming.value && readScope.value?.unread > 0 &&
+  readScope.value.q === keyword.value.trim())
 let session = 0
 let stopPoll
 
@@ -231,6 +240,7 @@ async function reload(targetPage = 1, quiet = false) {
   try {
     const inbox = tab.value === 'inbox'
     const params = { page: targetPage, page_size: pageSize.value, q: keyword.value.trim() }
+    if (inbox) params.read_scope = 1
     if (inbox && unreadOnly.value) params.unread = 1
     if (!inbox && statusFilter.value) params.status = statusFilter.value
     const result = await fetchVisiblePage(inbox ? listInbox : listSent, params, current)
@@ -241,7 +251,10 @@ async function reload(targetPage = 1, quiet = false) {
     pages.value = data.pages || 0
     page.value = result.page
     if (inbox) {
-      if (revision === unreadRevision) unreadCount.value = data.unread_count || 0
+      if (revision === unreadRevision) {
+        unreadCount.value = data.unread_count
+        readScope.value = data.read_scope
+      }
       retentionDays.value = data.retention_days ?? retentionDays.value
     } else {
       unmatchedCount.value = data.unmatched_count || 0
@@ -258,6 +271,7 @@ async function reload(targetPage = 1, quiet = false) {
     if (!current()) return
     // Keep last valid data and counts on proxy/malformed response. Never
     // depict a failed request as an empty inbox or a successful mark-read.
+    readScope.value = null
     stale.value = hasLoaded
     if (quiet && hasLoaded && !error.value) return
     error.value = errText(e, tab.value === 'inbox' ? '收件箱加载失败，请刷新核对' : '发送记录加载失败，请刷新核对')
@@ -275,6 +289,7 @@ function switchTab(next) {
   hasLoaded = false
   stale.value = false
   expandedId.value = null
+  readScope.value = null
   tab.value = next
   // 清空搜索词时跳过 watch 的防抖 reload，避免切 tab 双请求
   clearTimeout(searchTimer)
@@ -310,6 +325,8 @@ const _unregisterSessionReset = registerSessionReset(() => {
   unreadRevision++
   readQueue = Promise.resolve()
   queuedReads.clear()
+  readScope.value = null
+  confirming.value = false
   marking.value = false
   stale.value = false
   hasLoaded = false
@@ -339,25 +356,60 @@ onUnmounted(() => {
   _unregisterSessionReset()
 })
 
-function updateRead(item) {
-  const id = item?.id ?? null
+async function confirmRead() {
+  if (!canMarkScope.value) return
   const generation = session
-  if (queuedReads.has(id) || (!item && marking.value)) return readQueue
+  const scope = readScope.value
+  const range = scope.q ? '匹配「' + scope.q + '」的' : '收件箱中的'
+  const warning = scope.expired ? '其中 ' + scope.expired + ' 条已超过保留期，标记后可能被自动清理。' : ''
+  confirming.value = true
+  try {
+    const confirmed = await dialog.confirm({
+      title: '批量标记已读',
+      message: '将' + range + scope.unread + ' 条未读短信标为已读（含其他页）。新收到的短信保留未读。' + warning,
+      confirmText: '标记 ' + scope.unread + ' 条',
+      danger: scope.expired > 0
+    })
+    if (!confirmed || generation !== session || tab.value !== 'inbox' ||
+        scope.q !== keyword.value.trim() || stale.value) return
+    const data = await markMatchingRead(scope)
+    if (generation !== session) return
+    unreadRevision++
+    unreadCount.value = data.unread_count
+    readScope.value = null
+    await reload(1)
+  } catch (e) {
+    if (generation === session) {
+      readScope.value = null
+      stale.value = true
+      error.value = errText(e, '批量标记结果未确认，请刷新核对')
+    }
+  } finally {
+    if (generation === session) confirming.value = false
+  }
+}
+
+function updateRead(item) {
+  const id = item.id
+  const generation = session
+  if (confirming.value || queuedReads.has(id)) return readQueue
   queuedReads.add(id)
   marking.value = true
   readQueue = readQueue.then(async () => {
     if (generation !== session) return
     try {
-      const data = item ? await markInboxRead(id) : await markAllInboxRead()
+      const data = await markInboxRead(id)
       if (generation !== session) return
       unreadRevision++
       // API validates explicit ok=true and authoritative count beforehand.
       unreadCount.value = data.unread_count
       if (tab.value === 'inbox') {
         for (const row of items.value) {
-          if (!item || row.id === id) row.is_read = true
+          if (row.id === id) row.is_read = true
         }
-        if (unreadOnly.value || inFlight || !item) await reload(item ? page.value : 1)
+        const refreshScope = !!readScope.value
+        readScope.value = null
+        if (unreadOnly.value || inFlight || refreshScope) await reload(page.value)
       }
     } catch (e) {
       if (generation === session) error.value = errText(e, '标记已读失败')
@@ -373,13 +425,14 @@ function updateRead(item) {
 
 async function toggleItem(item) {
   expandedId.value = expandedId.value === item.id ? null : item.id
-  if (tab.value === 'inbox' && !item.is_read) await updateRead(item)
+  if (tab.value === 'inbox' && !item.is_read && !unreadOnly.value) await updateRead(item)
 }
 
 onMounted(() => {
   reload(1)
   stopPoll = startVisiblePoll(() => {
-    if (!inFlight && !marking.value) reload(page.value, true)
+    if (tab.value === 'inbox' && unreadOnly.value && expandedId.value !== null) return
+    if (!inFlight && !marking.value && !confirming.value) reload(page.value, true)
   }, 10000)
 })
 </script>

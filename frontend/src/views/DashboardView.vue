@@ -100,9 +100,20 @@
         <button class="batch-cancel" :disabled="!!probeTotal" @click="probeSelected">
           {{ probeTotal ? '探活中 ' + probeDone + '/' + probeTotal : '探活所选' }}
         </button>
+        <button v-if="selectedCount > currentPageSelectedCount" class="batch-cancel" @click="devicesStore.keepVisibleSelection()">仅保留本页</button>
         <button v-if="selectedCount" class="batch-cancel" @click="devicesStore.clearSelection()">取消选择</button>
       </div>
     </div>
+
+    <details v-if="selectedCount" class="selection-details">
+      <summary>核对所选设备 · 本页 {{ currentPageSelectedCount }} 台<span v-if="selectedCount > currentPageSelectedCount">，另有 {{ selectedCount - currentPageSelectedCount }} 台在其他页</span></summary>
+      <ul>
+        <li v-for="id in selectedIds" :key="id">
+          #{{ id }} {{ devicesStore.selectedLabels[id] }}
+          <button class="toolbar-btn" @click="devicesStore.toggleSelect(id)">移除</button>
+        </li>
+      </ul>
+    </details>
 
     <div class="tab-bar">
       <button :class="['tab-btn', { active: activeTab === 'devices' }]" @click="activeTab = 'devices'">
@@ -186,8 +197,8 @@
           <div class="preview-list">
             <div v-for="r in restartResults" :key="r.id" class="preview-item">
               <span class="preview-ip">{{ r.ip || ('#' + r.id) }}</span>
-              <span v-if="r.status === 'completed'" class="preview-status ok">已完成</span>
-              <span v-else-if="r.status === 'accepted'" class="preview-status ok">已受理，等待确认</span>
+              <span v-if="r.ok && r.status === 'completed'" class="preview-status ok">已完成</span>
+              <span v-else-if="r.ok && r.status === 'accepted'" class="preview-status ok">已受理，等待确认</span>
               <span v-else-if="r.ok" class="preview-status ok">已下发</span>
               <span v-else class="preview-status result-error">{{ r.error || r.detail || '下发失败' }}</span>
             </div>
@@ -624,4 +635,13 @@ onMounted(async () => {
   color: var(--warning, #f59e0b);
   font-weight: 600;
 }
+</style>
+
+<style scoped>
+.selection-details { margin: 0 0 12px; color: var(--text-muted); font-size: 13px; overflow-wrap: anywhere; }
+.selection-details summary { cursor: pointer; padding: 6px 0; }
+.selection-details span { color: var(--warning, #b45309); font-weight: 600; }
+.selection-details ul { list-style: none; padding: 0; max-height: 13rem; overflow: auto; }
+.selection-details li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px; }
+.selection-details button { flex-shrink: 0; }
 </style>

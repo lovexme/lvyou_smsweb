@@ -238,7 +238,7 @@ export function useMessaging() {
         setNotice('查询失败，已保留上次发送状态，请稍后重新查询。', 'warn')
         return
       }
-      applyResult(smsErrorView(e), e?.response?.data)
+      applyResult(smsErrorView(e, { resending: forceNew && !plan.reused }), e?.response?.data)
     } finally {
       if (seq === _sessionSeq) sending.value = false
     }

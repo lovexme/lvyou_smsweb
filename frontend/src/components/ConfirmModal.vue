@@ -95,5 +95,5 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 </script>
 
 <style scoped>
-.confirm-message { white-space: pre-line; line-height: 1.5; margin: 0; }
+.confirm-message { white-space: pre-line; overflow-wrap: anywhere; line-height: 1.5; margin: 0; }
 </style>

@@ -8,5 +8,8 @@ import { api, ensureOk, unwrap } from './client'
 
 export async function fetchPushStatus() {
   const data = ensureOk(unwrap(await api.get('/api/push/status')), '推送状态查询失败')
-  return data && typeof data === 'object' ? data : {}
+  if (typeof data?.enabled !== 'boolean' || typeof data?.secret_configured !== 'boolean') {
+    throw new Error('推送状态响应不完整，请重新查询')
+  }
+  return data
 }

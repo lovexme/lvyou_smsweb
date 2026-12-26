@@ -1,6 +1,7 @@
 // v1.2 C路：事件中心 / 通话记录 API（后端 src/events_routes.rs）。
 // 独立模块，不改 endpoints.js（D路所有）。错误文案归一化复用
 // endpoints.apiErrorText，避免两套口径。
+import { validateTimelinePage } from '../utils/responseContracts'
 import { api } from './client'
 import { apiErrorText } from './endpoints'
 
@@ -39,14 +40,7 @@ export async function fetchEvents({
     q: typeof q === 'string' ? q.trim() : q
   })
   const resp = await api.get('/api/events', { params, ...T_NORMAL })
-  const data = resp.data || {}
-  return {
-    items: data.items || [],
-    total: data.total || 0,
-    page: data.page || params.page,
-    pageSize: data.page_size || params.page_size,
-    pages: data.pages || 0
-  }
+  return validateTimelinePage(resp.data, params)
 }
 
 // GET /api/calls?page&page_size&device_id&direction&state[&q&from&to]
@@ -71,14 +65,7 @@ export async function fetchCalls({
     q: typeof q === 'string' ? q.trim() : q
   })
   const resp = await api.get('/api/calls', { params, ...T_NORMAL })
-  const data = resp.data || {}
-  return {
-    items: data.items || [],
-    total: data.total || 0,
-    page: data.page || params.page,
-    pageSize: data.page_size || params.page_size,
-    pages: data.pages || 0
-  }
+  return validateTimelinePage(resp.data, params, true)
 }
 
 // ---------- 展示文案（纯函数，视图与测试共用） ----------

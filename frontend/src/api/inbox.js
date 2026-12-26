@@ -2,7 +2,7 @@
 // 后端：src/inbox_routes.rs。登录态/CSRF 由 client.js 拦截器统一处理。
 // 禁批量导出：本模块不提供任何导出函数，UI 亦无导出入口。
 import { api, ensureOk, errText, unwrap } from './client'
-import { validateInboxPage, validateSentPage, validateMarkRead } from '../utils/responseContracts'
+import { validateInboxPage, validateSentPage, validateMarkRead, validateReadScope } from '../utils/responseContracts'
 
 const T_NORMAL = { timeout: 30000 }
 
@@ -37,7 +37,9 @@ function cleanParams(params) {
 // -> {items,total,page,page_size,pages,unread_count,retention_days}
 export async function listInbox(params = {}) {
   const resp = await api.get('/api/inbox', { ...T_NORMAL, params: cleanParams(params) })
-  return validateInboxPage(unwrap(resp))
+  const data = validateInboxPage(unwrap(resp))
+  if (params.read_scope) validateReadScope(data, params.q || '')
+  return data
 }
 
 // POST /api/inbox/{id}/read -> {ok, unread_count}
@@ -46,11 +48,12 @@ export async function markInboxRead(id) {
   return validateMarkRead(ensureOk(unwrap(resp), '标记已读失败'))
 }
 
-// POST /api/inbox/read-all {device_id?} -> {ok, updated, unread_count}
-export async function markAllInboxRead(deviceId) {
-  const body = deviceId ? { device_id: deviceId } : {}
-  const resp = await api.post('/api/inbox/read-all', body, T_NORMAL)
-  return validateMarkRead(ensureOk(unwrap(resp), '全部标记已读失败'), true)
+// Old servers must reject this path rather than applying a global mark-all.
+export async function markMatchingRead(scope) {
+  const resp = await api.post('/api/inbox/read-matching', scope, T_NORMAL)
+  const data = validateMarkRead(ensureOk(unwrap(resp), '批量标记已读失败'), true)
+  if (data.updated !== scope.unread) throw new Error('标记数量不符，请刷新核对')
+  return data
 }
 
 // GET /api/sms/sent?page&page_size&q&device_id&status
