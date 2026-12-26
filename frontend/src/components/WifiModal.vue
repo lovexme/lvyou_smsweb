@@ -1,13 +1,13 @@
 <template>
   <div class="modal-overlay" @click.self="emit('close')">
-    <div class="modal" role="dialog" aria-modal="true" aria-label="批量配置 WiFi">
+    <div class="modal" v-modal-focus role="dialog" aria-modal="true" aria-label="批量配置 WiFi">
       <div class="modal-header">
         <h3>批量配置 WiFi</h3>
         <button type="button" class="modal-close" aria-label="关闭" :disabled="loading" @click="emit('close')">×</button>
       </div>
       <div class="modal-body">
         <input :value="ssid" class="form-input" aria-label="WiFi 名称 (SSID)" placeholder="WiFi 名称 (SSID)" @input="emit('update:ssid', $event.target.value)" />
-        <input :value="password" class="form-input" type="password" placeholder="WiFi 密码（8-63位，开放网络留空）" autocomplete="off" @input="emit('update:password', $event.target.value)" />
+        <input :value="password" class="form-input" type="password" aria-label="WiFi 密码" placeholder="WiFi 密码（8-63位，开放网络留空）" autocomplete="off" @input="emit('update:password', $event.target.value)" />
         <p class="modal-hint">
           先预览确认设备集与目标 WiFi，再执行；表单或选择变更后预览失效，需重新预览。
           SSID 区分大小写，SSID 和密码首尾空格不会被去除。

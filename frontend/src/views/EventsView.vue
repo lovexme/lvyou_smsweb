@@ -17,13 +17,13 @@
     <div class="tab-bar">
       <button
         :class="['tab-btn', { active: tab === 'events' }]"
-        @click="switchTab('events')"
+        :aria-pressed="tab === 'events'" @click="switchTab('events')"
       >
         事件时间线
       </button>
       <button
         :class="['tab-btn', { active: tab === 'calls' }]"
-        @click="switchTab('calls')"
+        :aria-pressed="tab === 'calls'" @click="switchTab('calls')"
       >
         通话记录
       </button>
@@ -33,31 +33,31 @@
     <div class="toolbar">
       <div class="toolbar-left ev-filters">
         <input
-          v-model="q"
+          v-model="q" aria-label="搜索事件或通话"
           class="search-input"
           :placeholder="tab === 'events' ? '搜索摘要/号码/设备ID...' : '搜索对方号码/设备ID...'"
-          @keyup.enter="applyFilters"
+          @keydown.enter="!$event.isComposing && !loading && applyFilters()"
         />
         <input
-          v-model="deviceId"
+          v-model="deviceId" aria-label="设备数字 ID"
           class="search-input ev-device"
           inputmode="numeric"
           placeholder="设备数字ID（可选）"
-          @keyup.enter="applyFilters"
+          @keydown.enter="!$event.isComposing && !loading && applyFilters()"
         />
-        <select v-if="tab === 'events'" v-model="typeFilter" class="filter-select">
+        <select v-if="tab === 'events'" v-model="typeFilter" aria-label="事件类型" class="filter-select">
           <option value="">全部类型</option>
           <option v-for="t in typeOptions" :key="t.value" :value="t.value">
             {{ t.value }} {{ t.label }}
           </option>
         </select>
         <template v-else>
-          <select v-model="directionFilter" class="filter-select">
+          <select v-model="directionFilter" aria-label="通话方向" class="filter-select">
             <option value="">全部方向</option>
             <option value="incoming">来电</option>
             <option value="outgoing">去电</option>
           </select>
-          <select v-model="stateFilter" class="filter-select">
+          <select v-model="stateFilter" aria-label="通话状态" class="filter-select">
             <option value="">全部状态</option>
             <option value="dialing">拨号中</option>
             <option value="ringing">振铃中</option>

@@ -1,6 +1,6 @@
 <template>
   <div class="modal-overlay" @click.self="emit('close')">
-    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-label="批量 OTA 升级">
+    <div class="modal modal-lg" v-modal-focus role="dialog" aria-modal="true" aria-label="批量 OTA 升级">
       <div class="modal-header">
         <h3>批量 OTA 升级</h3>
         <button type="button" class="modal-close" aria-label="关闭" :disabled="loading || upgrading" @click="emit('close')">×</button>

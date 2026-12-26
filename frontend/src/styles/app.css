@@ -1006,3 +1006,4 @@ body {
 .login-retry:disabled { opacity: 0.45; cursor: not-allowed; }
 .login-retry:hover:not(:disabled) { background: var(--bg-card-hover); }
 .setup-load-error { flex-direction: column; gap: 12px; text-align: center; }
+.select-all-label:focus-within .checkbox { outline: 2px solid var(--primary); outline-offset: 3px; }

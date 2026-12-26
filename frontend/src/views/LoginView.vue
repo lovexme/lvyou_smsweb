@@ -8,7 +8,7 @@
       <!-- F6：网络错误时会话状态未知（未销毁），提供重新检测 -->
       <div v-if="sessionUnknown" class="login-offline" role="status">
         <span>无法确认会话状态（网络异常），会话未被清除。</span>
-        <button type="button" class="login-retry" :disabled="checking" @click="recheck">
+        <button type="button" class="login-retry" :disabled="checking || loading" @click="recheck">
           {{ checking ? '检测中…' : '重新检测' }}
         </button>
       </div>
@@ -20,14 +20,14 @@
         <!-- F5：密码不 trim，首尾空格原样提交 -->
         <label class="sr-only" for="login-password">密码</label>
         <input
-          id="login-password"
+          id="login-password" ref="passwordField" :readonly="loading"
           v-model="password"
           class="login-input"
           type="password"
           placeholder="请输入 UI 密码"
           autocomplete="current-password"
         />
-        <button type="submit" class="login-button" :disabled="loading || checking">
+        <button type="submit" class="login-button" :aria-busy="loading" :disabled="loading || checking">
           <span v-if="loading" class="login-loading"><span class="spinner"></span> 验证中…</span>
           <span v-else>登 录</span>
         </button>
@@ -48,6 +48,7 @@ const route = useRoute()
 const authStore = useAuthStore()
 const { status } = storeToRefs(authStore)
 
+const passwordField = ref(null)
 const password = ref('')
 const loading = ref(false)
 const checking = ref(false)
@@ -86,6 +87,8 @@ async function handleLogin() {
     if (ok) {
       password.value = ''
       await router.push('/dashboard')
+    } else if (document.activeElement === document.body || document.activeElement === passwordField.value) {
+      passwordField.value?.focus()
     }
   } finally {
     loading.value = false

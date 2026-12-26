@@ -12,10 +12,10 @@
       @open-settings="$router.push('/settings')"
     />
 
-    <div class="tab-bar" role="tablist">
+    <div class="tab-bar" role="tablist" aria-label="短信记录" @keydown="moveTab">
       <button
         :class="['tab-btn', { active: tab === 'inbox' }]"
-        role="tab"
+        role="tab" :tabindex="tab === 'inbox' ? 0 : -1"
         :aria-selected="tab === 'inbox'"
         @click="switchTab('inbox')"
       >
@@ -24,7 +24,7 @@
       </button>
       <button
         :class="['tab-btn', { active: tab === 'sent' }]"
-        role="tab"
+        role="tab" :tabindex="tab === 'sent' ? 0 : -1"
         :aria-selected="tab === 'sent'"
         @click="switchTab('sent')"
       >
@@ -38,12 +38,12 @@
     <div class="toolbar">
       <div class="toolbar-left">
         <input
-          v-model="keyword"
+          v-model="keyword" aria-label="搜索短信记录"
           class="search-input"
           :placeholder="tab === 'inbox' ? '搜索号码/内容/设备...' : '搜索号码/内容/请求号...'"
-          @keyup.enter="reload(1)"
+          @keydown.enter="!$event.isComposing && reload(1)"
         />
-        <select v-if="tab === 'sent'" v-model="statusFilter" class="filter-select" @change="reload(1)">
+        <select v-if="tab === 'sent'" v-model="statusFilter" aria-label="发送状态" class="filter-select" @change="reload(1)">
           <option value="">全部状态</option>
           <option v-for="(meta, key) in SENT_STATUS_META" :key="key" :value="key">{{ meta.label }}</option>
         </select>
@@ -68,7 +68,7 @@
     <p class="retention-hint">
       {{ retentionDays > 0 ? '已读短信保留 ' + retentionDays + ' 天' : '已读短信不自动清理' }}
       <span v-if="tab === 'inbox' && unreadOnly"> · 展开后保留未读，读完可点「标为已读」</span>
-      <span v-else> · 前台每 10 秒自动刷新</span>
+      <span v-else-if="!error"> · 前台每 10 秒自动刷新</span>
       <span v-if="stale" role="status"> · 刷新失败，暂时显示上次结果</span>
     </p>
 
@@ -85,7 +85,7 @@
 
     <div v-if="error" class="list-error" role="alert">
       <span>{{ error }}</span>
-      <button type="button" class="toolbar-btn" :disabled="loading" @click="reload(page)"><AppIcon name="refresh" :size="16" />重试</button>
+      <button type="button" class="toolbar-btn" :disabled="loading" @click="reload(retryPage ?? page)"><AppIcon name="refresh" :size="16" />{{ retryPage === null ? '刷新列表' : '重试' }}</button>
     </div>
 
     <div v-if="loading && items.length === 0" class="empty-state compact" role="status">
@@ -165,7 +165,7 @@ import { fetchVisiblePage, segmentMeta, segmentLabel, startVisiblePoll } from '.
 import { useRouter } from 'vue-router'
 import AppHeader from '../components/AppHeader.vue'
 import Pagination from '../components/Pagination.vue'
-import { useAuthStore } from '../stores'
+import { useAuthStore, useNoticeStore } from '../stores'
 import { useDialogStore } from '../stores/dialog'
 import { useTheme } from '../composables/useTheme'
 import { registerSessionReset } from '../utils/sessionReset'
@@ -198,6 +198,8 @@ const unmatchedCount = ref(0)
 const unmatchedEvents = ref([])
 const retentionDays = ref(90)
 const loading = ref(false)
+const notice = useNoticeStore()
+const retryPage = ref(null)
 const error = ref('')
 const expandedId = ref(null)
 const stale = ref(false)
@@ -238,7 +240,13 @@ async function reload(targetPage = 1, quiet = false) {
   const current = () => seq === loadSeq
   inFlight = true
   loading.value = !quiet
-  if (!quiet) error.value = ''
+  if (!quiet) {
+    if (searchTimer !== null) targetPage = 1
+    clearTimeout(searchTimer)
+    searchTimer = null
+    retryPage.value = null
+    error.value = ''
+  }
   try {
     const inbox = tab.value === 'inbox'
     const params = { page: targetPage, page_size: pageSize.value, q: keyword.value.trim() }
@@ -276,10 +284,20 @@ async function reload(targetPage = 1, quiet = false) {
     readScope.value = null
     stale.value = hasLoaded
     if (quiet && hasLoaded && !error.value) return
+    retryPage.value = targetPage
     error.value = errText(e, tab.value === 'inbox' ? '收件箱加载失败，请刷新核对' : '发送记录加载失败，请刷新核对')
   } finally {
     if (current()) { loading.value = false; inFlight = false }
   }
+}
+
+function moveTab(event) {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  const tabs = event.currentTarget.querySelectorAll('[role="tab"]')
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? 1 : Number(tab.value === 'inbox')
+  tabs[next].focus()
+  tabs[next].click()
 }
 
 function switchTab(next) {
@@ -304,6 +322,7 @@ let searchTimer = null
 let suppressKeywordWatch = false
 watch(keyword, () => {
   clearTimeout(searchTimer)
+  searchTimer = null
   if (suppressKeywordWatch) {
     suppressKeywordWatch = false
     return
@@ -379,11 +398,13 @@ async function confirmRead() {
     unreadRevision++
     unreadCount.value = data.unread_count
     readScope.value = null
+    notice.set('已标记 ' + data.updated + ' 条短信为已读', 'ok')
     await reload(1)
   } catch (e) {
     if (generation === session) {
       readScope.value = null
       stale.value = true
+      retryPage.value = null
       error.value = errText(e, '批量标记结果未确认，请刷新核对')
     }
   } finally {
@@ -414,7 +435,10 @@ function updateRead(item) {
         if (unreadOnly.value || inFlight || refreshScope) await reload(page.value)
       }
     } catch (e) {
-      if (generation === session) error.value = errText(e, '标记已读失败')
+      if (generation === session && tab.value === 'inbox') {
+        retryPage.value = null
+        error.value = errText(e, '标记已读失败')
+      }
     } finally {
       if (generation === session) {
         queuedReads.delete(id)
@@ -434,7 +458,7 @@ onMounted(() => {
   reload(1)
   stopPoll = startVisiblePoll(() => {
     if (tab.value === 'inbox' && unreadOnly.value && expandedId.value !== null) return
-    if (!inFlight && !marking.value && !confirming.value) reload(page.value, true)
+    if (searchTimer === null && !error.value && !inFlight && !marking.value && !confirming.value) reload(page.value, true)
   }, 10000)
 })
 </script>

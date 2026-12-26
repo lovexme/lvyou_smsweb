@@ -30,23 +30,23 @@
 
       <div class="settings-card">
         <h3>修改密码</h3>
-        <form class="password-form" @submit.prevent="handleChangePassword">
+        <form class="password-form" :aria-busy="changingPassword" @submit.prevent="handleChangePassword">
           <input
-            v-model="currentPassword"
+            v-model="currentPassword" ref="currentPasswordField" :readonly="changingPassword" aria-label="当前密码"
             class="form-input"
             type="password"
             placeholder="当前密码"
             autocomplete="current-password"
           />
           <input
-            v-model="newPassword"
+            v-model="newPassword" ref="newPasswordField" :readonly="changingPassword" aria-label="新密码"
             class="form-input"
             type="password"
             placeholder="新密码（至少 8 位）"
             autocomplete="new-password"
           />
           <input
-            v-model="confirmPassword"
+            v-model="confirmPassword" ref="confirmPasswordField" :readonly="changingPassword" aria-label="再次输入新密码"
             class="form-input"
             type="password"
             placeholder="再次输入新密码"
@@ -54,7 +54,7 @@
           />
           <p class="setting-desc">密码首尾空格有效，不会被自动去除。修改成功后全部会话失效，需重新登录。</p>
           <button type="submit" class="btn-confirm" :disabled="changingPassword">
-            {{ changingPassword ? '修改中...' : '修改密码' }}
+            {{ changingPassword ? '修改中…' : '修改密码' }}
           </button>
         </form>
       </div>
@@ -123,7 +123,7 @@
         </div>
         <form class="audit-filter" @submit.prevent="searchAudit">
           <input
-            v-model="auditAction"
+            v-model="auditAction" aria-label="筛选审计操作"
             class="form-input"
             type="text"
             placeholder="按 action 过滤（如 restart、login），留空为全部"
@@ -200,28 +200,36 @@ async function handleLogout() {
 const currentPassword = ref('')
 const newPassword = ref('')
 const confirmPassword = ref('')
+const currentPasswordField = ref(null)
+const newPasswordField = ref(null)
+const confirmPasswordField = ref(null)
 const changingPassword = ref(false)
 
 async function handleChangePassword() {
   if (changingPassword.value) return
   if (currentPassword.value === '') {
+    currentPasswordField.value?.focus()
     setNotice('请输入当前密码', 'err')
     return
   }
   const feedback = passwordFeedback(newPassword.value)
   if (feedback.error) {
+    newPasswordField.value?.focus()
     setNotice(feedback.error, 'err')
     return
   }
   if (newPassword.value.trim() === 'admin') {
+    newPasswordField.value?.focus()
     setNotice('新密码不能为默认口令 admin', 'err')
     return
   }
   if (newPassword.value === currentPassword.value) {
+    newPasswordField.value?.focus()
     setNotice('新密码不能与当前密码相同', 'err')
     return
   }
   if (newPassword.value !== confirmPassword.value) {
+    confirmPasswordField.value?.focus()
     setNotice('两次输入的新密码不一致', 'err')
     return
   }

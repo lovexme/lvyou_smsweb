@@ -52,8 +52,8 @@
 
     <div class="toolbar">
       <div class="toolbar-left">
-        <input v-model="searchText" class="search-input" placeholder="搜索设备/IP/MAC/号码..." />
-        <select v-model="groupFilter" class="filter-select">
+        <input v-model="searchText" aria-label="搜索设备" class="search-input" placeholder="搜索设备/IP/MAC/号码..." />
+        <select v-model="groupFilter" aria-label="分组筛选" class="filter-select">
           <option value="all">全部分组</option>
           <option v-for="g in uniqueGroups.filter(x => x !== 'all')" :key="g" :value="g">{{ g }}</option>
         </select>
@@ -82,7 +82,7 @@
 
     <div class="select-bar">
       <label class="select-all-label">
-        <span :class="['checkbox', { checked: currentPageSelectedCount > 0 && currentPageSelectedCount === filteredDevices.length }]">
+        <span aria-hidden="true" :class="['checkbox', { checked: currentPageSelectedCount > 0 && currentPageSelectedCount === filteredDevices.length }]">
           {{ currentPageSelectedCount > 0 && currentPageSelectedCount === filteredDevices.length ? '✓' : (currentPageSelectedCount > 0 ? '−' : '') }}
         </span>
         <input
@@ -90,7 +90,7 @@
           :checked="currentPageSelectedCount === filteredDevices.length && filteredDevices.length > 0"
           :indeterminate="currentPageSelectedCount > 0 && currentPageSelectedCount < filteredDevices.length"
           @change="toggleSelectAll"
-          style="display: none"
+          class="sr-only" :disabled="!filteredDevices.length"
         />
         <span class="select-text">
           {{ selectAllText }}
@@ -110,7 +110,7 @@
       <ul>
         <li v-for="id in selectedIds" :key="id">
           #{{ id }} {{ devicesStore.selectedLabels[id] }}
-          <button class="toolbar-btn" @click="devicesStore.toggleSelect(id)">移除</button>
+          <button class="toolbar-btn" :aria-label="'移除所选设备 #' + id" @click="devicesStore.toggleSelect(id)">移除</button>
         </li>
       </ul>
     </details>
@@ -189,10 +189,10 @@
 
     <!-- 批量重启/卡槽重启逐台结果（部分失败保留明细，手动关闭） -->
     <div v-if="showRestartResults" class="modal-overlay" @click.self="closeRestartResults">
-      <div class="modal modal-lg">
+      <div v-modal-focus role="dialog" aria-modal="true" :aria-label="restartTitle" class="modal modal-lg">
         <div class="modal-header">
           <h3>{{ restartTitle }}</h3>
-          <button class="modal-close" @click="closeRestartResults">×</button>
+          <button type="button" aria-label="关闭" class="modal-close" @click="closeRestartResults">×</button>
         </div>
         <div class="modal-body">
           <p class="modal-hint">成功表示重启命令已下发，设备恢复情况以刷新后在线状态为准。</p>
@@ -214,14 +214,14 @@
 
     <!-- 批量 SIM 配置 -->
     <div v-if="showSimModal" class="modal-overlay" @click.self="closeSimModal">
-      <div class="modal">
+      <div v-modal-focus role="dialog" aria-modal="true" aria-label="批量 SIM 配置" class="modal">
         <div class="modal-header">
           <h3>批量 SIM 配置（{{ simTargetCount }} 台）</h3>
-          <button class="modal-close" :disabled="simBusy" @click="closeSimModal">×</button>
+          <button type="button" aria-label="关闭" class="modal-close" :disabled="simBusy" @click="closeSimModal">×</button>
         </div>
         <div class="modal-body">
-          <input v-model="sim1Input" class="form-input" placeholder="SIM1 号码（留空清空）" inputmode="tel" />
-          <input v-model="sim2Input" class="form-input" placeholder="SIM2 号码（留空清空）" inputmode="tel" />
+          <input v-model="sim1Input" aria-label="SIM1 号码（留空清空）" class="form-input" placeholder="SIM1 号码（留空清空）" inputmode="tel" />
+          <input v-model="sim2Input" aria-label="SIM2 号码（留空清空）" class="form-input" placeholder="SIM2 号码（留空清空）" inputmode="tel" />
           <p class="modal-hint">
             将把所选 {{ simTargetCount }} 台设备的卡号统一写为以上号码，写后回读验证，
             回读一致才回写数据库。逐台结果如下，失败台保留明细。
@@ -245,14 +245,14 @@
 
     <!-- 批量转发配置（基础转发） -->
     <div v-if="showForwardModal" class="modal-overlay" @click.self="closeForwardModal">
-      <div class="modal">
+      <div v-modal-focus role="dialog" aria-modal="true" aria-label="批量转发配置" class="modal">
         <div class="modal-header">
           <h3>批量转发配置（{{ forwardTargetCount }} 台）</h3>
-          <button class="modal-close" :disabled="forwardBusy" @click="closeForwardModal">×</button>
+          <button type="button" aria-label="关闭" class="modal-close" :disabled="forwardBusy" @click="closeForwardModal">×</button>
         </div>
         <div class="modal-body">
-          <input v-model="forwardUrlInput" class="form-input" placeholder="转发地址 forwardUrl（http/https）" />
-          <input v-model="notifyUrlInput" class="form-input" placeholder="通知地址 notifyUrl（http/https）" />
+          <input v-model="forwardUrlInput" aria-label="转发地址" class="form-input" placeholder="转发地址 forwardUrl（http/https）" />
+          <input v-model="notifyUrlInput" aria-label="通知地址" class="form-input" placeholder="通知地址 notifyUrl（http/https）" />
           <p class="modal-hint">
             将把所选 {{ forwardTargetCount }} 台设备的基础转发地址统一写为以上值。
             逐台结果如下，失败台保留明细。需要 Bark/SMTP/Webhook 等完整方式时，

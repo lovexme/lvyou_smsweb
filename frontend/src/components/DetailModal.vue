@@ -1,6 +1,6 @@
 <template>
   <div class="modal-overlay" @click.self="emit('close')">
-    <div class="modal modal-xl" role="dialog" aria-modal="true" aria-label="设备详情">
+    <div class="modal modal-xl" v-modal-focus role="dialog" aria-modal="true" aria-label="设备详情">
       <div class="modal-header">
         <h3>设备详情</h3>
         <button type="button" class="modal-close" aria-label="关闭" @click="emit('close')">×</button>
@@ -38,8 +38,8 @@
 
         <div class="sim-edit-section">
           <p class="sim-edit-title">编辑 SIM 卡号</p>
-          <input :value="device.sim1number || ''" class="form-input" placeholder="SIM1 号码" @input="emit('update-sim1', $event.target.value)" />
-          <input :value="device.sim2number || ''" class="form-input" placeholder="SIM2 号码" @input="emit('update-sim2', $event.target.value)" />
+          <input :value="device.sim1number || ''" class="form-input" aria-label="SIM1 号码" placeholder="SIM1 号码" @input="emit('update-sim1', $event.target.value)" />
+          <input :value="device.sim2number || ''" class="form-input" aria-label="SIM2 号码" placeholder="SIM2 号码" @input="emit('update-sim2', $event.target.value)" />
           <button class="btn-confirm" :disabled="loading" @click="emit('save')">保存卡号</button>
         </div>
 

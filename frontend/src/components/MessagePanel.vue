@@ -10,8 +10,8 @@
 
     <div v-show="mode === 'sms'" class="form-grid">
       <SenderSelect :value="sender" @update:value="emit('update:sender', $event)" />
-      <input :value="toPhone" class="form-input" placeholder="收件人号码" inputmode="tel" @input="emit('update:toPhone', $event.target.value)" />
-      <textarea :value="content" class="form-textarea" placeholder="短信内容（最多500字）..." rows="2" @input="emit('update:content', $event.target.value)"></textarea>
+      <input :value="toPhone" aria-label="收件人号码" class="form-input" placeholder="收件人号码" inputmode="tel" @input="emit('update:toPhone', $event.target.value)" />
+      <textarea :value="content" aria-label="短信内容" class="form-textarea" placeholder="短信内容（最多500字）..." rows="2" @input="emit('update:content', $event.target.value)"></textarea>
       <div v-if="smsPending" :class="['sms-pending', smsPending === 'unknown' ? 'tone-warn-box' : 'tone-err-box']" role="alert">
         <span v-if="smsPending === 'unknown'">
           上次发送结果未确认（可能已下发）。查询结果只读取发送记录，不会重复下发；
@@ -38,8 +38,8 @@
 
     <div v-show="mode === 'dial'" class="form-grid">
       <SenderSelect :value="dialSender" :disabled="dialing || hangingUp" @update:value="emit('update:dialSender', $event)" />
-      <input :value="dialPhone" class="form-input" placeholder="拨打的号码" inputmode="tel" @input="emit('update:dialPhone', $event.target.value)" />
-      <textarea :value="ttsText" class="form-textarea" placeholder="TTS内容（可选，最多500字）..." rows="2" @input="emit('update:ttsText', $event.target.value)"></textarea>
+      <input :value="dialPhone" aria-label="拨打的号码" class="form-input" placeholder="拨打的号码" inputmode="tel" @input="emit('update:dialPhone', $event.target.value)" />
+      <textarea :value="ttsText" aria-label="语音播报内容" class="form-textarea" placeholder="TTS内容（可选，最多500字）..." rows="2" @input="emit('update:ttsText', $event.target.value)"></textarea>
       <div class="dial-actions">
         <label class="duration-label">
           通话时长（秒）

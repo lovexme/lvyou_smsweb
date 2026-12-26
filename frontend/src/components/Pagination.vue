@@ -1,6 +1,6 @@
 <template>
-  <nav v-if="pages > 1 || total > pageSize" class="pagination" aria-label="分页">
-    <span class="pagination-info">共 {{ total }} 条 · 第 {{ page }} / {{ pages || 1 }} 页</span>
+  <nav v-if="pages > 1 || total > pageSize" class="pagination" ref="pager" tabindex="-1" :aria-busy="loading" aria-label="分页">
+    <span class="pagination-info" role="status">共 {{ total }} 条 · 第 {{ page }} / {{ pages || 1 }} 页</span>
     <div class="pagination-controls">
       <button
         type="button" class="pg-btn"
@@ -12,7 +12,7 @@
         :disabled="loading || page <= 1"
         @click="go(page - 1)"
       >上一页</button>
-      <span class="pg-current">{{ page }}</span>
+      <span class="pg-current" aria-current="page">{{ page }}</span>
       <button
         type="button" class="pg-btn"
         :disabled="loading || page >= pages"
@@ -28,6 +28,7 @@
 </template>
 
 <script setup>
+import { ref, watch } from 'vue'
 // 最小分页控件（原版形态保留）；越界/同页不发 change，避免无谓请求。
 const props = defineProps({
   loading: Boolean,
@@ -37,6 +38,12 @@ const props = defineProps({
   total: { type: Number, default: 0 }
 })
 const emit = defineEmits(['change'])
+
+// Keep keyboard users at the pager when the active button becomes disabled.
+const pager = ref(null)
+watch(() => props.loading, busy => {
+  if (busy && pager.value?.contains(document.activeElement)) pager.value.focus({ preventScroll: true })
+})
 
 function go(n) {
   if (props.loading) return

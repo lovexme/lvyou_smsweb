@@ -1,6 +1,6 @@
 <template>
   <div class="modal-overlay" @click.self="close">
-    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-label="增强转发配置">
+    <div class="modal modal-lg" v-modal-focus role="dialog" aria-modal="true" aria-label="增强转发配置">
       <div class="modal-header">
         <h3>增强转发配置（{{ deviceIds.length }} 台）</h3>
         <button type="button" class="modal-close" aria-label="关闭" :disabled="busy" @click="close">×</button>

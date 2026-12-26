@@ -20,6 +20,7 @@
       <button class="toolbar-btn" :disabled="!!busy" @click="changeDevice">刷新版本</button>
     </div>
     <p v-if="busy" role="status">{{ busy }}</p>
+    <p v-if="!busy && !error && !devices.length" role="status">未找到设备，请检查搜索条件或先扫描设备。</p>
     <p v-if="error" class="failure" role="alert">{{ error }}</p>
     <p v-if="notice" role="status">{{ notice }}</p>
     <p v-if="deviceId && !busy && !error && !confirmed">设备身份未确认，暂时不能备份或恢复。</p>

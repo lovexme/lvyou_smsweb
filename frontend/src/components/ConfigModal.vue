@@ -38,7 +38,7 @@ function rollbackText(r) {
 
 <template>
   <div class="modal-overlay" @click.self="closeConfigModal">
-    <div class="modal modal-xl" role="dialog" aria-modal="true" aria-label="批量设备配置">
+    <div class="modal modal-xl" v-modal-focus role="dialog" aria-modal="true" aria-label="批量设备配置">
       <div class="modal-header">
         <h3>批量设备配置</h3>
         <button type="button" class="modal-close" aria-label="关闭" :disabled="configBusy" @click="closeConfigModal">×</button>

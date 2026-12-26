@@ -4,6 +4,7 @@ import { taskHistory, savedTask } from '../stores/tasks.js'
 import { api } from '../api/client.js'
 import { registerSessionReset } from '../utils/sessionReset.js'
 
+const action = ref('')
 const tasks = shallowRef([])
 const now = ref(Date.now())
 const busy = ref(false), error = ref(''), loaded = ref(false)
@@ -17,10 +18,11 @@ function stop() {
   unsubscribe()
 }
 const unregister = registerSessionReset(stop)
-async function load(clear = false) {
+async function load(clear = false, manual = false) {
   if (stopped || busy.value) return
   const ids = tasks.value.filter(t => t.done).map(t => t.key)
   if (clear && !window.confirm('清空当前账号的已结束任务？进行中的操作不受影响。')) return
+  action.value = clear ? 'clear' : manual ? 'refresh' : ''
   busy.value = true
   try {
     if (clear) {
@@ -38,6 +40,7 @@ async function load(clear = false) {
     if (!loaded.value) tasks.value = local
     error.value = loaded.value ? '同步失败，显示上次读取的任务。' : '无法读取服务器记录，暂时仅显示本页操作。'
   } finally {
+    action.value = ''
     busy.value = false
     lastLoad = Date.now()
   }
@@ -61,8 +64,8 @@ const duration = t => Math.max(0, Math.floor(((t.end || now.value) - t.start) / 
     <div class="task-heading">
       <h3>批量任务 <small v-if="active" aria-live="polite">{{ active }} 项进行中</small></h3>
       <div class="counts">
-        <button class="toolbar-btn" :disabled="busy" @click="load()">刷新任务</button>
-        <button class="toolbar-btn danger" :disabled="busy || !loaded || tasks.length === active" @click="load(true)">清空已结束</button>
+        <button class="toolbar-btn" :disabled="busy" @click="load(false, true)">{{ action === 'refresh' ? '刷新中…' : '刷新任务' }}</button>
+        <button class="toolbar-btn danger" :disabled="busy || !loaded || tasks.length === active" @click="load(true)">{{ action === 'clear' ? '清空中…' : '清空已结束' }}</button>
       </div>
     </div>
     <p>服务器按账号保留最近 30 项已结束任务。任务中断不会自动重试，未确认时请先核对设备。</p>

@@ -1,3 +1,4 @@
+import { modalFocus } from './utils/modalFocus'
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import App from './App.vue'
@@ -9,6 +10,7 @@ import { loadTheme } from './composables/useTheme'
 import './styles/app.css'
 
 const app = createApp(App)
+app.directive('modal-focus', modalFocus)
 const pinia = createPinia()
 app.use(pinia)
 

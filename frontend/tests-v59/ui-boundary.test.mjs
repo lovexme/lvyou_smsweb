@@ -21,6 +21,7 @@ test('handled listbox Space and native options never trigger dashboard global se
   senderSpace.preventDefault()
   handleKeydown(senderSpace)
   handleKeydown(event(' ', { closest: sel => sel.includes('[role="option"]') }))
+  handleKeydown(event(" ", { closest: sel => sel.includes("summary") }))
   assert.equal(toggles, 0)
   handleKeydown(event(' '))
   assert.equal(toggles, 1)
