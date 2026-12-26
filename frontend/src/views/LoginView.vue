@@ -22,7 +22,7 @@
         <input
           id="login-password" ref="passwordField" :readonly="loading"
           v-model="password"
-          class="login-input"
+          class="login-input" aria-required="true"
           type="password"
           placeholder="请输入 UI 密码"
           autocomplete="current-password"
@@ -41,11 +41,12 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
-import { useAuthStore } from '../stores'
+import { useAuthStore, useNoticeStore } from '../stores'
 
 const router = useRouter()
 const route = useRoute()
 const authStore = useAuthStore()
+const notice = useNoticeStore()
 const { status } = storeToRefs(authStore)
 
 const passwordField = ref(null)
@@ -80,6 +81,11 @@ async function retryLogout() {
 
 async function handleLogin() {
   if (loading.value || checking.value) return
+  if (!password.value) {
+    notice.set('请输入 UI 密码', 'err')
+    passwordField.value?.focus()
+    return
+  }
   loading.value = true
   try {
     // 密码原样透传不 trim；失败保留输入不清空（F5/F7）

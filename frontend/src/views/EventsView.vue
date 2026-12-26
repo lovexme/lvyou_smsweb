@@ -346,6 +346,7 @@ onMounted(async () => {
   margin: 12px 0;
 }
 .ev-item {
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -369,13 +370,13 @@ onMounted(async () => {
   word-break: break-all;
 }
 .ev-sub {
-  opacity: 0.7;
+  color: var(--text-secondary);
   margin-left: 8px;
   font-size: 13px;
 }
 .ev-device-text {
-  opacity: 0.8;
-  white-space: nowrap;
+  color: var(--text-secondary);
+  max-width: 100%;
 }
 .ev-parse {
   color: var(--warning, #f59e0b);

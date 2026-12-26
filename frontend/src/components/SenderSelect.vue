@@ -358,8 +358,8 @@ onBeforeUnmount(() => {
   background: var(--bg-card-hover, #243050);
 }
 .select-option.active {
-  background: var(--primary, #3b82f6);
-  color: #fff;
+  background: var(--action);
+  color: var(--on-primary);
 }
 .sender-hint {
   margin: 6px 10px;

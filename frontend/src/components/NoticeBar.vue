@@ -53,6 +53,8 @@ function close() {
   box-shadow: var(--shadow-lg);
   gap: 16px;
 }
+.notice-bar-root > span { min-width: 0; }
+.notice-bar-root .notice-close { flex: none; }
 .notice-bar-root.notice-ok { border-left-color: var(--success); }
 .notice-bar-root.notice-err { border-left-color: var(--danger); }
 .notice-bar-root.notice-warn { border-left-color: var(--warning); }

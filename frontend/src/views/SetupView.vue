@@ -5,7 +5,7 @@ import { useNoticeStore } from '../stores/notice'
 import { useTheme } from '../composables/useTheme'
 import { completeSetup, getSetupStatus, inspectSetup } from '../api/setup'
 import { errText } from '../api/client'
-import { passwordFeedback, setupModeLabel } from '../utils/setup'
+import { confirmationError, passwordFeedback, setupModeLabel } from '../utils/setup'
 import AppIcon from '../components/AppIcon.vue'
 import SetupAccess from '../components/SetupAccess.vue'
 import SetupPort from '../components/SetupPort.vue'
@@ -116,7 +116,7 @@ async function finish() {
     return
   }
   if (password.value !== confirm.value) {
-    message.value = confirm.value ? '两次输入的密码不一致。' : '请再次输入密码。'
+    message.value = confirmationError(password.value, confirm.value)
     confirmField.value?.focus()
     return
   }
@@ -241,7 +241,7 @@ async function finish() {
               </div>
               <p id="setup-match" class="note" aria-live="polite">
                 <span v-if="confirm && password === confirm" class="matched">两次输入一致</span>
-                <span v-else-if="confirm && !message" class="error">两次输入尚未一致</span>
+                <span v-else-if="confirm && !message" class="error">两次输入的密码不一致</span>
               </p>
             </div>
             <p v-if="blocked || message" ref="warning" tabindex="-1" class="error alert" role="alert">

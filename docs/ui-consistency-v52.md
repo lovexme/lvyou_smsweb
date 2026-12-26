@@ -208,6 +208,6 @@
    建议按本文口径表自查：按钮层级、空/加载/错误三态、
    未确认黄、弹窗结构、640/768 断点。
 3. 浅色主题对比度（text-muted、batch-cancel）待有浏览器后实测截图定版。
-4. CustomSelect/SenderSelect 下拉选项 hover/选中色已用变量，
+4. SenderSelect 下拉选项 hover/选中色已用变量，
    与 filter-select 原生下拉形态不同（功能差异：服务端搜索），
    不强行统一；SenderSelect 空/错/加载三态文案合规，未改。

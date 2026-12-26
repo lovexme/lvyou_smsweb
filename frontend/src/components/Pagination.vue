@@ -81,12 +81,12 @@ function go(n) {
 .pg-btn:hover:not(:disabled) { background: var(--bg-card-hover); border-color: var(--border-light); transform: translateY(-1px); }
 .pg-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .pg-current {
-  background: var(--primary);
-  color: white;
+  background: var(--action);
+  color: var(--on-primary);
   border-radius: var(--radius-sm, 6px);
   padding: 6px 14px;
   font-size: 13px;
   font-weight: 600;
-  box-shadow: 0 0 12px rgba(59, 130, 246, 0.3);
+  box-shadow: var(--shadow-glow);
 }
 </style>

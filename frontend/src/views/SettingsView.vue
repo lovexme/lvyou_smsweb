@@ -34,25 +34,25 @@
           <input
             v-model="currentPassword" ref="currentPasswordField" :readonly="changingPassword" aria-label="当前密码"
             class="form-input"
-            type="password"
+            type="password" aria-required="true" aria-describedby="password-rules"
             placeholder="当前密码"
             autocomplete="current-password"
           />
           <input
             v-model="newPassword" ref="newPasswordField" :readonly="changingPassword" aria-label="新密码"
             class="form-input"
-            type="password"
-            placeholder="新密码（至少 8 位）"
+            type="password" aria-required="true" aria-describedby="password-rules"
+            placeholder="新密码（至少 8 个字符）"
             autocomplete="new-password"
           />
           <input
             v-model="confirmPassword" ref="confirmPasswordField" :readonly="changingPassword" aria-label="再次输入新密码"
             class="form-input"
-            type="password"
+            type="password" aria-required="true" aria-describedby="password-rules"
             placeholder="再次输入新密码"
             autocomplete="new-password"
           />
-          <p class="setting-desc">密码首尾空格有效，不会被自动去除。修改成功后全部会话失效，需重新登录。</p>
+          <p id="password-rules" class="setting-desc">新密码至少需要 8 个字符，首尾空格有效，不会被自动去除。修改成功后全部会话失效，需重新登录。</p>
           <button type="submit" class="btn-confirm" :disabled="changingPassword">
             {{ changingPassword ? '修改中…' : '修改密码' }}
           </button>
@@ -135,7 +135,7 @@
         </p>
         <p v-else-if="auditError" class="list-error" role="alert">{{ auditError }}{{ auditItems.length ? "，以下为上次查询结果" : "" }}</p>
         <p v-else-if="!auditLoading && auditItems.length === 0" class="setting-desc" role="status">暂无审计记录</p>
-        <div v-if="auditItems.length" class="audit-table-wrap">
+        <div v-if="auditItems.length" class="audit-table-wrap" role="region" aria-label="审计日志列表" tabindex="0">
           <table class="audit-table">
             <thead>
               <tr>
@@ -175,7 +175,7 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores'
 import DeploymentDiagnostics from '../components/DeploymentDiagnostics.vue'
-import { passwordFeedback } from '../utils/setup'
+import { confirmationError, passwordFeedback } from '../utils/setup'
 import SetupDiagnostics from '../components/SetupDiagnostics.vue'
 import ProbePolicyCard from '../components/ProbePolicyCard.vue'
 import { useTheme } from '../composables/useTheme'
@@ -218,11 +218,6 @@ async function handleChangePassword() {
     setNotice(feedback.error, 'err')
     return
   }
-  if (newPassword.value.trim() === 'admin') {
-    newPasswordField.value?.focus()
-    setNotice('新密码不能为默认口令 admin', 'err')
-    return
-  }
   if (newPassword.value === currentPassword.value) {
     newPasswordField.value?.focus()
     setNotice('新密码不能与当前密码相同', 'err')
@@ -230,7 +225,7 @@ async function handleChangePassword() {
   }
   if (newPassword.value !== confirmPassword.value) {
     confirmPasswordField.value?.focus()
-    setNotice('两次输入的新密码不一致', 'err')
+    setNotice(confirmationError(newPassword.value, confirmPassword.value), 'err')
     return
   }
   changingPassword.value = true
@@ -453,6 +448,7 @@ onMounted(() => {
   vertical-align: top;
   white-space: nowrap;
 }
+.audit-table td { max-width: 24em; overflow-wrap: anywhere; white-space: normal; }
 .audit-table th { color: var(--text-muted); font-weight: 600; }
 .audit-table td.audit-detail { white-space: normal; word-break: break-all; min-width: 180px; max-width: 280px; }
 .audit-pager { display: flex; align-items: center; justify-content: space-between; gap: 10px 12px; margin-top: 14px; flex-wrap: wrap; }

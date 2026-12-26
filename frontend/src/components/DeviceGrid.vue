@@ -208,7 +208,7 @@ function handleDrop(e, targetDevice) {
 .card-op-btn:last-child { border-right: none; }
 .card-op-btn:hover:not(:disabled) {
   color: var(--primary);
-  background: rgba(255,255,255,0.03);
+  background: var(--bg-card-hover);
 }
 .card-op-btn.danger:hover:not(:disabled) { color: var(--danger); }
 .card-op-btn:disabled { opacity: 0.4; cursor: not-allowed; }

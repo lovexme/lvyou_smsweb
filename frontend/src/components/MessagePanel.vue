@@ -147,8 +147,8 @@ const emit = defineEmits([
   transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
 }
 .btn-hangup:hover:not(:disabled) {
-  background: var(--danger, #ef4444);
-  color: #fff;
+  background: var(--action-danger);
+  color: var(--on-primary);
 }
 .btn-hangup:disabled {
   opacity: 0.4;

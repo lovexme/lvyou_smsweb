@@ -10,7 +10,7 @@ const { filteredNumbers } = storeToRefs(devicesStore)
 </script>
 
 <template>
-  <div v-if="filteredNumbers.length || !devicesStore.numbersStale" class="numbers-table">
+  <div v-if="filteredNumbers.length || !devicesStore.numbersStale" class="numbers-table" role="region" aria-label="号码列表" :tabindex="filteredNumbers.length ? 0 : undefined">
     <p v-if="!filteredNumbers.length && devicesStore.loading" class="empty-state compact" role="status">加载中…</p>
     <div v-else-if="filteredNumbers.length === 0" class="empty-state compact" role="status">
       <div class="empty-icon" aria-hidden="true">
@@ -52,6 +52,6 @@ const { filteredNumbers } = storeToRefs(devicesStore)
 
 <style scoped>
 .number-unavailable {
-  opacity: 0.55;
+  color: var(--text-secondary);
 }
 </style>

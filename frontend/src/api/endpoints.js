@@ -3,7 +3,7 @@
 // （多数返回 axios response，调用方读 .data；分页函数返回映射后的信封），
 // 阶段1 Top5 / 阶段2 新增路由在此补齐。失败一律真实状态码 + {detail}，
 // 调用方必须查 ok 字段、不得假成功。
-import { api } from './client'
+import { api, errText } from './client'
 import { withConfirm } from '../utils/v521'
 import { validateRequestedPage, isId } from '../utils/responseContracts'
 
@@ -21,26 +21,7 @@ const T_BATCH = { timeout: 300000 }
 // （旧版 422 形态），不得把 JSON 数组直接弹给用户。超时单独说明
 // 「结果未确认」，与明确失败区分。
 export function apiErrorText(e, fallback = '操作失败') {
-  if (e && (e.code === 'ECONNABORTED' || /timeout/i.test(e.message || ''))) {
-    return '请求超时，结果未确认，请刷新核对后再决定是否重试'
-  }
-  const detail = e && e.response && e.response.data && e.response.data.detail
-  if (typeof detail === 'string' && detail) return detail
-  if (Array.isArray(detail) && detail.length) {
-    const msgs = detail
-      .map(d => (d && typeof d === 'object' ? d.msg || d.message : String(d)))
-      .filter(Boolean)
-    if (msgs.length) return msgs.join('；')
-  }
-  const err = e && e.response && e.response.data && e.response.data.error
-  if (typeof err === 'string' && err) return err
-  if (e && e.response && e.response.status) {
-    return `${fallback}（HTTP ${e.response.status}）`
-  }
-  if (e && !e.response && e.message && /network/i.test(e.message)) {
-    return '网络连接失败，请检查服务是否在线'
-  }
-  return (e && e.message) || fallback
+  return errText(e, e?.response ? fallback : e?.message || fallback)
 }
 
 // ---------- 鉴权 ----------

@@ -1,8 +1,30 @@
+// Match src/config.rs is_placeholder_secret without modifying the submitted value.
+const templatePasswords = new Set([
+  'changemestrongpassword', 'changemepassword', 'changeme', 'replaceme',
+  'replacewithstrongpassword', 'yourpassword', 'yourstrongpassword',
+  'strongpassword', 'placeholder', 'placeholderpassword'
+])
+
+function isTemplatePassword(password) {
+  const value = password.trim()
+  return (value.startsWith('<') && value.endsWith('>') && value.length > 2) ||
+    (value.startsWith('{{') && value.endsWith('}}')) ||
+    (value.startsWith('${') && value.endsWith('}')) ||
+    templatePasswords.has(value.replace(/[^a-z0-9]/gi, '').toLowerCase())
+}
+
+export function confirmationError(password, confirmation) {
+  if (!confirmation) return '请再次输入密码'
+  return password === confirmation ? '' : '两次输入的密码不一致'
+}
+
 // 与后端 chars().count() 保持一致。只检查空白，不改写用户的密码。
 export function passwordFeedback(password) {
   const length = Array.from(password).length
   const mixed = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^a-zA-Z0-9\s]/].filter(r => r.test(password)).length
-  const error = !password.trim() ? '请输入非空白密码' : length < 8 ? '密码至少需要 8 个字符' : ''
+  const error = !password.trim() ? '请输入非空白密码'
+    : length < 8 ? '密码至少需要 8 个字符'
+    : isTemplatePassword(password) ? '不能使用默认密码或模板中的占位密码' : ''
   let strength = 0
   if (length) {
     if (error || new Set(password).size < 4) strength = 1

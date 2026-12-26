@@ -110,39 +110,37 @@ api.interceptors.response.use(
 // ---- 错误归一化 ----
 // detail 可能是字符串、422 数组 [{msg,...}] 或对象；不把 JSON 数组
 // 直接弹给用户（frontend-deploy §2.4）。
+function responseMessage(data) {
+  const detail = data?.detail
+  const parts = Array.isArray(detail) ? detail : [detail]
+  const messages = parts.map(part => {
+    if (typeof part === 'string') return part
+    return [part?.msg, part?.message, part?.detail].find(value => typeof value === 'string' && value.trim())
+  }).filter(value => value?.trim())
+  if (messages.length) return messages.join('；')
+  return [data?.message, data?.error].find(value => typeof value === 'string' && value.trim())
+}
+
 export function errText(e, fallback) {
-  const data = e && e.response && e.response.data
-  const detail = data && data.detail
-  if (typeof detail === 'string' && detail) return detail
-  if (Array.isArray(detail) && detail.length) {
-    const msgs = detail
-      .map(d => (d && (d.msg || d.message)) || (typeof d === 'string' ? d : ''))
-      .filter(Boolean)
-    if (msgs.length) return msgs.join('；')
+  const message = responseMessage(e?.response?.data ?? e?.data)
+  if (message) return message
+  const status = e?.response?.status
+  if (status === 429) return '操作过于频繁，请稍后再试'
+  if (status) return (fallback || '请求失败') + '（HTTP ' + status + '）'
+  if (e?.code === 'ECONNABORTED' || e?.code === 'ETIMEDOUT' || /timeout/i.test(e?.message || '')) {
+    return '请求超时，结果未确认，请刷新核对后再决定是否重试'
   }
-  if (detail && typeof detail === 'object') {
-    if (typeof detail.message === 'string' && detail.message) return detail.message
-    if (typeof detail.detail === 'string' && detail.detail) return detail.detail
+  if (e?.code === 'ERR_NETWORK' || /network error/i.test(e?.message || '')) {
+    return '网络连接失败，请检查服务是否在线'
   }
-  if (data && typeof data.message === 'string' && data.message) return data.message
-  if (e && e.response && e.response.status) {
-    return fallback || `请求失败（HTTP ${e.response.status}）`
-  }
-  // 无 response：网络错误/超时。e.message 多为英文 "Network Error"，
-  // 优先用调用方的中文 fallback。
-  return fallback || (e && e.message) || '网络连接失败，请检查服务是否运行'
+  return fallback || e?.message || '网络连接失败，请检查服务是否在线'
 }
 
 // F7 双保险：HTTP 200 但 ok:false 按失败处理（抛带 detail 的 Error，
 // 调用方 catch 后保留输入、不报成功）。
 export function ensureOk(data, fallback) {
   if (data && data.ok === false) {
-    const err = new Error(
-      (typeof data.detail === 'string' && data.detail) ||
-      (typeof data.message === 'string' && data.message) ||
-      fallback ||
-      '操作失败'
-    )
+    const err = new Error(responseMessage(data) || fallback || '操作失败')
     err.data = data
     throw err
   }

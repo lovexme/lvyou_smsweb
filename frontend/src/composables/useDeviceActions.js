@@ -111,7 +111,7 @@ export function useDeviceActions() {
       placeholder: '别名'
     })
     if (name === null || seq !== _sessionSeq) return
-    if (name.trim().length > 24) {
+    if (Array.from(name.trim()).length > 24) {
       setNotice('别名最多 24 字', 'err')
       return
     }
@@ -138,7 +138,7 @@ export function useDeviceActions() {
       setNotice("all 为全部分组保留名称，请使用其他名称", "err")
       return
     }
-    if (String(group).trim().length > 64) {
+    if (Array.from(String(group).trim()).length > 64) {
       setNotice('分组名最多 64 字', 'err')
       return
     }

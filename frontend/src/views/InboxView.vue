@@ -467,9 +467,9 @@ onMounted(() => {
 .unread-badge, .unmatched-badge {
   display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 6px;
   border-radius: 9px; font-size: 11px; line-height: 18px; text-align: center;
-  background: var(--danger, #dc2626); color: #fff; vertical-align: 1px;
+  background: var(--action-danger); color: var(--on-primary); vertical-align: 1px;
 }
-.unmatched-badge { background: var(--warning, #d97706); }
+.unmatched-badge { background: var(--action-warning); }
 .unread-toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 14px; }
 .retention-hint { color: var(--text-muted); font-size: 12px; margin: 0 0 12px; }
 .unmatched-box {
