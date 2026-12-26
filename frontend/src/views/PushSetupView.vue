@@ -24,8 +24,8 @@
     <section class="panel" aria-labelledby="push-status-title">
       <div class="panel-head">
         <h3 id="push-status-title">1. 接收端状态</h3>
-        <button type="button" class="btn-cancel btn-sm" :disabled="loading" @click="loadStatus">
-          {{ loading ? '查询中...' : '重新查询' }}
+        <button type="button" class="toolbar-btn" :disabled="loading" @click="loadStatus">
+          <AppIcon name="refresh" :size="16" />{{ loading ? '刷新中…' : '刷新' }}
         </button>
       </div>
 
@@ -164,7 +164,7 @@
       <div v-if="headerUrl" class="url-box">
         <div class="url-head">
           <strong>方式 A：密钥请求头（推荐）</strong>
-          <button type="button" class="btn-cancel btn-sm" @click="copyText(headerUrl, '上报地址')">复制地址</button>
+          <button type="button" class="toolbar-btn" @click="copyText(headerUrl, '上报地址')"><AppIcon name="copy" :size="16" />复制地址</button>
         </div>
         <code class="url-text">{{ headerUrl }}</code>
         <p class="hint">
@@ -177,7 +177,7 @@
       <div v-if="pathUrl" class="url-box">
         <div class="url-head">
           <strong>方式 B：路径 secret</strong>
-          <button type="button" class="btn-cancel btn-sm" @click="copyText(pathUrl, '路径模板')">复制模板</button>
+          <button type="button" class="toolbar-btn" @click="copyText(pathUrl, '路径模板')"><AppIcon name="copy" :size="16" />复制模板</button>
         </div>
         <code class="url-text">{{ pathUrl }}</code>
         <p class="hint">
@@ -225,6 +225,7 @@
 </template>
 
 <script setup>
+import AppIcon from '../components/AppIcon.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 

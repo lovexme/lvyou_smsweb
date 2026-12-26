@@ -117,8 +117,8 @@
       <div class="settings-card audit-card">
         <div class="card-head">
           <h3>审计日志</h3>
-          <button class="btn-cancel btn-sm" :disabled="auditLoading" @click="loadAudit(auditPage)">
-            {{ auditLoading ? '加载中...' : '刷新' }}
+          <button class="toolbar-btn" :disabled="auditLoading" @click="loadAudit(auditPage)">
+            <AppIcon name="refresh" :size="16" />{{ auditLoading ? '刷新中…' : '刷新' }}
           </button>
         </div>
         <form class="audit-filter" @submit.prevent="searchAudit">
@@ -133,9 +133,9 @@
         <p v-if="auditLoading && auditItems.length === 0" class="loading-state" role="status">
           <span class="spinner" aria-hidden="true"></span> 正在加载审计日志...
         </p>
-        <p v-else-if="auditError" class="audit-error" role="alert">{{ auditError }}</p>
-        <p v-else-if="!auditLoading && auditItems.length === 0" class="setting-desc">暂无审计记录</p>
-        <div v-else class="audit-table-wrap">
+        <p v-else-if="auditError" class="list-error" role="alert">{{ auditError }}{{ auditItems.length ? "，以下为上次查询结果" : "" }}</p>
+        <p v-else-if="!auditLoading && auditItems.length === 0" class="setting-desc" role="status">暂无审计记录</p>
+        <div v-if="auditItems.length" class="audit-table-wrap">
           <table class="audit-table">
             <thead>
               <tr>
@@ -160,9 +160,9 @@
           </table>
         </div>
         <div class="audit-pager">
-          <button class="btn-cancel btn-sm" :disabled="auditLoading || auditPage <= 1" @click="loadAudit(auditPage - 1)">上一页</button>
+          <button class="toolbar-btn" :disabled="auditLoading || auditPage <= 1" @click="loadAudit(auditPage - 1)">上一页</button>
           <span class="setting-desc">第 {{ auditPage }} / {{ auditPages || 1 }} 页 · 共 {{ auditTotal }} 条</span>
-          <button class="btn-cancel btn-sm" :disabled="auditLoading || auditPage >= auditPages" @click="loadAudit(auditPage + 1)">下一页</button>
+          <button class="toolbar-btn" :disabled="auditLoading || auditPage >= auditPages" @click="loadAudit(auditPage + 1)">下一页</button>
         </div>
       </div>
     </div>
@@ -436,7 +436,6 @@ onMounted(() => {
 .audit-filter { display: flex; gap: 8px; margin-bottom: 14px; }
 .audit-filter .form-input { flex: 1; min-width: 0; }
 .audit-filter .btn-cancel { padding: 11px 18px; }
-.audit-error { color: var(--danger); font-size: 13px; }
 .audit-table-wrap { overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }
 .audit-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .audit-table th, .audit-table td {
@@ -449,7 +448,6 @@ onMounted(() => {
 .audit-table th { color: var(--text-muted); font-weight: 600; }
 .audit-table td.audit-detail { white-space: normal; word-break: break-all; min-width: 180px; max-width: 280px; }
 .audit-pager { display: flex; align-items: center; justify-content: space-between; gap: 10px 12px; margin-top: 14px; flex-wrap: wrap; }
-.audit-pager .btn-cancel { flex: 0 0 auto; }
 .audit-filter .btn-cancel { flex: 0 0 auto; }
 @media (max-width: 640px) {
   .header { flex-direction: row; align-items: center; }

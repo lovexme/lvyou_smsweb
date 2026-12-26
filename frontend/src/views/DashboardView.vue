@@ -124,8 +124,9 @@
       </button>
     </div>
 
+    <p v-if="activeTab === 'devices' && !filteredDevices.length && devicesStore.loading" class="empty-state compact" role="status">加载中…</p>
     <DeviceGrid
-      v-if="activeTab === 'devices'"
+      v-else-if="activeTab === 'devices' && (filteredDevices.length || !devicesStore.devicesStale)"
       :devices="filteredDevices"
       :selected-ids="selectedIds"
       :empty-text="searchText || groupFilter !== 'all' ? '无符合筛选的设备' : '暂无设备，请先扫描'"
@@ -138,6 +139,7 @@
     />
 
     <Pagination
+      :loading="devicesStore.loading"
       v-if="activeTab === 'devices'"
       :page="devicesStore.devicesPage"
       :pages="devicesStore.devicesPages"

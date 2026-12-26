@@ -501,6 +501,11 @@ body {
 }
 .filter-select:focus { border-color: var(--primary); }
 .toolbar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
   background: var(--bg-card);
   border: 1px solid var(--border);
   color: var(--text-primary);
@@ -812,47 +817,42 @@ body {
    （btn-cancel/btn-preview/header-btn/toolbar-btn）卡片底描边；
    danger=破坏性（danger-btn/btn-danger）红；ghost=行内次要。
    绿色只表成功结果，不再作按钮主色（OTA 升级按钮已改 primary）。 */
-.btn-cancel {
+.btn-cancel, .btn-confirm, .btn-preview {
   flex: 1;
+  padding: 11px;
+  border-radius: var(--radius-md);
+  font-size: 14px;
+  cursor: pointer;
+  transition: all var(--transition);
+}
+.btn-cancel:disabled, .btn-confirm:disabled, .btn-preview:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+}
+.btn-cancel {
   background: var(--bg-input);
   border: 1px solid var(--border);
   color: var(--text-primary);
-  padding: 11px;
-  border-radius: var(--radius-md);
-  cursor: pointer;
   font-weight: 500;
-  transition: all var(--transition);
 }
 .btn-cancel:hover:not(:disabled) { background: var(--bg-card-hover); border-color: var(--border-light); }
-.btn-cancel:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn-confirm {
-  flex: 1;
   background: linear-gradient(135deg, var(--primary), var(--primary-dark));
   border: none;
-  color: white;
-  padding: 11px;
-  border-radius: var(--radius-md);
-  cursor: pointer;
+  color: var(--on-primary);
   font-weight: 600;
-  transition: all var(--transition);
 }
 .btn-confirm:hover:not(:disabled) { transform: translateY(-1px); box-shadow: var(--shadow-glow); }
-.btn-confirm:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
 .danger-btn { background: linear-gradient(135deg, var(--danger), #dc2626); }
 .danger-btn:hover:not(:disabled) { box-shadow: 0 0 20px var(--danger-glow); }
 .btn-preview {
-  flex: 1;
   background: var(--bg-card-hover);
   border: 1px solid var(--border);
   color: var(--text-primary);
-  padding: 11px;
-  border-radius: var(--radius-md);
-  cursor: pointer;
   font-weight: 500;
-  transition: all var(--transition);
 }
 .btn-preview:hover:not(:disabled) { background: var(--border-light); border-color: var(--border-light); }
-.btn-preview:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .btn-primary, .btn-secondary, .btn-danger, .btn-ghost {
   padding: 11px 18px;
@@ -977,3 +977,32 @@ body {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
+
+.list-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.list-error .toolbar-btn { flex: none; }
+.login-retry {
+  flex-shrink: 0;
+  background: none;
+  border: 1px solid currentColor;
+  border-radius: var(--radius-md);
+  padding: 4px 12px;
+  color: inherit;
+  cursor: pointer;
+  font-size: 13px;
+}
+.login-retry:disabled { opacity: 0.45; cursor: not-allowed; }
+.login-retry:hover:not(:disabled) { background: var(--bg-card-hover); }
+.setup-load-error { flex-direction: column; gap: 12px; text-align: center; }

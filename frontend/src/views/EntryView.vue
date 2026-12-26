@@ -8,7 +8,7 @@ import LoginView from './LoginView.vue'
 
 const SetupLoadError = {
   setup() {
-    return () => h('div', { class: 'login-container', role: 'alert' }, [
+    return () => h('div', { class: 'login-container setup-load-error', role: 'alert' }, [
       h('p', '首次设置页面未能加载。请检查连接后重试。'),
       h('button', { type: 'button', class: 'login-retry', onClick: retrySetupLoad }, '重试加载'),
       h('button', { type: 'button', class: 'login-retry', onClick: () => window.location.reload() }, '刷新页面')
@@ -72,7 +72,7 @@ watch([() => auth.status, attempts], async ([status], _, onCleanup) => {
     <LoginView v-else>
       <div v-if="unavailable" class="setup-retry" role="status">
         <span>暂时无法检查首次设置，已有 UI 密码可直接登录。</span>
-        <button type="button" @click="attempts++">重试</button>
+        <button type="button" class="login-retry" @click="attempts++">重试</button>
       </div>
     </LoginView>
   </div>
@@ -80,5 +80,4 @@ watch([() => auth.status, attempts], async ([status], _, onCleanup) => {
 
 <style scoped>
 .setup-retry { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; font-size: 13px; text-align: left; color: var(--text-secondary); }
-.setup-retry button { flex: none; padding: 8px; border: none; background: none; color: var(--primary); cursor: pointer; }
 </style>

@@ -79,8 +79,8 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
     <DatabasePanel v-else-if="tab==='database'"/>
     <BackupPanel v-else-if="tab==='backups'"/>
     <template v-else>
-      <div v-if="error" class="ops-note" role="alert">{{ error }}</div>
-      <div class="ops-note" v-if="!report && busy">正在读取运维数据…</div>
+      <div v-if="error" class="list-error" role="alert">{{ error }}</div>
+      <div class="ops-note" role="status" v-if="!report && busy">正在读取运维数据…</div>
       <template v-if="report">
         <section class="ops-grid">
           <router-link to="/dashboard"><span>当前在线 / 总设备</span><strong>{{ report.online }} / {{ report.total }}</strong></router-link>

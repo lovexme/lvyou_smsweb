@@ -1,4 +1,4 @@
-# 5.9.2 稳定性修复（现行，优先于历史说明）
+# 5.9.3 稳定性修复（现行，优先于历史说明）
 
 - `GET /api/inbox?read_scope=1&q=...` 在未指定设备时返回 `read_scope`，含 `q`、`through_id`、`unread` 和 `expired`。范围覆盖匹配的全部未读页，`unread_count` 仍为全局徽标数。网页确认后将该对象原样提交到 `POST /api/inbox/read-matching`。同一个事务内复核范围、条数和超期数，范围变化返回 409，成功返回 `ok`、`updated` 和 `unread_count`。后到的更高 ID 不受影响。旧 `read-all` 支持全局或按设备标记，拒绝带搜索词或范围上限的请求。
 - `GET /api/events` 和 `GET /api/calls` 对无效的设备 ID、时间戳和反向时间范围返回 400。网页验证页码、总数和结果明细，加载失败时保留原页。

@@ -62,12 +62,13 @@ const duration = t => Math.max(0, Math.floor(((t.end || now.value) - t.start) / 
       <h3>批量任务 <small v-if="active" aria-live="polite">{{ active }} 项进行中</small></h3>
       <div class="counts">
         <button class="toolbar-btn" :disabled="busy" @click="load()">刷新任务</button>
-        <button class="toolbar-btn" :disabled="busy || !loaded || tasks.length === active" @click="load(true)">清空已结束</button>
+        <button class="toolbar-btn danger" :disabled="busy || !loaded || tasks.length === active" @click="load(true)">清空已结束</button>
       </div>
     </div>
     <p>服务器按账号保留最近 30 项已结束任务。任务中断不会自动重试，未确认时请先核对设备。</p>
     <p v-if="error" class="failed" role="alert">{{ error }}</p>
-    <div v-if="!tasks.length && loaded" class="task-empty">还没有批量任务</div>
+    <div v-else-if="busy && !loaded" role="status">加载中…</div>
+    <div v-else-if="!tasks.length && loaded" role="status" class="task-empty">还没有批量任务</div>
     <details v-for="t in tasks" :key="t.key">
       <summary>
         <strong>{{ t.label }} · {{ t.devices.length }} 台</strong>

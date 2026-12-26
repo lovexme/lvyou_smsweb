@@ -3,24 +3,24 @@
     <span class="pagination-info">共 {{ total }} 条 · 第 {{ page }} / {{ pages || 1 }} 页</span>
     <div class="pagination-controls">
       <button
-        class="pg-btn"
-        :disabled="page <= 1"
+        type="button" class="pg-btn"
+        :disabled="loading || page <= 1"
         @click="go(1)"
       >首页</button>
       <button
-        class="pg-btn"
-        :disabled="page <= 1"
+        type="button" class="pg-btn"
+        :disabled="loading || page <= 1"
         @click="go(page - 1)"
       >上一页</button>
       <span class="pg-current">{{ page }}</span>
       <button
-        class="pg-btn"
-        :disabled="page >= pages"
+        type="button" class="pg-btn"
+        :disabled="loading || page >= pages"
         @click="go(page + 1)"
       >下一页</button>
       <button
-        class="pg-btn"
-        :disabled="page >= pages"
+        type="button" class="pg-btn"
+        :disabled="loading || page >= pages"
         @click="go(pages)"
       >末页</button>
     </div>
@@ -30,6 +30,7 @@
 <script setup>
 // 最小分页控件（原版形态保留）；越界/同页不发 change，避免无谓请求。
 const props = defineProps({
+  loading: Boolean,
   page: { type: Number, required: true },
   pages: { type: Number, default: 0 },
   pageSize: { type: Number, default: 100 },
@@ -38,6 +39,7 @@ const props = defineProps({
 const emit = defineEmits(['change'])
 
 function go(n) {
+  if (props.loading) return
   const target = Math.max(1, Math.min(props.pages || 1, Math.floor(Number(n)) || 1))
   if (target !== props.page) emit('change', target)
 }

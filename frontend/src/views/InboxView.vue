@@ -61,7 +61,7 @@
         >
           {{ keyword.trim() ? '匹配项已读' : '全部已读' }}{{ canMarkScope ? ' (' + readScope.unread + ')' : '' }}
         </button>
-        <button class="toolbar-btn" :disabled="loading" @click="reload(page)">刷新</button>
+        <button class="toolbar-btn" :disabled="loading" @click="reload(page)"><AppIcon name="refresh" :size="16" />{{ loading ? '刷新中…' : '刷新' }}</button>
       </div>
     </div>
 
@@ -83,16 +83,16 @@
       </ul>
     </div>
 
-    <div v-if="error" class="inbox-error" role="alert">
+    <div v-if="error" class="list-error" role="alert">
       <span>{{ error }}</span>
-      <button class="toolbar-btn" @click="reload(page)">重试</button>
+      <button type="button" class="toolbar-btn" :disabled="loading" @click="reload(page)"><AppIcon name="refresh" :size="16" />重试</button>
     </div>
 
-    <div v-if="loading && items.length === 0" class="empty-state">
+    <div v-if="loading && items.length === 0" class="empty-state compact" role="status">
       <p>加载中…</p>
     </div>
 
-    <div v-else-if="items.length === 0 && !error" class="empty-state">
+    <div v-else-if="items.length === 0 && !error" class="empty-state compact" role="status">
       <p>{{ emptyText }}</p>
     </div>
 
@@ -143,6 +143,7 @@
     </ul>
 
     <Pagination
+      :loading="loading"
       :page="page"
       :pages="pages"
       :page-size="pageSize"
@@ -153,6 +154,7 @@
 </template>
 
 <script setup>
+import AppIcon from '../components/AppIcon.vue'
 // v1.2 B 路：收件箱 + 发送记录双页签。数据走自有 api/inbox.js。
 // 无导出入口（禁批量导出）。
 // v5.2.1 P1-15：接 AppHeader + page-shell，与其他页导航一致
@@ -453,11 +455,6 @@ onMounted(() => {
 }
 .unmatched-list { margin: 8px 0 0; padding-left: 18px; color: var(--text-muted); }
 .unmatched-list li { margin: 3px 0; word-break: break-all; }
-.inbox-error {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  border: 1px solid var(--danger, #dc2626); border-radius: var(--radius-md, 10px);
-  padding: 12px 14px; background: var(--bg-card); color: var(--danger, #dc2626);
-}
 .msg-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .msg-item {
   display: flex; align-items: flex-start; gap: 10px;

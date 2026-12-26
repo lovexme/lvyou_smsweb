@@ -10,12 +10,13 @@ const { filteredNumbers } = storeToRefs(devicesStore)
 </script>
 
 <template>
-  <div class="numbers-table">
-    <div v-if="filteredNumbers.length === 0" class="empty-state compact">
+  <div v-if="filteredNumbers.length || !devicesStore.numbersStale" class="numbers-table">
+    <p v-if="!filteredNumbers.length && devicesStore.loading" class="empty-state compact" role="status">加载中…</p>
+    <div v-else-if="filteredNumbers.length === 0" class="empty-state compact" role="status">
       <div class="empty-icon" aria-hidden="true">
         <AppIcon name="numbers" />
       </div>
-      <p>暂无号码数据</p>
+      <p>{{ devicesStore.searchText || devicesStore.groupFilter !== 'all' ? '无符合筛选的号码' : '暂无号码数据' }}</p>
     </div>
     <table v-else>
       <thead>

@@ -67,7 +67,7 @@
 .setup-page .secret-field input:focus, .setup-page .guide-body input:focus { outline: 0; border-color: var(--primary); box-shadow: var(--focus-ring); }
 .setup-page input::placeholder { color: var(--text-secondary); opacity: .85; }
 .setup-page .reveal { position: absolute; top: 1px; bottom: 1px; right: 1px; width: 44px; background: transparent; border: none; color: var(--text-secondary); border-radius: 10px; cursor: pointer; }
-.setup-page .reveal:hover { color: var(--ink); }
+.setup-page .reveal:hover:not(:disabled) { color: var(--ink); }
 .setup-page .note, .setup-page .account-card .error, .setup-page .access-form .error { margin-top: 6px; }
 .setup-page .note:empty { display: none; }
 .setup-page .account-card .error, .setup-page .access-form .error { color: var(--bad); }

@@ -42,6 +42,7 @@
 
     <!-- 单分页：NumbersTable 内已删分页器（修原版双分页，F-20） -->
     <Pagination
+      :loading="devicesStore.loading"
       :page="devicesStore.numbersPage"
       :pages="devicesStore.numbersPages"
       :page-size="devicesStore.numbersPageSize"

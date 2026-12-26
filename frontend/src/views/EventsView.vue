@@ -79,12 +79,12 @@
       </div>
     </div>
 
-    <p v-if="errorText" class="ev-error" role="alert">
+    <p v-if="errorText" class="list-error" role="alert">
       {{ errorText }}
-      <button class="toolbar-btn" @click="reload(retryPage)">重试</button>
+      <button type="button" class="toolbar-btn" :disabled="loading" @click="reload(retryPage)"><AppIcon name="refresh" :size="16" />重试</button>
     </p>
-    <p v-if="loading && !items.length" class="ev-empty" role="status">加载中...</p>
-    <p v-else-if="!items.length && !errorText" class="ev-empty">
+    <p v-if="loading && !items.length" class="empty-state compact" role="status">加载中…</p>
+    <p v-else-if="!items.length && !errorText" class="empty-state compact" role="status">
       {{ tab === 'events' ? '暂无事件（设备推送到达后在此按时间倒序展示）' : '暂无通话记录' }}
     </p>
 
@@ -129,6 +129,7 @@
     </div>
 
     <Pagination
+      :loading="loading"
       :page="page"
       :pages="pages"
       :page-size="pageSize"
@@ -139,6 +140,7 @@
 </template>
 
 <script setup>
+import AppIcon from '../components/AppIcon.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
@@ -336,15 +338,6 @@ onMounted(async () => {
 .ev-dt {
   width: auto;
   padding: 6px 8px;
-}
-.ev-error {
-  color: var(--danger, #ef4444);
-  margin: 16px 0;
-}
-.ev-empty {
-  opacity: 0.7;
-  margin: 32px 0;
-  text-align: center;
 }
 .ev-list {
   display: flex;

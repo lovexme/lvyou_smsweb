@@ -9,12 +9,12 @@
       <div v-if="sessionUnknown" class="login-offline" role="status">
         <span>无法确认会话状态（网络异常），会话未被清除。</span>
         <button type="button" class="login-retry" :disabled="checking" @click="recheck">
-          {{ checking ? '检测中...' : '重新检测' }}
+          {{ checking ? '检测中…' : '重新检测' }}
         </button>
       </div>
       <div v-if="authStore.logoutPending" class="login-offline" role="status">
-        <span>{{ authStore.canRetryLogout ? '服务器会话尚未确认注销，请重试注销。' : '旧会话注销未确认，请重新登录。' }}</span>
-        <button v-if="authStore.canRetryLogout" type="button" class="login-retry" :disabled="checking || loading" @click="retryLogout">重试注销</button>
+        <span>{{ authStore.canRetryLogout ? '服务器会话尚未确认注销，请重试退出。' : '旧会话注销未确认，请重新登录。' }}</span>
+        <button v-if="authStore.canRetryLogout" type="button" class="login-retry" :disabled="checking || loading" @click="retryLogout">重试退出</button>
       </div>
       <form class="login-form" @submit.prevent="handleLogin">
         <!-- F5：密码不 trim，首尾空格原样提交 -->
@@ -28,7 +28,7 @@
           autocomplete="current-password"
         />
         <button type="submit" class="login-button" :disabled="loading || checking">
-          <span v-if="loading" class="login-loading"><span class="spinner"></span> 验证中...</span>
+          <span v-if="loading" class="login-loading"><span class="spinner"></span> 验证中…</span>
           <span v-else>登 录</span>
         </button>
       </form>
@@ -120,15 +120,4 @@ onMounted(async () => {
   background: var(--warning-glow);
   color: var(--warning);
 }
-.login-retry {
-  flex-shrink: 0;
-  background: none;
-  border: 1px solid currentColor;
-  border-radius: var(--radius-md);
-  padding: 4px 12px;
-  color: inherit;
-  cursor: pointer;
-  font-size: 13px;
-}
-.login-retry:disabled { opacity: 0.45; cursor: not-allowed; }
 </style>

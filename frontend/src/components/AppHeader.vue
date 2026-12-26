@@ -31,7 +31,7 @@
           {{ cancelLabel }}
         </button>
       </template>
-      <button v-if="showRefresh" type="button" class="header-btn refresh-btn" :disabled="loading"
+      <button v-if="showRefresh" type="button" class="header-btn refresh-btn" :disabled="loading" :aria-busy="loading"
         :aria-label="loading ? '刷新中' : '刷新'" title="刷新" @click="emit('refresh')">
         <AppIcon name="refresh" :class="{ rotating: loading }" :size="18" />
         <span class="action-text">{{ loading ? '刷新中' : '刷新' }}</span>
