@@ -106,3 +106,31 @@ test('a pagination promise resolved after typing cannot populate the current sel
   assert.equal(ctx.page.value, 1)
   assert.equal(ctx.loading.value, true)
 })
+
+test('sender options and cached selections omit IP without merging device identities', async () => {
+  const card = { deviceId: 7, slot: 1, number: '13800000000', operator: '移动',
+    ip: '192.168.1.101', instance_id: 'a' }
+  const ctx = {
+    _seq: 0, props: { value: '7|1|13800000000|a' }, computed: fn => { ctx.selectedLabel = fn },
+    options: ref([]), loading: ref(false), loaded: ref(false), error: ref(''),
+    page: ref(1), pages: ref(1), total: ref(0), hiddenUnavailable: ref(0),
+    keyword: ref(''), PAGE_SIZE: 20, isNumberAvailable: () => true,
+    senderLabelCache: new Map(), registerSessionReset() {},
+    async fetchNumbersPage() {
+      return { items: [card, { ...card, deviceId: 8, instance_id: 'b' }], page: 1, pages: 1, total: 2 }
+    }
+  }
+  const cache = readFileSync(new URL('../src/utils/senderLabelCache.js', import.meta.url), 'utf8')
+  runInNewContext(cache.slice(cache.indexOf('export function rememberSenderLabel')).replaceAll('export ', ''), ctx)
+  load('../src/components/SenderSelect.vue', 'function optionOf(', 'function resetChoices()', ctx)
+  await ctx.fetchPage(1, false)
+  assert.equal(ctx.senderLabelCache.size, 2)
+  assert.equal(ctx.senderLabelOf('8|1|13800000000|b'), '13800000000 (移动 · SIM1)')
+  assert.equal(ctx.selectedLabel(), '13800000000 (移动 · SIM1)')
+  ctx.options.value = []
+  assert.equal(ctx.selectedLabel(), '13800000000 (移动 · SIM1)')
+  assert.equal(ctx.optionOf({ ...card, slot: 2, operator: '', ip: '', deviceName: 'NAS' }).label,
+    '13800000000 (未知 · SIM2)')
+  ctx.resetSenderLabelCache()
+  assert.equal(ctx.selectedLabel(), '设备 #7 · SIM1')
+})
