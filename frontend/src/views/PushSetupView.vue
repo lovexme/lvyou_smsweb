@@ -24,9 +24,6 @@
     <section class="panel" aria-labelledby="push-status-title">
       <div class="panel-head">
         <h3 id="push-status-title">1. 接收端状态</h3>
-        <button type="button" class="toolbar-btn" :disabled="loading" @click="loadStatus">
-          <AppIcon name="refresh" :size="16" />{{ loading ? '刷新中…' : '刷新' }}
-        </button>
       </div>
 
       <div v-if="loading && !status" class="loading-state" role="status">
@@ -193,13 +190,9 @@
       <h3 id="push-switch-title">4. 设备侧消息开关（手动）</h3>
       <ul class="warn-list">
         <li>501 短信推送出厂默认启用；998 心跳、100 等需在设备侧另开开关，开关下发接口<strong>尚未真机验证</strong>。</li>
-        <li><strong>禁止自动改设备配置</strong>：本版不提供一键下发，下面的按钮禁用仅作说明。将来若提供下发，必须逐台强确认（确认集=执行集）并回读核对。</li>
+        <li><strong>禁止自动改设备配置</strong>：本页仅生成接入指引，请在设备端手动配置。</li>
         <li>手动步骤：记录原转发配置 → 按第 2 步二选一 → 在设备侧填第 3 步地址与密钥（二选一），上报方法优先 POST、设备只支持 GET 时用 GET（真机待核）→ 按需开消息开关 → 发一条测试短信 → 回本页看「最近接收」与收件箱是否出现；未出现先核对方法（POST/GET）与密钥形态，再排查开关。</li>
       </ul>
-      <button type="button" class="btn-confirm" disabled title="本版不提供：开关下发未真机验证，禁止自动改设备配置">
-        一键下发到设备（本版未提供）
-      </button>
-      <p class="hint">按钮禁用原因：下发未真机验证且属写设备操作；在验证与强确认流程就绪前，只生成指引/预览。</p>
     </section>
 
     <!-- ⑤ 心跳/保留/安全 -->

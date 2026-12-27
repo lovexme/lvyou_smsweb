@@ -14,9 +14,10 @@ import TaskPanel from '../components/TaskPanel.vue'
 const { isDark, toggleTheme } = useTheme()
 const auth = useAuthStore()
 const route = useRoute(), router = useRouter()
-const tabs = { overview: '运行概览', alerts: '设备告警', tasks: '批量任务', backups: '配置备份', database:'数据库备份', timeline:'设备时间线' }
-const tabIcons = { overview: 'chart', alerts: 'bell', tasks: 'tasks', backups: 'archive', database: 'database', timeline: 'clock' }
-const tab = computed(() => Object.hasOwn(tabs, route.query.tab) ? route.query.tab : 'overview')
+const tabs = { overview: '运行概览', alerts: '设备告警', tasks: '批量任务', backups: '备份与恢复', timeline:'设备时间线' }
+const tabIcons = { overview: 'chart', alerts: 'bell', tasks: 'tasks', backups: 'archive', timeline: 'clock' }
+const tab = computed(() => route.query.tab === 'database' || Object.hasOwn(tabs, route.query.tab) ? route.query.tab : 'overview')
+const navTab = computed(() => tab.value === 'database' ? 'backups' : tab.value)
 // 任务、配置备份和数据库备份各有独立请求、忙状态及刷新按钮。
 // 不用概览的刷新按钮冒充独立面板刷新。
 const hasOverviewRefresh = computed(() => !['tasks', 'backups', 'database'].includes(tab.value))
@@ -59,8 +60,8 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
     <nav class="ops-tabs" aria-label="运维子导航">
       <router-link v-for="(name,key) in tabs" :key="key" :to="{path:'/operations',query:{tab:key}}"
         custom v-slot="{ href, navigate }">
-        <a :href="href" class="ops-tab" :class="{active:key===tab}"
-          :aria-current="key===tab ? 'page' : undefined"
+        <a :href="href" class="ops-tab" :class="{active:key===navTab}"
+          :aria-current="key===navTab ? 'page' : undefined"
           :aria-label="key==='alerts' && report?.warnings.length ? `${name}，${report.warnings.length} 台设备告警` : undefined"
           @click="navigate">
           <AppIcon :name="tabIcons[key]" :size="18" />
@@ -71,6 +72,10 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
           </span>
         </a>
       </router-link>
+    </nav>
+    <nav v-if="navTab==='backups'" aria-label="备份类型" class="tab-bar">
+      <router-link v-for="(label,key) in { backups: '设备配置', database: '系统数据库' }" :key="key"
+        class="tab-btn" :class="{ active: tab===key }" :to="{path:'/operations',query:{tab:key}}">{{ label }}</router-link>
     </nav>
     <div v-if="notice" class="ops-row" role="status">
       <span>{{ notice }}</span><button class="toolbar-btn" @click="notice=''">关闭</button>
@@ -158,7 +163,7 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
 <style scoped>
 .trend{display:flex;gap:4px}.trend .ops-track{flex:1;max-width:44px;height:96px;margin:10px 0}
 
-.ops-tabs { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:8px; margin-bottom:18px; }
+.ops-tabs { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; margin-bottom:18px; }
 .ops-tab {
   min-width:0; min-height:44px; padding:8px; display:flex; align-items:center; justify-content:center; gap:6px;
   border:1px solid var(--border-light); border-radius:var(--radius-md); background:var(--bg-card);

@@ -1086,3 +1086,31 @@ async fn wifi_preview_preserves_current_ssid_whitespace() {
     assert_eq!(status,StatusCode::OK,"{raw}");
     assert_eq!(v["results"][0]["current_wifi"]," Office ","{raw}");
 }
+
+#[tokio::test]
+async fn sim_batch_keeps_live_slot_and_requires_explicit_intent() {
+    use serde_json::json;
+    let fx = fixture().await;
+    let id = fx.device_id;
+    let path = "/api/devices/batch/sim";
+    let (status, _, raw) = fx.post(&format!("/api/devices/{id}/sim"),
+        json!({"sim1":"13800138001","sim2":"13800138002"})).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    for second in [json!(null), json!(""), json!({"action":"keep"}), json!({"action":"set","number":""})] {
+        let (status, _, raw) = fx.post(path, json!({"device_ids":[id],"confirm":true,
+            "sim1":{"action":"keep"},"sim2":second})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    }
+    let (_, data, raw) = fx.post(path, json!({"device_ids":[id],"confirm":true,
+        "sim1":{"action":"set","number":"13500135001"},"sim2":{"action":"keep"}})).await;
+    assert_eq!(data["results"][0]["verified"], true, "{raw}");
+    let d = fx.state.db.get_device(id).unwrap().unwrap();
+    assert_eq!(d.sim1number, "13500135001");
+    assert_eq!(d.sim2number, "13800138002");
+    let (_, data, raw) = fx.post(path, json!({"device_ids":[id],"confirm":true,
+        "sim1":{"action":"keep"},"sim2":{"action":"clear"}})).await;
+    assert_eq!(data["results"][0]["verified"], true, "{raw}");
+    let d = fx.state.db.get_device(id).unwrap().unwrap();
+    assert_eq!(d.sim1number, "13500135001");
+    assert!(d.sim2number.is_empty());
+}

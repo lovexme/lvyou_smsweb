@@ -91,6 +91,8 @@
           <p class="detail-hint">重启命令下发不等于设备已恢复，恢复以 Ping 成功、状态回绿为准。</p>
         </section>
 
+        <details class="advanced-diagnostics">
+          <summary>高级诊断 · 设备状态、卡信息与 HTTP 日志</summary>
         <!-- Top5：stat（手动拉取，禁列表轮询） -->
         <section class="detail-section">
           <div class="detail-section-head">
@@ -172,6 +174,7 @@
           <pre v-else-if="logEntry !== null" class="log-entry">{{ formatValue(logEntry) }}</pre>
           <p v-else class="detail-hint">未拉取条目。日志内容由后端脱敏后展示。</p>
         </section>
+        </details>
       </div>
       <div class="modal-footer">
         <button class="btn-cancel" @click="emit('close')">关闭</button>

@@ -27,7 +27,6 @@
       >
         通话记录
       </button>
-      <button class="tab-btn" @click="$router.push('/dashboard')">设备列表</button>
     </div>
 
     <div class="toolbar">

@@ -2424,13 +2424,35 @@ fn parse_sim_fields(body: &Value) -> ApiResult<(String, String)> {
     Ok((parse_one("sim1")?, parse_one("sim2")?))
 }
 
+// Legacy string pairs replace both slots. New clients must explicitly describe both
+// actions. Object values also fail closed against an older server.
+fn sim_changes(body: &Value) -> ApiResult<(Option<String>, Option<String>)> {
+    if !body["sim1"].is_object() && !body["sim2"].is_object() {
+        let (a, b) = parse_sim_fields(body)?;
+        return Ok((Some(a), Some(b)));
+    }
+    let parse = |slot: &Value| -> ApiResult<Option<String>> {
+        match slot["action"].as_str() {
+            Some("keep") if slot.get("number").is_none() => Ok(None),
+            Some("clear") if slot.get("number").is_none() => Ok(Some(String::new())),
+            Some("set") => validate_phone(slot["number"].as_str().unwrap_or("")).map(Some),
+            _ => Err(ApiError::bad_request("请明确选择每个卡槽的操作")),
+        }
+    };
+    let pair = (parse(&body["sim1"])?, parse(&body["sim2"])?);
+    if pair == (None, None) {
+        return Err(ApiError::bad_request("未选择要修改的卡槽"));
+    }
+    Ok(pair)
+}
+
 /// SIM 单台：updatePhnum 写 + getHtmlData_index 回读一致才算成功，
 /// 成功才回写 DB；回读失败/不一致明确失败且不回写（DB 与设备一致）。
 async fn sim_apply(
     state: &AppState,
     dev: &DeviceRecord,
-    sim1: &str,
-    sim2: &str,
+    sim1: Option<&str>,
+    sim2: Option<&str>,
 ) -> Result<(), CtrlError> {
     let _guard = crate::db::device_write_lock(dev.id).lock_owned().await;
     if !same_target(state, dev) {
@@ -2440,10 +2462,30 @@ async fn sim_apply(
         });
     }
     crate::devices::verify_physical_target(state, dev).await.map_err(|e|CtrlError::Blocked(e.detail))?;
+    // Device firmware writes the pair together. Read under the device lock so
+    // a retained slot never comes from the list cache or another target.
+    let current = if sim1.is_none() || sim2.is_none() {
+        get_html_data_index(state, dev, &["SIM1_PHNUM", "SIM2_PHNUM"]).await?
+    } else {
+        Value::Null
+    };
+    let resolve = |value: Option<&str>, field: &str| -> Result<String, CtrlError> {
+        if let Some(number) = value {
+            return Ok(number.to_owned());
+        }
+        data_string_opt(&current, field)
+            .filter(|n| n.is_empty() || validate_phone(n).is_ok())
+            .ok_or_else(|| CtrlError::Blocked(format!("无法读取要保留的 {field}，未修改号码")))
+    };
+    let sim1 = resolve(sim1, "SIM1_PHNUM")?;
+    let sim2 = resolve(sim2, "SIM2_PHNUM")?;
+    if !same_target(state, dev) {
+        return Err(CtrlError::Blocked("设备身份已变化，未修改号码".into()));
+    }
     let form = format!(
         "sim1Phnum={}&sim2Phnum={}",
-        pct_encode(sim1),
-        pct_encode(sim2)
+        pct_encode(&sim1),
+        pct_encode(&sim2)
     )
     .into_bytes();
     let (status, text) = digest_req(
@@ -2514,7 +2556,7 @@ async fn sim_one(
     // 原版单台 SIM 404 文案 Device not found，保持对等
     let dev = get_device_or_404(&state, id, "Device not found")?;
     verify_instance(&dev, &body)?;
-    match sim_apply(&state, &dev, &sim1, &sim2).await {
+    match sim_apply(&state, &dev, Some(&sim1), Some(&sim2)).await {
         Ok(()) => {
             audit(
                 &state,
@@ -2570,7 +2612,7 @@ async fn sim_batch(
         );
         return Err(e);
     }
-    let (sim1, sim2) = parse_sim_fields(&body)?;
+    let (sim1, sim2) = sim_changes(&body)?;
     let slots = resolve_slots(&state, &ids)?;
     verify_batch_instances(&slots, &body)?;
     for slot in &slots {
@@ -2593,7 +2635,12 @@ async fn sim_batch(
             let sim2 = sim2.clone();
             let ip = ip.clone();
             async move {
-                match sim_apply(&state, &dev, &sim1, &sim2).await {
+                let audit_number = |n: &Option<String>| match n.as_deref() {
+                    None => "keep".to_owned(),
+                    Some("") => "clear".to_owned(),
+                    Some(number) => mask_phone(number),
+                };
+                match sim_apply(&state, &dev, sim1.as_deref(), sim2.as_deref()).await {
                     Ok(()) => {
                         audit(
                             &state,
@@ -2602,8 +2649,8 @@ async fn sim_batch(
                             &ip,
                             &format!(
                                 "sim1={} sim2={} ok verified",
-                                mask_phone(&sim1),
-                                mask_phone(&sim2)
+                                audit_number(&sim1),
+                                audit_number(&sim2)
                             ),
                         );
                         json!({"id": dev.id, "ip": dev.ip, "ok": true, "verified": true, "status": "verified"})
@@ -2617,8 +2664,8 @@ async fn sim_batch(
                             &ip,
                             &format!(
                                 "sim1={} sim2={} failed: {detail}",
-                                mask_phone(&sim1),
-                                mask_phone(&sim2)
+                                audit_number(&sim1),
+                                audit_number(&sim2)
                             ),
                         );
                         let status = match &e {

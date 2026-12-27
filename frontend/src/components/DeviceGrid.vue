@@ -22,6 +22,7 @@ const { scanning } = storeToRefs(useScanStore())
 const { startScanAdd, pingOne, restartOne, slotRestartOne, restartBusy } = useDeviceActions()
 const { showDetail } = useDetail()
 
+const expanded = ref(null)
 const dragDevice = ref(null)
 const dragOverId = ref(null)
 
@@ -159,16 +160,16 @@ function handleDrop(e, targetDevice) {
         <button class="card-btn" @click="emit('set-group', d)" title="分组" aria-label="分组">
           <AppIcon name="group" />
         </button>
-        <button class="card-btn danger" @click="emit('delete', d)" title="删除" aria-label="删除">
-          <AppIcon name="delete" />
-        </button>
+        <button type="button" class="card-btn" :aria-expanded="expanded === d.id"
+          :aria-label="'更多操作 ' + displayName(d)" @click="expanded = expanded === d.id ? null : d.id">更多</button>
       </div>
 
-      <div class="card-ops">
+      <div v-if="expanded === d.id" class="card-ops">
         <button class="card-op-btn" @click="pingOne(d)" title="探活（成功刷新在线状态）">探活</button>
         <button class="card-op-btn danger" :disabled="restartBusy" @click="restartOne(d)" title="重启整机（需确认）">重启</button>
         <button type="button" class="card-op-btn danger" :disabled="restartBusy" @click="slotRestartOne(d, 1)" title="重启 SIM1 卡槽（需确认）">卡1重启</button>
         <button type="button" class="card-op-btn danger" :disabled="restartBusy" @click="slotRestartOne(d, 2)" title="重启 SIM2 卡槽（需确认）">卡2重启</button>
+        <button class="card-op-btn danger" @click="emit('delete', d)">删除</button>
       </div>
 
       <div class="drag-hint" v-if="dragOverId === d.id">
@@ -191,11 +192,11 @@ function handleDrop(e, targetDevice) {
   box-shadow: 0 0 0 2px var(--primary-glow);
 }
 .card-ops {
-  display: flex;
+  display: flex; flex-wrap: wrap;
   border-top: 1px solid var(--border);
 }
 .card-op-btn {
-  flex: 1;
+  flex: 1 0 58px; min-height: 38px;
   background: none;
   border: none;
   border-right: 1px solid var(--border);

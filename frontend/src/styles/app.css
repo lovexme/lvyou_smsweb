@@ -1037,3 +1037,7 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
+
+.list-summary, .advanced-diagnostics summary { font-size:14px; color:var(--text-secondary); margin:12px 0; }
+.advanced-diagnostics summary { cursor:pointer; padding:10px 0; }
+a.tab-btn, a.toolbar-btn { text-decoration:none; }

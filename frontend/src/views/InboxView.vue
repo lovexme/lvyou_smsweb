@@ -61,7 +61,6 @@
         >
           {{ keyword.trim() ? '匹配项已读' : '全部已读' }}{{ canMarkScope ? ' (' + readScope.unread + ')' : '' }}
         </button>
-        <button class="toolbar-btn" :disabled="loading" @click="reload(page)"><AppIcon name="refresh" :size="16" />{{ loading ? '刷新中…' : '刷新' }}</button>
       </div>
     </div>
 

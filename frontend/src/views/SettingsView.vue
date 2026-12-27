@@ -84,6 +84,10 @@
         </p>
       </div>
 
+      <section class="settings-card">
+        <div class="card-head"><h3>推送接入</h3><router-link class="toolbar-btn" to="/push-setup">接入向导</router-link></div>
+        <p class="setting-desc">查看设备上报状态、生成接收地址。</p>
+      </section>
       <section class="settings-card" aria-labelledby="probe-card-title">
         <h3 id="probe-card-title">在线探活</h3>
         <ProbePolicyCard />

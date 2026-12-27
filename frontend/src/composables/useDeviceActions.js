@@ -28,8 +28,8 @@ const restartResults = ref([])
 const restartTitle = ref('')
 
 const showSimModal = ref(false)
-const sim1Input = ref('')
-const sim2Input = ref('')
+const freshSlots = () => [1, 2].map(() => ({ action: 'keep', number: '' }))
+const simSlots = ref(freshSlots())
 const simResults = ref([])
 const simBusy = ref(false)
 const _simIds = ref([])
@@ -53,8 +53,7 @@ export function resetDeviceActionsSession() {
   restartResults.value = []
   restartTitle.value = ''
   showSimModal.value = false
-  sim1Input.value = ''
-  sim2Input.value = ''
+  simSlots.value = freshSlots()
   simResults.value = []
   simBusy.value = false
   _simIds.value = []; simInstances = null
@@ -429,8 +428,7 @@ export function useDeviceActions() {
       return
     }
     simInstances = Object.fromEntries(ids.map(id => [id, devicesStore.selectedInstances[id]]))
-    sim1Input.value = ''
-    sim2Input.value = ''
+    simSlots.value = freshSlots()
     _simIds.value = ids
     simResults.value = []
     showSimModal.value = true
@@ -439,8 +437,7 @@ export function useDeviceActions() {
   function closeSimModal() {
     if (simBusy.value) return
     showSimModal.value = false
-    sim1Input.value = ''
-    sim2Input.value = ''
+    simSlots.value = freshSlots()
     simResults.value = []
     _simIds.value = []; simInstances = null
   }
@@ -453,20 +450,24 @@ export function useDeviceActions() {
       setNotice('请先勾选设备', 'err')
       return
     }
-    const sim1 = sim1Input.value.trim()
-    const sim2 = sim2Input.value.trim()
-    for (const [label, value] of [['SIM1', sim1], ['SIM2', sim2]]) {
-      if (value && !PHONE_RE.test(value)) {
-        setNotice(`${label} 号码格式不正确（5-15 位数字，可带 + 前缀）`, 'err')
+    const changes = simSlots.value.map(({ action, number }) =>
+      action === 'set' ? { action, number: number.trim() } : { action })
+    if (changes.every(slot => slot.action === 'keep')) return
+    for (const [index, slot] of changes.entries()) {
+      if (slot.action === 'set' && !PHONE_RE.test(slot.number)) {
+        setNotice(`SIM${index + 1} 号码格式不正确（5-15 位数字，可带 + 前缀）`, 'err')
         return
       }
     }
-    if (!sim1 && !sim2) {
+    const [sim1, sim2] = changes
+    const clearing = changes.some(s => s.action === 'clear')
+    if (clearing || ids.length > 1) {
+      const actions = changes.map((s, i) => `SIM${i+1} ${s.action === 'keep' ? '保持不变' : s.action === 'clear' ? '清空' : '改为 ' + s.number}`)
       const ok = await dialogStore.confirm({
-        title: '清空 SIM 号码',
-        message: `SIM1/SIM2 均为空，将清空所选 ${ids.length} 台设备的卡号记录。确认继续？`,
-        confirmText: '清空',
-        danger: true
+        title: '核对 SIM 号码',
+        message: `将对所选 ${ids.length} 台设备执行：${actions.join('，')}。`,
+        confirmText: '确认修改',
+        danger: clearing
       })
       if (!ok || expected !== simInstances || simBusy.value) return
     }
@@ -614,8 +615,7 @@ export function useDeviceActions() {
     pingOne,
     showSimModal,
     simTargetCount: computed(() => _simIds.value.length),
-    sim1Input,
-    sim2Input,
+    simSlots,
     simResults,
     simBusy,
     openSimModal,

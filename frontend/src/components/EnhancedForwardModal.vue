@@ -6,8 +6,12 @@
         <button type="button" class="modal-close" aria-label="关闭" :disabled="busy" @click="close">×</button>
       </div>
       <div class="modal-body">
+        <div class="tab-bar" role="group" aria-label="转发模式">
+          <button class="tab-btn" :disabled="busy" @click="emit('basic')">基础转发</button>
+          <button class="tab-btn active" aria-pressed="true">增强转发</button>
+        </div>
         <p class="modal-hint">
-          增强转发按方式（Bark/SMTP/Webhook 等）下发完整转发配置，与普通「转发」
+          切回基础转发会清除本次增强配置草稿。增强转发按方式（Bark/SMTP/Webhook 等）下发完整转发配置，与普通「转发」
           （仅基础 forwardUrl/notifyUrl）互斥：下发后设备以所选方式为准。
           先预览确认设备集，再执行；表单变更后预览失效。密钥字段不回显、不保存。
         </p>
@@ -121,7 +125,7 @@ const props = defineProps({
   deviceIds: { type: Array, default: () => [] },
   expectedInstances: { type: Object, default: () => ({}) }
 })
-const emit = defineEmits(['close', 'done'])
+const emit = defineEmits(['close', 'done', 'basic'])
 
 const method = ref('99')
 const form = reactive({})

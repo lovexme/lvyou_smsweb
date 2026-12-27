@@ -24,15 +24,7 @@
       </div>
     </div>
 
-    <div class="tab-bar">
-      <button type="button" class="tab-btn" @click="$router.push('/dashboard')">
-        设备列表 ({{ devicesStore.devicesTotal }})
-      </button>
-      <button type="button" class="tab-btn active" aria-current="page">
-        号码列表 ({{ devicesStore.numbersTotal }})
-      </button>
-    </div>
-
+    <p class="list-summary">号码 {{ devicesStore.numbersTotal }} 个 · 设备 {{ devicesStore.devicesTotal }} 台</p>
     <p v-if="devicesStore.numbersStale" class="numbers-stale" role="status">
       {{ devicesStore.numbersUpdatedAt
         ? '暂时无法获取号码状态，显示上次结果（' + new Date(devicesStore.numbersUpdatedAt).toLocaleTimeString() + '）。'

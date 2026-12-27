@@ -58,7 +58,7 @@
           <option v-for="g in uniqueGroups.filter(x => x !== 'all')" :key="g" :value="g">{{ g }}</option>
         </select>
       </div>
-      <div class="toolbar-right">
+      <div v-if="selectedCount" class="toolbar-right" role="group" aria-label="批量操作">
         <button class="toolbar-btn" @click="openWifiModal" :disabled="selectedCount === 0 || wifiBusy">WiFi</button>
         <button class="toolbar-btn" @click="openOtaModal" :disabled="selectedCount === 0 || otaChecking || otaUpgrading">OTA</button>
         <button class="toolbar-btn" @click="openConfigModal" :disabled="selectedCount === 0 || configBusy">配置</button>
@@ -115,18 +115,9 @@
       </ul>
     </details>
 
-    <div class="tab-bar">
-      <button :class="['tab-btn', { active: activeTab === 'devices' }]" @click="activeTab = 'devices'">
-        设备列表 ({{ devicesStore.devicesTotal }})
-      </button>
-      <button :class="['tab-btn', { active: activeTab === 'numbers' }]" @click="$router.push('/numbers')">
-        号码列表 ({{ devicesStore.numbersTotal }})
-      </button>
-    </div>
-
-    <p v-if="activeTab === 'devices' && !filteredDevices.length && devicesStore.loading" class="empty-state compact" role="status">加载中…</p>
+    <p v-if="!filteredDevices.length && devicesStore.loading" class="empty-state compact" role="status">加载中…</p>
     <DeviceGrid
-      v-else-if="activeTab === 'devices' && (filteredDevices.length || !devicesStore.devicesStale)"
+      v-else-if="(filteredDevices.length || !devicesStore.devicesStale)"
       :devices="filteredDevices"
       :selected-ids="selectedIds"
       :empty-text="searchText || groupFilter !== 'all' ? '无符合筛选的设备' : '暂无设备，请先扫描'"
@@ -140,7 +131,6 @@
 
     <Pagination
       :loading="devicesStore.loading"
-      v-if="activeTab === 'devices'"
       :page="devicesStore.devicesPage"
       :pages="devicesStore.devicesPages"
       :page-size="devicesStore.devicesPageSize"
@@ -220,12 +210,18 @@
           <button type="button" aria-label="关闭" class="modal-close" :disabled="simBusy" @click="closeSimModal">×</button>
         </div>
         <div class="modal-body">
-          <input v-model="sim1Input" aria-label="SIM1 号码（留空清空）" class="form-input" placeholder="SIM1 号码（留空清空）" inputmode="tel" />
-          <input v-model="sim2Input" aria-label="SIM2 号码（留空清空）" class="form-input" placeholder="SIM2 号码（留空清空）" inputmode="tel" />
-          <p class="modal-hint">
-            将把所选 {{ simTargetCount }} 台设备的卡号统一写为以上号码，写后回读验证，
-            回读一致才回写数据库。逐台结果如下，失败台保留明细。
-          </p>
+          <div v-for="(slot, index) in simSlots" :key="index" class="sim-edit">
+            <label>SIM{{ index + 1 }}
+              <select v-model="slot.action" class="filter-select" :disabled="simBusy" @change="slot.number = ''">
+                <option value="keep">保持不变</option>
+                <option value="set">修改号码</option>
+                <option value="clear">清空号码</option>
+              </select>
+            </label>
+            <input v-if="slot.action === 'set'" v-model="slot.number" :aria-label="'SIM' + (index + 1) + ' 号码'"
+              class="form-input" :disabled="simBusy" placeholder="5–15 位数字，可带 +" inputmode="tel" />
+          </div>
+          <p class="modal-hint">更改将应用到所选的 {{ simTargetCount }} 台设备。保持不变的卡槽以每台设备的实时读数为准，写入后逐台核对。</p>
           <div v-if="simResults.length" class="preview-list">
             <div v-for="r in simResults" :key="r.id" class="preview-item">
               <span class="preview-ip">{{ r.ip || ('#' + r.id) }}</span>
@@ -236,7 +232,7 @@
         </div>
         <div class="modal-footer">
           <button class="btn-cancel" :disabled="simBusy" @click="closeSimModal">取消</button>
-          <button class="btn-confirm" :disabled="simBusy" @click="applySimBatch">
+          <button class="btn-confirm" :disabled="simBusy || simSlots.every(s => s.action === 'keep')" @click="applySimBatch">
             {{ simBusy ? '配置中...' : `确认配置 ${simTargetCount} 台` }}
           </button>
         </div>
@@ -244,27 +240,20 @@
     </div>
 
     <!-- 批量转发配置（基础转发） -->
-    <div v-if="showForwardModal" class="modal-overlay" @click.self="closeForwardModal">
+    <div v-if="showForwardModal && !showEnhancedForward" class="modal-overlay" @click.self="closeForwardModal">
       <div v-modal-focus role="dialog" aria-modal="true" aria-label="批量转发配置" class="modal">
         <div class="modal-header">
           <h3>批量转发配置（{{ forwardTargetCount }} 台）</h3>
           <button type="button" aria-label="关闭" class="modal-close" :disabled="forwardBusy" @click="closeForwardModal">×</button>
         </div>
         <div class="modal-body">
+          <div class="tab-bar" role="group" aria-label="转发模式">
+            <button class="tab-btn active" aria-pressed="true">基础转发</button>
+            <button class="tab-btn" :disabled="forwardBusy" @click="openEnhancedForward">增强转发</button>
+          </div>
+          <p class="modal-hint">基础地址与增强方式（Bark、SMTP、Webhook 等）互斥。切换前请记录原配置，以免影响面板接收。</p>
           <input v-model="forwardUrlInput" aria-label="转发地址" class="form-input" placeholder="转发地址 forwardUrl（http/https）" />
           <input v-model="notifyUrlInput" aria-label="通知地址" class="form-input" placeholder="通知地址 notifyUrl（http/https）" />
-          <p class="modal-hint">
-            将把所选 {{ forwardTargetCount }} 台设备的基础转发地址统一写为以上值。
-            逐台结果如下，失败台保留明细。需要 Bark/SMTP/Webhook 等完整方式时，
-            改用增强转发（与基础转发互斥，下发后以所选方式为准）。
-          </p>
-          <button
-            class="toolbar-btn"
-            :disabled="forwardBusy"
-            @click="openEnhancedForward"
-          >
-            增强转发（Bark/SMTP/Webhook 等）→
-          </button>
           <div v-if="forwardResults.length" class="preview-list">
             <div v-for="r in forwardResults" :key="r.id" class="preview-item">
               <span class="preview-ip">{{ r.ip || ('#' + r.id) }}</span>
@@ -294,7 +283,8 @@
       v-if="showEnhancedForward"
       :device-ids="enhancedSelection.ids"
       :expected-instances="enhancedSelection.instances"
-      @close="showEnhancedForward = false"
+      @basic="showEnhancedForward = false"
+      @close="showEnhancedForward = false; closeForwardModal()"
     />
 
     <!-- Confirm/Prompt 已上移 App 根挂载（F2），此处勿重复挂载 -->
@@ -380,8 +370,7 @@ const {
   batchSlotRestartSelected,
   showSimModal,
   simTargetCount,
-  sim1Input,
-  sim2Input,
+  simSlots,
   simResults,
   simBusy,
   openSimModal,
@@ -451,7 +440,6 @@ const {
 const { showConfigModal, configBusy, openConfigModal } = useConfigBatch()
 const { showDetailModal, deviceDetail, showDetail, closeDetailModal, saveSimSingle, updateDetailSim } = useDetail()
 
-const activeTab = ref('devices')
 const batchSlot = ref(1)
 // 增强转发入口：从普通转发弹窗切换（同一批已选设备），
 // 普通转发=基础 forwardUrl/notifyUrl，增强=全 method 分支+预览绑定。
@@ -459,12 +447,11 @@ const showEnhancedForward = ref(false)
 const enhancedSelection = ref({ ids: [], instances: {} })
 function openEnhancedForward() {
   enhancedSelection.value = forwardSelectionSnapshot()
-  closeForwardModal()
   showEnhancedForward.value = true
 }
 
 // P1-14：会话失效/登出关增强转发弹窗（卸载即清其表单密钥）并
-// 复位页签/卡槽选择；其余模块级状态由各 composable 自行清理。
+// 复位卡槽选择；其余模块级状态由各 composable 自行清理。
 const probeTotal = ref(0)
 const probeDone = ref(0)
 let probeGeneration = 0
@@ -508,7 +495,6 @@ const _unregisterSessionReset = registerSessionReset(() => {
   probeTotal.value = 0
   showEnhancedForward.value = false
   enhancedSelection.value = { ids: [], instances: {} }
-  activeTab.value = 'devices'
   batchSlot.value = 1
 })
 // 仅当前可见、已登录的设备页刷新列表快照，不触发后台设备探活。
@@ -621,6 +607,9 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.sim-edit { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px }
+.sim-edit label { display:flex; align-items:center; gap:8px }
+.sim-edit .form-input { flex:1 1 150px; min-width:0 }
 .device-status-stale { margin: 0 0 12px; font-size: .9rem; }
 .slot-restart-group {
   display: inline-flex;
@@ -640,6 +629,9 @@ onMounted(async () => {
 </style>
 
 <style scoped>
+.sim-edit { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px }
+.sim-edit label { display:flex; align-items:center; gap:8px }
+.sim-edit .form-input { flex:1 1 150px; min-width:0 }
 .selection-details { margin: 0 0 12px; color: var(--text-muted); font-size: 13px; overflow-wrap: anywhere; }
 .selection-details summary { cursor: pointer; padding: 6px 0; }
 .selection-details span { color: var(--warning, #b45309); font-weight: 600; }
