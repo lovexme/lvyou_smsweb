@@ -140,12 +140,3 @@ export function durationLabel(call) {
   const s = secs % 60
   return m > 0 ? `${m}分${s}秒` : `${s}秒`
 }
-
-export function formatTs(ts) {
-  const n = Number(ts) || 0
-  if (!n) return '-'
-  const d = new Date(n * 1000)
-  const pad = (v) => String(v).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
-    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-}

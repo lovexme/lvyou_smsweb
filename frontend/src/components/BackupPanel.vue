@@ -38,7 +38,7 @@
             <p>仅展示主配置字段名，字段值与模板正文均已隐藏。</p>
             <p v-for="(title,key) in changes" :key="key">{{ title }} · {{ diff[key].join('、') || '无' }}</p>
             <p :class="{failure:diff.templates==='removed'}">消息模板 · {{ templates[diff.templates] }}</p>
-            <button class="btn-confirm" :disabled="!!busy" @click="run(r)">恢复版本 #{{ r.id }}</button>
+            <button class="btn-confirm" :disabled="!!busy || !confirmed" @click="run(r)">恢复版本 #{{ r.id }}</button>
           </template>
         </div>
       </li>
@@ -47,6 +47,7 @@
   </section>
 </template>
 <script setup>
+import { formatTs } from '../utils/localTime'
 import { onMounted, onUnmounted, ref } from 'vue'
 import { api, errText } from '../api/client'
 import { validateBackupAction } from '../utils/responseContracts'
@@ -99,7 +100,7 @@ const devices = ref([]), deviceId = ref(0), rows = ref([])
 const page = ref(1), pages = ref(0), q = ref(''), more = ref(false)
 const busy = ref(''), error = ref(''), notice = ref(''), confirmed = ref(false)
 const label = d => [d.alias || d.devId, d.ip].filter(Boolean).join(' · ')
-const time = r => new Date(r.ts * 1000).toLocaleString('zh-CN', { hour12: false })
+const time = r => formatTs(r.ts)
 const kind = r => ({manual:'手动备份', restore:'恢复前自动备份', write:'写入前自动备份'})[r.kind]
 // The device list snapshot is authoritative for this selection, including
 // when a background scan has replaced the row since this panel was opened.
@@ -108,7 +109,7 @@ const post = (action, args) => {
   if (!selected?.instance_id) return Promise.reject(new Error('缺少设备身份，请重新查找设备'))
   return api.post('/api/config/backups/' + action,
     { device_id: selected.id, expected_instance_id: selected.instance_id, ...args },
-    { timeout: 120000 }).then(resp => validateBackupAction(action, resp.data))
+    { timeout: 120000 }).then(resp => validateBackupAction(action, resp.data, args.before))
 }
 function invalidateSelection(e) {
   if (e?.response?.status !== 409) return
@@ -165,6 +166,7 @@ async function load(append) {
   try {
     const data = await post('list', append ? { before:rows.value.at(-1).id } : {})
     if (!active(seq)) return
+    if (!data.confirmed) diff.value = null
     rows.value = append ? [...rows.value, ...data.items] : data.items
     loadedInstance = identity
     confirmed.value = data.confirmed

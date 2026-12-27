@@ -779,6 +779,15 @@ async fn backup_restore_identity_confirmation_and_readback() {
     assert_eq!(fake.config(),SAMPLE_CONFIG);
     assert!(!raw.contains("wifi-secret"));
     let back=v["snapshot_id"].as_i64().unwrap();
+    for invalid in [json!(null), json!("bad"), json!(0), json!(-1)] {
+        let mut query = args.clone();
+        query["before"] = invalid;
+        assert_eq!(fx.post("/api/config/backups/list", query).await.0, StatusCode::BAD_REQUEST);
+    }
+    let mut query = args.clone();
+    query["before"] = json!(back);
+    let (_, older, _) = fx.post("/api/config/backups/list", query).await;
+    assert_eq!(older["items"][0]["id"], sid);
     let (_,list,text)=fx.post("/api/config/backups/list",args).await;
     assert_eq!(list["items"][0]["id"],back);
     assert_eq!(list["items"][0]["kind"],"restore");

@@ -170,6 +170,9 @@
 </template>
 
 <script setup>
+import { formatTs } from '../utils/localTime'
+import { validateAuditPage } from '../utils/responseContracts'
+import { fetchVisiblePage } from '../utils/inbox54'
 import AppIcon from '../components/AppIcon.vue'
 import { onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
@@ -242,6 +245,18 @@ async function handleChangePassword() {
   } catch (e) {
     // 保留输入可修正重试；当前口令错 401 不会被拦截器误踢
     if (generation !== currentSessionGeneration()) return
+    if (e.response?.status === 401) {
+      // Wrong password and expired cookie both return 401. Only a session
+      // check can distinguish them without relying on localized error text.
+      await authStore.verifyCurrentSession()
+      if (authStore.status === 'guest') {
+        setNotice('登录已失效，请重新登录', 'err')
+        await router.replace('/login')
+        return
+      }
+      if (generation !== currentSessionGeneration()) return
+      currentPasswordField.value?.focus()
+    }
     setNotice(errText(e, '修改密码失败'), 'err')
   } finally {
     if (generation === currentSessionGeneration()) changingPassword.value = false
@@ -297,12 +312,6 @@ const auditAction = ref('')
 const auditLoading = ref(false)
 const auditError = ref('')
 
-function formatTs(ts) {
-  const n = Number(ts)
-  if (!n) return '-'
-  return new Date(n * 1000).toLocaleString('zh-CN', { hour12: false })
-}
-
 let auditSeq = 0
 async function loadAudit(page) {
   if (auditLoading.value) return
@@ -313,12 +322,16 @@ async function loadAudit(page) {
     const params = { page, page_size: AUDIT_PAGE_SIZE }
     const action = auditAction.value.trim()
     if (action) params.action = action
-    const data = ensureOk(unwrap(await api.get('/api/audit', { params })), '审计查询失败')
-    if (seq !== auditSeq) return
-    auditItems.value = Array.isArray(data.items) ? data.items : []
-    auditTotal.value = data.total || 0
-    auditPage.value = data.page || page
-    auditPages.value = data.pages || 0
+    const current = () => seq === auditSeq
+    const result = await fetchVisiblePage(async query => {
+      const response = await api.get('/api/audit', { params: query })
+      return validateAuditPage(unwrap(response), query)
+    }, params, current)
+    if (!current() || !result) return
+    auditItems.value = result.data.items
+    auditTotal.value = result.data.total
+    auditPage.value = result.page
+    auditPages.value = result.data.pages
   } catch (e) {
     if (seq !== auditSeq) return
     // 失败保留上一页列表并展示 detail，不清空冒充无记录

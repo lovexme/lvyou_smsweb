@@ -3151,7 +3151,11 @@ fn confirmed_device(dev: &DeviceRecord) -> bool {
 async fn backup_list(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult<Response> {
     let body = parse_body(&body)?;
     let id = backup_id(&body, "device_id")?;
-    let before = body.get("before").and_then(Value::as_i64).unwrap_or(i64::MAX);
+    let before = match body.get("before") {
+        None => i64::MAX,
+        Some(value) => value.as_i64().filter(|id| *id > 0)
+            .ok_or_else(|| ApiError::bad_request("备份分页游标必须为正整数"))?,
+    };
     ensure_tables(&state)?;
     let lock = device_write_lock(id);
     let _guard = lock.lock().await;

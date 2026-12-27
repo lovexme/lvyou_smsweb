@@ -2,7 +2,7 @@
 // 后端：src/inbox_routes.rs。登录态/CSRF 由 client.js 拦截器统一处理。
 // 禁批量导出：本模块不提供任何导出函数，UI 亦无导出入口。
 import { api, ensureOk, errText, unwrap } from './client'
-import { validateInboxPage, validateSentPage, validateMarkRead, validateReadScope } from '../utils/responseContracts'
+import { validateRequestedPage, validateInboxPage, validateSentPage, validateMarkRead, validateReadScope } from '../utils/responseContracts'
 
 const T_NORMAL = { timeout: 30000 }
 
@@ -38,6 +38,7 @@ function cleanParams(params) {
 export async function listInbox(params = {}) {
   const resp = await api.get('/api/inbox', { ...T_NORMAL, params: cleanParams(params) })
   const data = validateInboxPage(unwrap(resp))
+  validateRequestedPage(data, { page: params.page ?? 1, page_size: params.page_size ?? 20 })
   if (params.read_scope) validateReadScope(data, params.q || '')
   return data
 }
@@ -60,5 +61,7 @@ export async function markMatchingRead(scope) {
 // -> {items,total,page,page_size,pages,unmatched_count,unmatched_events}
 export async function listSent(params = {}) {
   const resp = await api.get('/api/sms/sent', { ...T_NORMAL, params: cleanParams(params) })
-  return validateSentPage(unwrap(resp))
+  return validateRequestedPage(validateSentPage(unwrap(resp)), {
+    page: params.page ?? 1, page_size: params.page_size ?? 20
+  })
 }

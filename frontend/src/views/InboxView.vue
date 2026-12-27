@@ -154,6 +154,7 @@
 </template>
 
 <script setup>
+import { formatTs } from '../utils/localTime'
 import AppIcon from '../components/AppIcon.vue'
 // v1.2 B 路：收件箱 + 发送记录双页签。数据走自有 api/inbox.js。
 // 无导出入口（禁批量导出）。
@@ -219,13 +220,6 @@ const emptyText = computed(() => {
     ? '暂无收到的短信（需设备开启 501 推送并指向本服务）'
     : '暂无发送记录'
 })
-
-function formatTs(ts) {
-  if (!ts) return '-'
-  const d = new Date(ts * 1000)
-  const pad = (n) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-}
 
 let unreadRevision = 0
 let readQueue = Promise.resolve()

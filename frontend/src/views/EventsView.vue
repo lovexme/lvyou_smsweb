@@ -79,6 +79,7 @@
       </div>
     </div>
 
+    <p class="ev-hint">按本地时间筛选，包含结束分钟内的全部记录。</p>
     <p v-if="errorText" class="list-error" role="alert">
       {{ errorText }}
       <button type="button" class="toolbar-btn" :disabled="loading" @click="reload(retryPage)"><AppIcon name="refresh" :size="16" />重试</button>
@@ -140,6 +141,7 @@
 </template>
 
 <script setup>
+import { localMinute, formatTs } from '../utils/localTime'
 import AppIcon from '../components/AppIcon.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
@@ -160,7 +162,6 @@ import {
   callStateLabel,
   directionLabel,
   durationLabel,
-  formatTs
 } from '../api/events'
 
 const router = useRouter()
@@ -191,12 +192,6 @@ const typeOptions = computed(() =>
   Object.entries(EVENT_TYPE_LABELS).map(([value, label]) => ({ value, label }))
 )
 
-function toEpoch(local) {
-  if (!local) return ''
-  const ms = new Date(local).getTime()
-  return Math.floor(ms / 1000)
-}
-
 let loadSeq = 0
 const retryPage = ref(1)
 async function reload(targetPage = page.value) {
@@ -208,8 +203,8 @@ async function reload(targetPage = page.value) {
       page: targetPage,
       pageSize: pageSize.value,
       deviceId: deviceId.value.trim(),
-      from: toEpoch(fromLocal.value),
-      to: toEpoch(toLocal.value),
+      from: localMinute(fromLocal.value),
+      to: localMinute(toLocal.value, true),
       q: q.value
     }
     validateTimelineFilters(common)
@@ -329,6 +324,7 @@ onMounted(async () => {
 .ev-device {
   max-width: 170px;
 }
+.ev-hint { font-size: 13px; color: var(--text-muted); }
 .ev-time {
   display: inline-flex;
   align-items: center;

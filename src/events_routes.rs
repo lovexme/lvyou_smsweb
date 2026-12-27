@@ -698,10 +698,14 @@ fn validate_filters(q: &HashMap<String, String>) -> ApiResult<()> {
     Ok(())
 }
 
-fn paging(q: &HashMap<String, String>) -> (i64, i64) {
-    let page = q_i64(q, "page").unwrap_or(1).max(1);
-    let page_size = q_i64(q, "page_size").unwrap_or(50).clamp(1, 1000);
-    (page, page_size)
+fn paging(q: &HashMap<String, String>) -> ApiResult<(i64, i64)> {
+    crate::list_query::validate_keyword(q.get("q").map_or("", |v| v.trim()))?;
+    crate::list_query::paging(
+        q.get("page").map(String::as_str),
+        q.get("page_size").map(String::as_str),
+        50,
+        1000,
+    )
 }
 
 fn envelope(items: Vec<Value>, total: i64, page: i64, page_size: i64) -> Value {
@@ -735,7 +739,7 @@ async fn list_events(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
     validate_filters(&q)?;
-    let (page, page_size) = paging(&q);
+    let (page, page_size) = paging(&q)?;
     let want_raw = q
         .get("raw")
         .map(|v| v == "1" || v == "true")
@@ -908,7 +912,7 @@ async fn list_calls(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
     validate_filters(&q)?;
-    let (page, page_size) = paging(&q);
+    let (page, page_size) = paging(&q)?;
     let conn = state.db.lock_conn();
     ensure_tables_conn(&conn).map_err(|_| ApiError::internal("服务器内部错误"))?;
 

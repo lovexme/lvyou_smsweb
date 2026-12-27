@@ -384,34 +384,28 @@ fn query_get<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
 /// page_size 上限 200 防一次拉全表；新→旧排序。
 async fn list_audit(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<Response> {
     let pairs = parse_query(&uri);
-    let parse_i64 = |key: &str| -> ApiResult<Option<i64>> {
-        match query_get(&pairs, key) {
-            None => Ok(None),
-            Some(v) => v
-                .trim()
-                .parse::<i64>()
-                .map(Some)
-                .map_err(|_| ApiError::bad_request("请求参数不合法")),
-        }
-    };
-    let page = parse_i64("page")?.unwrap_or(1).max(1);
-    let page_size = parse_i64("page_size")?.unwrap_or(50).clamp(1, 200);
+    let (page, page_size) = crate::list_query::paging(
+        query_get(&pairs, "page"), query_get(&pairs, "page_size"), 50, 200,
+    )?;
     let action = query_get(&pairs, "action")
-        .map(|v| truncate_chars(v.trim(), 64))
+        .map(str::trim)
         .filter(|v| !v.is_empty());
-    let device_id = match parse_i64("device_id")? {
-        Some(v) => Some(v),
-        None => parse_i64("deviceId")?,
-    };
+    if action.is_some_and(|v| v.chars().count() > 64) {
+        return Err(ApiError::bad_request("审计操作名称不能超过 64 个字符"));
+    }
+    let device_id = crate::list_query::positive(
+        query_get(&pairs, "device_id").or_else(|| query_get(&pairs, "deviceId")),
+        "device_id",
+    )?;
 
     let conn = lock_db(&state);
     ensure_audit_schema(&conn).map_err(|_| ApiError::internal("服务器内部错误"))?;
 
     let mut where_sql = String::from(" WHERE 1=1");
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    if let Some(a) = &action {
+    if let Some(a) = action {
         where_sql.push_str(" AND action=?");
-        args.push(Box::new(a.clone()));
+        args.push(Box::new(a.to_owned()));
     }
     if let Some(d) = device_id {
         where_sql.push_str(" AND device_id=?");

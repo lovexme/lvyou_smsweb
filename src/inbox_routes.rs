@@ -1155,30 +1155,17 @@ fn json_ok(body: Value) -> Response {
     (StatusCode::OK, Json(body)).into_response()
 }
 
-fn parse_page(q: &HashMap<String, String>) -> (i64, i64) {
-    let page = q
-        .get("page")
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(1)
-        .max(1);
-    let page_size = q
-        .get("page_size")
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(20)
-        .clamp(1, 100);
-    (page, page_size)
+fn parse_page(q: &HashMap<String, String>) -> ApiResult<(i64, i64)> {
+    crate::list_query::paging(
+        q.get("page").map(String::as_str),
+        q.get("page_size").map(String::as_str),
+        20,
+        100,
+    )
 }
 
 fn parse_device_filter(q: &HashMap<String, String>) -> ApiResult<Option<i64>> {
-    match q.get("device_id") {
-        None => Ok(None),
-        Some(v) if v.trim().is_empty() => Ok(None),
-        Some(v) => v
-            .trim()
-            .parse::<i64>()
-            .map(Some)
-            .map_err(|_| ApiError::bad_request("device_id 不合法")),
-    }
+    crate::list_query::positive(q.get("device_id").map(String::as_str), "device_id")
 }
 
 fn like_escape(q: &str) -> String {
@@ -1241,6 +1228,7 @@ fn read_scope(
 async fn mark_matching_read(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult<Response> {
     let scope: ReadScope = serde_json::from_slice(&body)
         .map_err(|_| ApiError::bad_request("请刷新收件箱后重新确认标记范围"))?;
+    crate::list_query::validate_keyword(&scope.q)?;
     if scope.through_id <= 0 || scope.unread <= 0 || scope.q != scope.q.trim() {
         return Err(ApiError::bad_request("标记范围无效，请刷新收件箱"));
     }
@@ -1275,18 +1263,20 @@ async fn list_inbox(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
+    let (page, page_size) = parse_page(&q)?;
+    let device_id = parse_device_filter(&q)?;
+    let unread_only = match q.get("unread").map(|s| s.trim()) {
+        None | Some("0" | "false" | "no") => false,
+        Some("1" | "true" | "yes") => true,
+        _ => return Err(ApiError::bad_request("参数 unread 不合法")),
+    };
+    let keyword = q.get("q").map(|v| v.trim().to_string()).unwrap_or_default();
+    crate::list_query::validate_keyword(&keyword)?;
     ensure_tables(&state).map_err(|_| internal())?;
     // 惰性清理已读旧件（失败不阻断查询，见模块头保留期策略）。
     if let Err(e) = cleanup_read_inbox(&state, retention_days(&state)) {
         eprintln!("inbox 保留期清理失败（已跳过）: {e}");
     }
-    let (page, page_size) = parse_page(&q);
-    let device_id = parse_device_filter(&q)?;
-    let unread_only = matches!(
-        q.get("unread").map(|v| v.trim()),
-        Some("1") | Some("true") | Some("yes")
-    );
-    let keyword = q.get("q").map(|v| v.trim().to_string()).unwrap_or_default();
 
     let mut conds: Vec<String> = Vec::new();
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -1484,7 +1474,7 @@ async fn list_sent(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
     ensure_tables(&state).map_err(|_| internal())?;
-    let (page, page_size) = parse_page(&q);
+    let (page, page_size) = parse_page(&q)?;
     let device_id = parse_device_filter(&q)?;
     let status = q
         .get("status")
@@ -1494,6 +1484,7 @@ async fn list_sent(
         return Err(ApiError::bad_request("status 不合法"));
     }
     let keyword = q.get("q").map(|v| v.trim().to_string()).unwrap_or_default();
+    crate::list_query::validate_keyword(&keyword)?;
 
     let mut conds: Vec<String> = Vec::new();
     let cutoff = now_ts().saturating_sub(crate::comm_routes::sms_pending_lease_secs(&state));

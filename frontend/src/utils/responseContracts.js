@@ -23,6 +23,13 @@ export function validateRequestedPage(data, params, row = isRecord) {
   return data
 }
 
+export function validateAuditPage(data, params) {
+  return validateRequestedPage(data, params, row => isId(row.id) && isCount(row.ts) &&
+    typeof row.action === 'string' && typeof row.user === 'string' &&
+    typeof row.ip === 'string' && typeof row.detail === 'string' &&
+    (row.device_id === null || Number.isSafeInteger(row.device_id)))
+}
+
 export function validateTimelinePage(data, params, calls = false) {
   validateRequestedPage(data, params, row => isId(row.id) && (calls
     ? typeof row.state === 'string' && typeof row.direction === 'string'
@@ -130,11 +137,12 @@ export function validPreview(ids, data, rows) {
     ids.every(id => rows.filter(r => r.id === id && !r.unconfirmed).length === 1)
 }
 
-export function validateBackupAction(action, v) {
+export function validateBackupAction(action, v, before = Infinity) {
   if (!isRecord(v) || v.ok !== true) invalid()
   switch (action) {
     case 'list':
-      if (!records(v.items) || !v.items.every(r => isId(r.id) && isCount(r.ts) &&
+      if (!records(v.items) || !v.items.every((r, i) => isId(r.id) &&
+          r.id < (i ? v.items[i - 1].id : before) && isCount(r.ts) &&
           typeof r.status === 'string' && typeof r.kind === 'string' && typeof r.restorable === 'boolean') ||
           typeof v.more !== 'boolean' || typeof v.confirmed !== 'boolean' || (v.more && !v.items.length)) invalid()
       break

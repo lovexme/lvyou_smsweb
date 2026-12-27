@@ -608,3 +608,44 @@ async fn unauthenticated_logout_does_not_amplify_audit_and_guarded_logout_revoke
     assert_eq!(status, StatusCode::OK);
     assert_eq!(count_logout(), baseline + 1);
 }
+
+#[tokio::test]
+async fn authenticated_lists_reject_invalid_filters_and_revoked_sessions() {
+    let state = test_state("Str0ng!pass");
+    let app = build_app(state.clone());
+    let (_, headers, _) = login(&app, "Str0ng!pass").await;
+    let cookie = cookie_pair(&headers, "board_mgr_auth").unwrap();
+    let get = |uri: &str| {
+        let mut request = req(Method::GET, uri, None);
+        request.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
+        request
+    };
+    for route in ["inbox", "sms/sent", "events", "calls", "audit"] {
+        for query in ["page=abc", "page=0", "page_size=-1", "page_size=1.5", "device_id=0", "device_id=-4"] {
+            let uri = format!("/api/{route}?{query}");
+            let (status, _, body) = send(&app, get(&uri)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["detail"].is_string());
+        }
+        let query = if route == "audit" { "action" } else { "q" };
+        let limit = if route == "audit" { 64 } else { 500 };
+        for (length, expected) in [(limit, StatusCode::OK), (limit + 1, StatusCode::BAD_REQUEST)] {
+            let uri = format!("/api/{route}?{query}={}", "x".repeat(length));
+            assert_eq!(send(&app, get(&uri)).await.0, expected, "{route}");
+        }
+        let uri = format!("/api/{route}?page=9223372036854775807&page_size=20");
+        let (status, _, body) = send(&app, get(&uri)).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["items"], serde_json::json!([]));
+    }
+    assert_eq!(send(&app, get("/api/inbox?unread=maybe")).await.0, StatusCode::BAD_REQUEST);
+    state.db.delete_all_sessions().unwrap();
+    for route in ["devices", "numbers", "inbox", "sms/sent", "events", "calls", "audit", "me"] {
+        assert_eq!(send(&app, get(&format!("/api/{route}"))).await.0, StatusCode::UNAUTHORIZED);
+    }
+    for route in ["config/backups/restore", "inbox/read-matching", "change-password"] {
+        let mut request = req(Method::POST, &format!("/api/{route}"), Some("{}".into()));
+        request.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
+        assert_eq!(send(&app, request).await.0, StatusCode::UNAUTHORIZED);
+    }
+}

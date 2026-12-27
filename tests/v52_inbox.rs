@@ -980,3 +980,19 @@ async fn confirmed_read_scope_respects_search_cutoff_and_new_arrivals() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(query_i64(&state, "SELECT COUNT(*) FROM sms_inbox WHERE is_read=0", &[]), 2);
 }
+
+#[tokio::test]
+async fn simultaneous_read_confirmations_only_commit_once() {
+    let state = make_state();
+    inbox_routes::ensure_tables(&state).unwrap();
+    let app = inbox_app(state.clone());
+    exec(&state, "INSERT INTO sms_inbox(peer,content,received_ts) VALUES ('demo','one',?1)", &[&now_ts()]);
+    let (_, _, page) = send(&app, Method::GET, "/api/inbox?read_scope=1", None, None, None).await;
+    let body = page["read_scope"].to_string();
+    let confirm = || send(&app, Method::POST, "/api/inbox/read-matching", Some(body.clone()), None, None);
+    let (a, b) = tokio::join!(confirm(), confirm());
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(query_i64(&state, "SELECT COUNT(*) FROM sms_inbox WHERE is_read=1", &[]), 1);
+}
