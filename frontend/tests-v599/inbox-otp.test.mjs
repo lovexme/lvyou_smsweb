@@ -16,6 +16,15 @@ test('inbox rows expose OTP copy and reply-with-same-card actions', () => {
   assert.match(code, /'复制验证码 ' \+ otpOf\(item\)/)
 })
 
+test('sent records can be re-opened in the quick send panel with phone, content and card', () => {
+  const code = source('views/InboxView.vue')
+  assert.match(code, /@click="editSent\(item\)"/)
+  assert.match(code, /function editSent\(item\) \{/)
+  assert.match(code, /toPhone: item\.phone \|\| ''/)
+  assert.match(code, /content: item\.content \|\| ''/)
+  assert.match(code, /replyCard: \{ deviceId: item\.device_id, slot: item\.slot, instanceId: item\.instance_id \|\| '' \}/)
+})
+
 test('quick send modal resolves the original receiving card by device, slot and instance', () => {
   const code = source('components/QuickSendModal.vue')
   assert.match(code, /fetchNumbersPage\(\{ pageSize: 500 \}\)/)

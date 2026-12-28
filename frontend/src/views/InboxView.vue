@@ -156,6 +156,16 @@
             标为已读
           </button>
         </div>
+        <div v-else class="msg-actions">
+          <button
+            type="button"
+            class="toolbar-btn"
+            :disabled="!item.phone"
+            :aria-label="'再次编辑并发送 ' + (item.phone || '')"
+            :title="item.phone ? '带原内容与原发送卡重新编辑' : '没有可用的发送记录'"
+            @click="editSent(item)"
+          >再次编辑</button>
+        </div>
       </li>
     </ul>
 
@@ -356,6 +366,16 @@ async function copyOtp(item) {
   if (!code) return
   const ok = await copyText(code)
   notice.set(ok ? '已复制验证码 ' + code : '复制失败，请手动选择验证码', ok ? 'ok' : 'warn')
+}
+
+// 发送记录重新编辑：带入原收件人、原内容与原发送卡，确认后手动再发。
+function editSent(item) {
+  openQuickSend({
+    mode: 'sms',
+    toPhone: item.phone || '',
+    content: item.content || '',
+    replyCard: { deviceId: item.device_id, slot: item.slot, instanceId: item.instance_id || '' }
+  })
 }
 
 function replyTo(item) {
