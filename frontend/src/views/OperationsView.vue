@@ -10,6 +10,7 @@ import AppHeader from '../components/AppHeader.vue'
 import BackupPanel from '../components/BackupPanel.vue'
 import DatabasePanel from '../components/DatabasePanel.vue'
 import TaskPanel from '../components/TaskPanel.vue'
+import { loadIgnoredEmptySlots, saveIgnoredEmptySlots, emptySlotOnly, ignoreAlert, restoreAlert, isIgnored } from '../utils/alertIgnore'
 
 const { isDark, toggleTheme } = useTheme()
 const auth = useAuthStore()
@@ -36,7 +37,19 @@ const maxValue = computed(()=>percent.value ? 100 : Math.max(1,...series.value.m
 const sum = key => report.value.days.reduce((total,d)=>total+d[key],0)
 const alerts = computed(()=>(report.value?.warnings || []).filter(a=>
   filter.value==='all' || (filter.value==='offline' ? !a.online : a.issues.some(i=>i.startsWith('SIM')))))
-const pages = computed(()=>Math.max(1,Math.ceil(alerts.value.length/15)))
+const ignoredSlots = ref(loadIgnoredEmptySlots())
+const showIgnored = ref(false)
+const hiddenIgnoredCount = computed(()=>alerts.value.filter(a=>isIgnored(ignoredSlots.value,a)).length)
+const visibleAlerts = computed(()=>alerts.value.filter(a=>showIgnored.value || !isIgnored(ignoredSlots.value,a)))
+function ignoreEmptySlot(alert) {
+  ignoredSlots.value = ignoreAlert(ignoredSlots.value, alert)
+  saveIgnoredEmptySlots(ignoredSlots.value)
+}
+function restoreEmptySlot(alert) {
+  ignoredSlots.value = restoreAlert(ignoredSlots.value, alert)
+  saveIgnoredEmptySlots(ignoredSlots.value)
+}
+const pages = computed(()=>Math.max(1,Math.ceil(visibleAlerts.value.length/15)))
 watch(pages,n=> { page.value=Math.min(n,page.value) })
 watch(filter,()=> { page.value=1 })
 function viewDevice(item) {
@@ -146,10 +159,15 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
             <button class="toolbar-btn" :disabled="prompting" @click="toggleNotify">{{notify?'关闭':'开启'}}浏览器通知</button>
           </div>
           <p v-if="notifyHelp" role="status">{{notifyHelp}}</p>
-          <p v-if="!alerts.length">没有符合条件的告警</p>
-          <div class="ops-row" v-for="a in alerts.slice((page-1)*15,page*15)" :key="a.id">
+          <p v-if="hiddenIgnoredCount" class="ignored-toggle">
+            <label><input type="checkbox" v-model="showIgnored" /> 显示已忽略的空卡槽告警（{{ hiddenIgnoredCount }}）</label>
+          </p>
+          <p v-if="!visibleAlerts.length">没有符合条件的告警</p>
+          <div class="ops-row" v-for="a in visibleAlerts.slice((page-1)*15,page*15)" :key="a.id + '-' + a.issues.join(',')">
             <div><strong>{{a.name}} · #{{a.id}}</strong><p>最近活动 {{fmt(a.last)}}</p></div>
             <span>{{a.issues.join(' / ')}}</span>
+            <button v-if="emptySlotOnly(a.issues) && isIgnored(ignoredSlots, a)" class="toolbar-btn" @click="restoreEmptySlot(a)">恢复告警</button>
+            <button v-else-if="emptySlotOnly(a.issues)" class="toolbar-btn" @click="ignoreEmptySlot(a)">忽略空卡槽</button>
             <button class="toolbar-btn" @click="openTimeline(a.id)">时间线</button>
             <button class="toolbar-btn" @click="viewDevice(a)">查看设备</button>
           </div>
@@ -193,5 +211,7 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
 .ops-bars>div{display:flex;flex-direction:column;justify-content:flex-end;min-width:0}
 .ops-track{background:var(--bg-input);margin:8px auto;height:146px;border-radius:6px;width:68%;display:flex;align-items:flex-end;overflow:hidden}
 .ops-track i{display:block;width:100%;background:var(--primary);border-radius:5px 5px 0 0}
+.ignored-toggle{margin-top:10px;font-size:13px;color:var(--text-secondary)}
+.ignored-toggle label{display:flex;align-items:center;gap:6px;cursor:pointer}
 @media(max-width:760px){.ops-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.ops-grid>*,.ops-card{padding:12px}.ops-bars{gap:2px;font-size:11px}.ops-grid span{font-size:12px}}
 </style>
