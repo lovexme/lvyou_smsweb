@@ -61,6 +61,7 @@ import { api } from '../api/client'
 import { openQuickSend as openQuickSendPanel } from '../utils/quickSend'
 import { registerSessionReset } from '../utils/sessionReset'
 import { headerUnread, refreshHeaderUnread, setHeaderUnread } from '../utils/headerUnread'
+import { trackUnread, resetSmsNotifyBaseline, loadSmsNotifyEnabled, showSmsNotification } from '../utils/smsNotify'
 
 const navigation = [
   { to: '/dashboard', label: '设备', icon: 'devices' },
@@ -109,7 +110,10 @@ function loadUnread() {
   if (props.providesUnread || props.unreadTotal != null) return
   return refreshHeaderUnread(async () => {
     const resp = await api.get('/api/inbox', { params: { page_size: 1 }, timeout: 15000 })
-    return resp?.data?.unread_count
+    const count = resp?.data?.unread_count
+    const delta = trackUnread(count)
+    if (delta > 0 && loadSmsNotifyEnabled()) showSmsNotification(delta, count)
+    return count
   })
 }
 
@@ -120,6 +124,7 @@ onUnmounted(() => { stopUnread(); unregister() })
 
 onMounted(() => {
   if (props.providesUnread || props.unreadTotal != null) return
+  resetSmsNotifyBaseline()
   loadUnread()
   stopPoll = startVisiblePoll(loadUnread, 30000)
 })

@@ -29,6 +29,20 @@
       </div>
 
       <div class="settings-card">
+        <h3>新短信通知</h3>
+        <div class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">浏览器通知</span>
+            <span class="setting-desc">收到新短信时弹出系统通知（需保持网页打开并允许通知）</span>
+          </div>
+          <button type="button" class="theme-toggle" :aria-pressed="smsNotifyOn" @click="toggleSmsNotify">
+            <span>{{ smsNotifyOn ? '已开启' : '已关闭' }}</span>
+          </button>
+        </div>
+        <p v-if="smsNotifyHelp" role="status" class="setting-desc">{{ smsNotifyHelp }}</p>
+      </div>
+
+      <div class="settings-card">
         <h3>修改密码</h3>
         <form class="password-form" :aria-busy="changingPassword" @submit.prevent="handleChangePassword">
           <input
@@ -191,12 +205,39 @@ import { api, ensureOk, errText, unwrap, requireOk, currentSessionGeneration } f
 import { changePasswordApi } from '../api/endpoints'
 import { healthDescription } from '../utils/setupDiagnostics'
 import { healthApi } from '../api/endpoints'
+import { loadSmsNotifyEnabled, saveSmsNotifyEnabled } from '../utils/smsNotify'
 import { registerSessionReset } from '../utils/sessionReset'
 
 const router = useRouter()
 const authStore = useAuthStore()
 const { setNotice } = useNotice()
 const { isDark, toggleTheme } = useTheme()
+
+// ---- 新短信浏览器通知（开关存本地；开启时申请通知权限）----
+const smsNotifyOn = ref(loadSmsNotifyEnabled())
+const smsNotifyHelp = ref('')
+async function toggleSmsNotify() {
+  smsNotifyHelp.value = ''
+  if (smsNotifyOn.value) {
+    saveSmsNotifyEnabled(false)
+    smsNotifyOn.value = false
+    return
+  }
+  try {
+    if (typeof window === 'undefined' || !window.Notification) throw Error()
+    const permission = window.Notification.permission === 'granted'
+      ? 'granted'
+      : await window.Notification.requestPermission()
+    if (permission !== 'granted') {
+      smsNotifyHelp.value = '未获得通知权限，请在浏览器站点设置中允许通知后重试。'
+      return
+    }
+    saveSmsNotifyEnabled(true)
+    smsNotifyOn.value = true
+  } catch {
+    smsNotifyHelp.value = '当前浏览器不支持通知（需 HTTPS 或 localhost 页面）。'
+  }
+}
 
 async function handleLogout() {
   await authStore.logout(true)
