@@ -1,10 +1,55 @@
 <script setup>
+import { ref } from 'vue'
 import { storeToRefs } from 'pinia'
 
-import { useDevicesStore } from '../stores'
+import { useDevicesStore, useDialogStore } from '../stores'
 import { useConfigBatch } from '../composables/useConfigBatch'
+import { loadConfigTemplates, saveConfigTemplates, addConfigTemplate, removeConfigTemplate } from '../utils/configTemplates'
 
 const { selectedCount } = storeToRefs(useDevicesStore())
+const dialogStore = useDialogStore()
+const templates = ref(loadConfigTemplates())
+const selectedTemplate = ref('')
+
+function applyTemplate(name) {
+  const tpl = templates.value.find(t => t.name === name)
+  if (!tpl) return
+  configPattern.value = tpl.pattern
+  configReplacement.value = tpl.replacement
+  configFlags.value = tpl.flags
+}
+
+async function saveTemplate() {
+  if (!configPattern.value.trim()) return
+  const name = await dialogStore.prompt({
+    title: '保存配置模板',
+    label: '模板名称（同名覆盖，最多 20 个，仅保存在本浏览器）',
+    defaultValue: selectedTemplate.value || '',
+    placeholder: '模板名称'
+  })
+  if (name === null) return
+  const trimmed = name.trim()
+  if (!trimmed) return
+  templates.value = addConfigTemplate(templates.value, {
+    name: trimmed, pattern: configPattern.value,
+    replacement: configReplacement.value, flags: configFlags.value
+  })
+  saveConfigTemplates(templates.value)
+  selectedTemplate.value = trimmed
+}
+
+async function deleteTemplate() {
+  if (!selectedTemplate.value) return
+  const ok = await dialogStore.confirm({
+    title: '删除配置模板',
+    message: `确认删除模板「${selectedTemplate.value}」？只影响本浏览器保存的模板。`,
+    confirmText: '删除', danger: true
+  })
+  if (!ok) return
+  templates.value = removeConfigTemplate(templates.value, selectedTemplate.value)
+  saveConfigTemplates(templates.value)
+  selectedTemplate.value = ''
+}
 const {
   configStep,
   configData,
@@ -87,6 +132,15 @@ function rollbackText(r) {
           </div>
           <div class="config-regex-section">
             <p class="config-section-title">正则替换规则</p>
+            <div class="config-template-row">
+              <select v-model="selectedTemplate" class="filter-select" aria-label="配置模板"
+                :disabled="configBusy" @change="applyTemplate(selectedTemplate)">
+                <option value="">选择已保存模板…</option>
+                <option v-for="tpl in templates" :key="tpl.name" :value="tpl.name">{{ tpl.name }}</option>
+              </select>
+              <button type="button" class="btn-cancel" :disabled="configBusy || !configPattern.trim()" @click="saveTemplate">存为模板</button>
+              <button type="button" class="btn-cancel" :disabled="configBusy || !selectedTemplate" @click="deleteTemplate">删除模板</button>
+            </div>
             <textarea v-model="configPattern" class="form-textarea-full" rows="4" placeholder="正则表达式，例如：(?s)&quot;uip&quot;:\\s*\\[.*?\\]\\s*(?=,\\s*&quot;sysArgs&quot;)"></textarea>
             <textarea v-model="configReplacement" class="form-textarea-full" rows="5" placeholder="替换文本：只填写要替换进去的片段"></textarea>
             <input v-model="configFlags" class="form-input" placeholder="标志位：i 忽略大小写，m 多行，s 点号匹配换行" />
@@ -178,4 +232,12 @@ function rollbackText(r) {
   color: var(--danger, #ef4444);
   font-weight: 600;
 }
+.config-template-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.config-template-row .filter-select { flex: 1 1 160px; min-width: 0; }
 </style>
