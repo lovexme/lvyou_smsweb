@@ -1,15 +1,20 @@
 <script setup>
 import AppIcon from './AppIcon.vue'
+import { ref } from 'vue'
 import { storeToRefs } from 'pinia'
 
 import { useDevicesStore, useNoticeStore } from '../stores'
 import { isNumberAvailable, numberAvailabilityLabel } from '../utils/v511'
 import { copyText } from '../utils/clipboard'
 import { openQuickSend } from '../utils/quickSend'
+import { loadNumberRemarks, numberRemark, setNumberRemark } from '../utils/numberRemarks'
+import { useDialogStore } from '../stores/dialog'
 
 const devicesStore = useDevicesStore()
 const noticeStore = useNoticeStore()
+const dialogStore = useDialogStore()
 const { filteredNumbers } = storeToRefs(devicesStore)
+const remarks = ref(loadNumberRemarks())
 
 // 发送卡值格式与 SenderSelect 一致：deviceId|slot|number|instance_id
 function senderValue(n) {
@@ -22,6 +27,19 @@ function quickSms(n) {
 
 function quickDial(n) {
   openQuickSend({ mode: 'dial', dialSender: senderValue(n) })
+}
+
+async function editRemark(n) {
+  const current = numberRemark(n, remarks.value)
+  const value = await dialogStore.prompt({
+    title: '编辑号码备注',
+    label: `SIM${n.slot} · ${n.number}（最多 80 字，清空可删除备注）：`,
+    defaultValue: current,
+    placeholder: '例如：主用卡、告警接收'
+  })
+  if (value === null) return
+  remarks.value = setNumberRemark(remarks.value, n, value)
+  noticeStore.set(String(value).trim() ? '号码备注已保存' : '号码备注已清除', 'ok')
 }
 
 // 号码一键复制：长号码手动框选麻烦，且手机端容易误触拨号。
@@ -54,7 +72,7 @@ async function copyNumber(n) {
           :key="String(n.deviceId) + '-' + String(n.slot)"
           :class="{ 'number-unavailable': !isNumberAvailable(n) }"
         >
-          <td class="mono">{{ n.number }}</td>
+          <td class="mono">{{ n.number }}<small v-if="numberRemark(n, remarks)" class="number-remark">{{ numberRemark(n, remarks) }}</small></td>
           <td>{{ n.operator || '-' }}</td>
           <td>{{ n.alias || n.deviceName }}</td>
           <td class="mono">{{ n.ip }}</td>
@@ -66,6 +84,15 @@ async function copyNumber(n) {
             </span>
           </td>
           <td class="row-actions">
+            <button
+              type="button"
+              class="btn-ghost btn-sm"
+              :aria-label="(numberRemark(n, remarks) ? '编辑号码备注 ' : '添加号码备注 ') + n.number"
+              :title="numberRemark(n, remarks) || '添加号码备注'"
+              @click="editRemark(n)"
+            >
+              <AppIcon name="edit" :size="16" />备注
+            </button>
             <button
               type="button"
               class="btn-ghost btn-sm"
@@ -108,5 +135,14 @@ async function copyNumber(n) {
 .row-actions .btn-ghost { display: inline-flex; align-items: center; gap: 4px; }
 .number-unavailable {
   color: var(--text-secondary);
+}
+.number-remark {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  word-break: break-word;
 }
 </style>
