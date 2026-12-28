@@ -1,6 +1,6 @@
 <script setup>
 import AppIcon from './AppIcon.vue'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useDevicesStore, useScanStore } from '../stores'
 import { useDeviceActions } from '../composables/useDeviceActions'
@@ -13,7 +13,9 @@ const props = defineProps({
   // 筛选无结果时调用方应传「无符合筛选的设备」类文案，
   // 避免一律提示扫描（误导）。缺省保持原版空状态。
   emptyText: { type: String, default: '暂无设备，请先扫描' },
-  showEmptyScan: { type: Boolean, default: true }
+  showEmptyScan: { type: Boolean, default: true },
+  // default | online | signal | name
+  sortMode: { type: String, default: 'default' }
 })
 
 const emit = defineEmits(['toggle-select', 'show-detail', 'rename', 'set-group', 'delete'])
@@ -23,6 +25,34 @@ const { startScanAdd, pingOne, restartOne, slotRestartOne, restartBusy } = useDe
 const { showDetail } = useDetail()
 
 const expanded = ref(null)
+
+// v5.9.9：设备置顶（本地保存）+ 排序。置顶项恒排最前，其余按所选排序方式。
+const PIN_KEY = 'lvyou.pinnedDevices'
+function readPinned() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PIN_KEY) || '[]')
+    return Array.isArray(raw) ? raw : []
+  } catch { return [] }
+}
+const pinnedIds = ref(readPinned())
+function isPinned(d) { return pinnedIds.value.includes(d.id) }
+function togglePin(d) {
+  pinnedIds.value = isPinned(d) ? pinnedIds.value.filter(id => id !== d.id) : [...pinnedIds.value, d.id]
+  try { localStorage.setItem(PIN_KEY, JSON.stringify(pinnedIds.value)) } catch { /* 隐私模式忽略 */ }
+}
+function maxSignal(d) {
+  const a = Number(d.sims?.sim1?.signal) || 0
+  const b = Number(d.sims?.sim2?.signal) || 0
+  return Math.max(a, b)
+}
+const sortedDevices = computed(() => {
+  const list = [...props.devices]
+  const mode = props.sortMode
+  if (mode === 'name') list.sort((a, b) => displayName(a).localeCompare(displayName(b), 'zh-Hans-CN'))
+  else if (mode === 'signal') list.sort((a, b) => maxSignal(b) - maxSignal(a))
+  else if (mode === 'online') list.sort((a, b) => Number(b.status === 'online') - Number(a.status === 'online'))
+  return [...list.filter(isPinned), ...list.filter(d => !isPinned(d))]
+})
 const dragDevice = ref(null)
 const dragOverId = ref(null)
 
@@ -85,7 +115,7 @@ function handleDrop(e, targetDevice) {
     </div>
 
     <div
-      v-for="d in devices"
+      v-for="d in sortedDevices"
       :key="d.id"
       class="device-card"
       :class="{
@@ -113,6 +143,7 @@ function handleDrop(e, targetDevice) {
         <div class="card-status" :class="d.status">
           {{ d.status === 'online' ? '在线' : '离线' }}
         </div>
+        <div v-if="isPinned(d)" class="card-status pinned" title="已置顶，排序时始终在最前">置顶</div>
         <div v-if="d.identity_conflict" class="card-status identity-unconfirmed" title="设备返回的硬件身份与登记不符，请重新扫描核对">
           身份冲突
         </div>
@@ -165,6 +196,7 @@ function handleDrop(e, targetDevice) {
       </div>
 
       <div v-if="expanded === d.id" class="card-ops">
+        <button type="button" class="card-op-btn" :aria-pressed="isPinned(d)" @click="togglePin(d)" :title="isPinned(d) ? '取消置顶' : '置顶该设备（本地保存）'">{{ isPinned(d) ? '取消置顶' : '置顶' }}</button>
         <button class="card-op-btn" @click="pingOne(d)" title="探活（成功刷新在线状态）">探活</button>
         <button class="card-op-btn danger" :disabled="restartBusy" @click="restartOne(d)" title="重启整机（需确认）">重启</button>
         <button type="button" class="card-op-btn danger" :disabled="restartBusy" @click="slotRestartOne(d, 1)" title="重启 SIM1 卡槽（需确认）">卡1重启</button>
@@ -191,6 +223,7 @@ function handleDrop(e, targetDevice) {
   border-color: var(--primary);
   box-shadow: 0 0 0 2px var(--primary-glow);
 }
+.card-status.pinned { color: var(--primary); border-color: var(--primary); }
 .card-ops {
   display: flex; flex-wrap: wrap;
   border-top: 1px solid var(--border);

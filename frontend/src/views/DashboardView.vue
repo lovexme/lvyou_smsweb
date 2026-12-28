@@ -57,6 +57,12 @@
           <option value="all">全部分组</option>
           <option v-for="g in uniqueGroups.filter(x => x !== 'all')" :key="g" :value="g">{{ g }}</option>
         </select>
+        <select v-model="sortMode" aria-label="设备排序" class="filter-select" @change="persistSort">
+          <option value="default">默认排序</option>
+          <option value="online">在线优先</option>
+          <option value="signal">信号最强</option>
+          <option value="name">按名称</option>
+        </select>
       </div>
       <div v-if="selectedCount" class="toolbar-right" role="group" aria-label="批量操作">
         <button class="toolbar-btn" @click="openWifiModal" :disabled="selectedCount === 0 || wifiBusy">WiFi</button>
@@ -119,6 +125,7 @@
     <DeviceGrid
       v-else-if="(filteredDevices.length || !devicesStore.devicesStale)"
       :devices="filteredDevices"
+      :sort-mode="sortMode"
       :selected-ids="selectedIds"
       :empty-text="searchText || groupFilter !== 'all' ? '无符合筛选的设备' : '暂无设备，请先扫描'"
       :show-empty-scan="!searchText && groupFilter === 'all'"
@@ -345,6 +352,16 @@ const {
   filteredDevices
 } = storeToRefs(devicesStore)
 const { scanning } = storeToRefs(scanStore)
+
+// v5.9.9：设备排序偏好（本地保存，置顶列表在 DeviceGrid 内同样本地保存）。
+const SORT_KEY = 'lvyou.deviceSort'
+function readSort() {
+  try { return localStorage.getItem(SORT_KEY) || 'default' } catch { return 'default' }
+}
+const sortMode = ref(readSort())
+function persistSort() {
+  try { localStorage.setItem(SORT_KEY, sortMode.value) } catch { /* 隐私模式忽略 */ }
+}
 
 // 全局 loading 仅供 DetailModal/useDetail 旧链路；其余动作各自 busy，
 // 避免单布尔竞态（一个动作结束清掉另一个动作的 loading）。
