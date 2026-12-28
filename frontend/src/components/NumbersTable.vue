@@ -2,11 +2,19 @@
 import AppIcon from './AppIcon.vue'
 import { storeToRefs } from 'pinia'
 
-import { useDevicesStore } from '../stores'
+import { useDevicesStore, useNoticeStore } from '../stores'
 import { isNumberAvailable, numberAvailabilityLabel } from '../utils/v511'
+import { copyText } from '../utils/clipboard'
 
 const devicesStore = useDevicesStore()
+const noticeStore = useNoticeStore()
 const { filteredNumbers } = storeToRefs(devicesStore)
+
+// 号码一键复制：长号码手动框选麻烦，且手机端容易误触拨号。
+async function copyNumber(n) {
+  const ok = await copyText(n.number)
+  noticeStore.set(ok ? '已复制号码 ' + n.number : '复制失败，请手动选择号码', ok ? 'ok' : 'warn')
+}
 </script>
 
 <template>
@@ -21,7 +29,7 @@ const { filteredNumbers } = storeToRefs(devicesStore)
     <table v-else>
       <thead>
         <tr>
-          <th scope="col">号码</th><th scope="col">运营商</th><th scope="col">设备</th><th scope="col">IP</th><th scope="col">分组</th><th scope="col">槽位</th><th scope="col">状态</th>
+          <th scope="col">号码</th><th scope="col">运营商</th><th scope="col">设备</th><th scope="col">IP</th><th scope="col">分组</th><th scope="col">槽位</th><th scope="col">状态</th><th scope="col">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -43,6 +51,17 @@ const { filteredNumbers } = storeToRefs(devicesStore)
               {{ numberAvailabilityLabel(n) }}
             </span>
           </td>
+          <td class="row-actions">
+            <button
+              type="button"
+              class="btn-ghost btn-sm"
+              :aria-label="'复制号码 ' + n.number"
+              :title="'复制号码 ' + n.number"
+              @click="copyNumber(n)"
+            >
+              <AppIcon name="copy" :size="16" />复制
+            </button>
+          </td>
         </tr>
       </tbody>
     </table>
@@ -51,6 +70,8 @@ const { filteredNumbers } = storeToRefs(devicesStore)
 </template>
 
 <style scoped>
+.row-actions { white-space: nowrap; }
+.row-actions .btn-ghost { display: inline-flex; align-items: center; gap: 4px; }
 .number-unavailable {
   color: var(--text-secondary);
 }
