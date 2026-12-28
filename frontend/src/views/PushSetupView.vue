@@ -88,6 +88,30 @@
       </template>
     </section>
 
+    <!-- 接入检测（自检，只读） -->
+    <section class="panel" aria-labelledby="push-check-title">
+      <div class="panel-head">
+        <h3 id="push-check-title">接入检测（自检）</h3>
+        <button type="button" class="toolbar-btn" :disabled="checking || !status" @click="runChecks">
+          {{ checking ? '检测中…' : '开始检测' }}
+        </button>
+      </div>
+      <p class="hint">按接收端状态逐项检查密钥、启用、上报端点、最近接收、事件与收件箱。只读检测，不会修改设备或服务端配置。</p>
+      <p v-if="checkError" class="state-error" role="alert">{{ checkError }}</p>
+      <template v-if="checkResult">
+        <p :class="['status-line', checkResult.ok ? 'tone-ok' : 'tone-warn']" role="status">
+          <span class="status-badge" :class="checkResult.ok ? 'online' : 'warn'">{{ checkResult.ok ? '检测通过' : '需要处理' }}</span>
+          <span>{{ checkResult.passed }}/{{ checkResult.total }} 项通过</span>
+        </p>
+        <ul class="check-list">
+          <li v-for="c in checkResult.checks" :key="c.key" :class="'check-' + c.level">
+            <span class="check-mark" aria-hidden="true">{{ c.level === 'ok' ? '✓' : c.level === 'warn' ? '!' : '✗' }}</span>
+            <span><strong>{{ c.label }}：</strong>{{ c.detail }}</span>
+          </li>
+        </ul>
+      </template>
+    </section>
+
     <!-- ② 二选一警告：先于生成地址，避免配完才发现冲突 -->
     <section class="panel panel-warn" aria-labelledby="push-choice-title">
       <h3 id="push-choice-title">2. 先确认：与第三方转发二选一</h3>
@@ -239,6 +263,7 @@ import {
   pushStatusView,
   retentionText
 } from '../utils/pushSetup'
+import { pushDiagnostics } from '../utils/pushCheck'
 
 const router = useRouter()
 const authStore = useAuthStore()
@@ -248,6 +273,26 @@ const { isDark, toggleTheme } = useTheme()
 const status = ref(null)
 const loading = ref(false)
 const error = ref('')
+
+// 接入检测（自检）：只读，重新拉一次状态再判定。
+const checkResult = ref(null)
+const checking = ref(false)
+const checkError = ref('')
+async function runChecks() {
+  if (checking.value) return
+  checking.value = true
+  checkError.value = ''
+  try {
+    const data = await fetchPushStatus()
+    status.value = data
+    checkResult.value = pushDiagnostics(data)
+  } catch (e) {
+    checkResult.value = null
+    checkError.value = errText(e, '接入检测失败')
+  } finally {
+    checking.value = false
+  }
+}
 
 const view = computed(() => pushStatusView(status.value))
 const badgeClass = computed(
@@ -309,6 +354,9 @@ const _unregisterSessionReset = registerSessionReset(() => {
   status.value = null
   loading.value = false
   error.value = ''
+  checkResult.value = null
+  checking.value = false
+  checkError.value = ''
   host.value = ''
   port.value = ''
 })
@@ -408,6 +456,12 @@ onMounted(loadStatus)
   color: var(--primary);
 }
 .break-all { word-break: break-all; }
+.check-list { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.check-list li { display: flex; gap: 10px; align-items: flex-start; font-size: 14px; line-height: 1.6; }
+.check-mark { flex: none; width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; color: #fff; }
+.check-ok .check-mark { background: var(--success, #15803d); }
+.check-warn .check-mark { background: var(--warning, #d97706); }
+.check-fail .check-mark { background: var(--danger, #dc4949); }
 @media (max-width: 640px) {
   .panel { padding: 16px; }
   .field, .field-port { flex: 1 1 100%; }
