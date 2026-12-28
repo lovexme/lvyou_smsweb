@@ -15,7 +15,9 @@ const props = defineProps({
   emptyText: { type: String, default: '暂无设备，请先扫描' },
   showEmptyScan: { type: Boolean, default: true },
   // default | online | signal | name
-  sortMode: { type: String, default: 'default' }
+  sortMode: { type: String, default: 'default' },
+  // card | list：列表模式只压缩卡片排版，操作与展开不变
+  view: { type: String, default: 'card' }
 })
 
 const emit = defineEmits(['toggle-select', 'show-detail', 'rename', 'set-group', 'delete'])
@@ -103,7 +105,7 @@ function handleDrop(e, targetDevice) {
 </script>
 
 <template>
-  <div class="cards-grid">
+  <div class="cards-grid" :class="{ 'view-list': view === 'list' }">
     <div v-if="devices.length === 0" class="empty-state">
       <div class="empty-icon" aria-hidden="true">
         <AppIcon name="devices" />
@@ -213,6 +215,20 @@ function handleDrop(e, targetDevice) {
 
 <style scoped>
 .card-checkbox { background: none; border: none; padding: 2px; cursor: pointer; }
+/* v5.9.9 列表模式：卡片压成单行，展开的更多操作仍占整行 */
+.cards-grid.view-list { display: flex; flex-direction: column; gap: 8px; }
+.cards-grid.view-list .device-card { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 8px 12px; cursor: default; }
+.cards-grid.view-list .device-card:active { cursor: default; }
+.cards-grid.view-list .card-header { flex: 0 0 auto; }
+.cards-grid.view-list .card-body { display: flex; align-items: center; flex: 1 1 360px; min-width: 0; flex-wrap: wrap; gap: 2px 14px; padding: 0; }
+.cards-grid.view-list .device-mac { display: none; }
+.cards-grid.view-list .sims-info { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; }
+.cards-grid.view-list .card-actions { flex: 0 0 auto; border-top: none; padding: 0; }
+.cards-grid.view-list .card-actions .card-btn { white-space: nowrap; }
+.cards-grid.view-list .card-ops { flex: 1 1 100%; }
+@media (max-width: 640px) {
+  .cards-grid.view-list .card-body { flex-basis: 100%; }
+}
 .device-card {
   position: relative;
   cursor: grab;

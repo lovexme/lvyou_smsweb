@@ -27,3 +27,17 @@ test('dashboard offers sort modes and passes the choice to the grid', () => {
   // 排序只影响展示顺序，不改变筛选结果
   assert.match(code, /:devices="filteredDevices"/)
 })
+
+test('device grid switches between card and list layout without dropping actions', () => {
+  const grid = source('components/DeviceGrid.vue')
+  assert.match(grid, /view: \{ type: String, default: 'card' \}/)
+  assert.match(grid, /:class="\{ 'view-list': view === 'list' \}"/)
+  assert.match(grid, /\.cards-grid\.view-list \{ display: flex; flex-direction: column;/)
+  // 列表模式仍保留展开的更多操作与置顶按钮
+  assert.match(grid, /\{\{ isPinned\(d\) \? '取消置顶' : '置顶' \}\}/)
+  const view = source('views/DashboardView.vue')
+  assert.match(view, /role="group" aria-label="设备显示方式"/)
+  assert.match(view, /@click="setView\('list'\)"/)
+  assert.match(view, /:view="viewMode"/)
+  assert.match(view, /const VIEW_KEY = 'lvyou\.deviceView'/)
+})

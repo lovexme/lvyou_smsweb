@@ -63,6 +63,10 @@
           <option value="signal">信号最强</option>
           <option value="name">按名称</option>
         </select>
+        <div class="view-toggle" role="group" aria-label="设备显示方式">
+          <button type="button" :class="['toolbar-btn', { active: viewMode === 'card' }]" :aria-pressed="viewMode === 'card'" @click="setView('card')">卡片</button>
+          <button type="button" :class="['toolbar-btn', { active: viewMode === 'list' }]" :aria-pressed="viewMode === 'list'" @click="setView('list')">列表</button>
+        </div>
       </div>
       <div v-if="selectedCount" class="toolbar-right" role="group" aria-label="批量操作">
         <button class="toolbar-btn" @click="openWifiModal" :disabled="selectedCount === 0 || wifiBusy">WiFi</button>
@@ -126,6 +130,7 @@
       v-else-if="(filteredDevices.length || !devicesStore.devicesStale)"
       :devices="filteredDevices"
       :sort-mode="sortMode"
+      :view="viewMode"
       :selected-ids="selectedIds"
       :empty-text="searchText || groupFilter !== 'all' ? '无符合筛选的设备' : '暂无设备，请先扫描'"
       :show-empty-scan="!searchText && groupFilter === 'all'"
@@ -361,6 +366,17 @@ function readSort() {
 const sortMode = ref(readSort())
 function persistSort() {
   try { localStorage.setItem(SORT_KEY, sortMode.value) } catch { /* 隐私模式忽略 */ }
+}
+
+// v5.9.9：卡片/列表显示方式，同样本地保存。
+const VIEW_KEY = 'lvyou.deviceView'
+function readView() {
+  try { return localStorage.getItem(VIEW_KEY) === 'list' ? 'list' : 'card' } catch { return 'card' }
+}
+const viewMode = ref(readView())
+function setView(mode) {
+  viewMode.value = mode
+  try { localStorage.setItem(VIEW_KEY, mode) } catch { /* 隐私模式忽略 */ }
 }
 
 // 全局 loading 仅供 DetailModal/useDetail 旧链路；其余动作各自 busy，
@@ -624,6 +640,8 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.view-toggle { display: inline-flex; gap: 4px; }
+.view-toggle .toolbar-btn.active { color: var(--primary); border-color: var(--primary); background: var(--primary-glow); }
 .sim-edit { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px }
 .sim-edit label { display:flex; align-items:center; gap:8px }
 .sim-edit .form-input { flex:1 1 150px; min-width:0 }
