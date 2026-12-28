@@ -59,6 +59,7 @@
         </div>
       </div>
       <div class="modal-footer">
+        <FailedRetryBar :results="results" @retry="emit('retry', $event)" />
         <button class="btn-cancel" :disabled="loading || upgrading" @click="emit('close')">关闭</button>
         <button
           v-if="results.length > 0"
@@ -79,6 +80,7 @@
 <script setup>
 import { computed } from 'vue'
 import { canUpgrade, isPending, pendingText } from '../utils/ota555'
+import FailedRetryBar from './FailedRetryBar.vue'
 
 const props = defineProps({
   results: { type: Array, default: () => [] },
@@ -89,7 +91,7 @@ const props = defineProps({
   upgradeLaunched: { type: Boolean, default: false }
 })
 
-const emit = defineEmits(['check', 'upgrade', 'resolve', 'close'])
+const emit = defineEmits(['check', 'upgrade', 'resolve', 'retry', 'close'])
 
 function isFailed(r) {
   return !r.ok && !isPending(r) && r.status !== 'latest'

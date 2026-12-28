@@ -161,6 +161,7 @@
       :preview-stale="wifiPreviewStale"
       @preview="previewWifi"
       @apply="applyWifi"
+      @retry="retryWifiFailed"
       @close="closeWifiModal"
     />
 
@@ -174,6 +175,7 @@
       @check="checkOta"
       @upgrade="upgradeOta"
       @resolve="resolvePending"
+      @retry="retryOtaFailed"
       @close="closeOtaModal"
     />
 
@@ -209,6 +211,7 @@
           </div>
         </div>
         <div class="modal-footer">
+          <FailedRetryBar :results="restartResults" @retry="retryFromResults" />
           <button class="btn-cancel" @click="closeRestartResults">关闭</button>
         </div>
       </div>
@@ -264,6 +267,7 @@
               <span v-else class="preview-status result-error">{{ r.error || 'SIM配置失败' }}</span>
             </div>
           </div>
+          <FailedRetryBar :results="simResults" @retry="retryFromResults" />
         </div>
         <div class="modal-footer">
           <button class="btn-cancel" :disabled="simBusy" @click="closeSimModal">取消</button>
@@ -305,6 +309,7 @@
               >{{ forwardResultLabel(r) }}</span>
             </div>
           </div>
+          <FailedRetryBar :results="forwardResults" @retry="retryFromResults" />
         </div>
         <div class="modal-footer">
           <button class="btn-cancel" :disabled="forwardBusy" @click="closeForwardModal">取消</button>
@@ -349,6 +354,7 @@ import MessagePanel from '../components/MessagePanel.vue'
 import DeviceGrid from '../components/DeviceGrid.vue'
 import Pagination from '../components/Pagination.vue'
 import WifiModal from '../components/WifiModal.vue'
+import FailedRetryBar from '../components/FailedRetryBar.vue'
 import OtaModal from '../components/OtaModal.vue'
 import DetailModal from '../components/DetailModal.vue'
 import ConfigModal from '../components/ConfigModal.vue'
@@ -411,6 +417,7 @@ const { isDark, toggleTheme } = useTheme()
 
 const {
   refresh,
+  selectFailedResults,
   startScanAdd,
   cancelScanAdd,
   toggleSelectAll,
@@ -503,6 +510,22 @@ const { showConfigModal, configBusy, openConfigModal } = useConfigBatch()
 const { showDetailModal, deviceDetail, showDetail, closeDetailModal, saveSimSingle, updateDetailSim } = useDetail()
 
 const batchSlot = ref(1)
+
+// 失败项重选：把勾选换成失败设备，关掉承载结果的弹窗，方便直接再次下发。
+function retryFromResults(ids) {
+  const count = selectFailedResults(ids)
+  if (!count) return false
+  showRestartResults.value = false
+  closeSimModal()
+  if (!forwardBusy.value) closeForwardModal()
+  return true
+}
+function retryWifiFailed(ids) {
+  if (retryFromResults(ids)) closeWifiModal()
+}
+function retryOtaFailed(ids) {
+  if (retryFromResults(ids)) closeOtaModal()
+}
 // 增强转发入口：从普通转发弹窗切换（同一批已选设备），
 // 普通转发=基础 forwardUrl/notifyUrl，增强=全 method 分支+预览绑定。
 const showEnhancedForward = ref(false)

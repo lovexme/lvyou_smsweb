@@ -61,6 +61,15 @@ export const useDevicesStore = defineStore('devices', () => {
     replaceSelection(selectedIds.value.filter(id => visible.has(id)))
   }
 
+  // 失败项重选：把勾选精确替换成给定 id（优先用它们原有的实例身份）。
+  function selectOnly(ids) {
+    const uniq = [...new Set((ids || []).filter(id => Number.isSafeInteger(id)))]
+    const page = new Map(devices.value.map(d => [d.id, d.instance_id]))
+    const usable = uniq.filter(id => selectedInstances.value[id] || page.get(id))
+    replaceSelection(usable)
+    return usable.length
+  }
+
   // 跨页保留勾选时的设备身份，后台刷新不能悄悄替换选中目标。
   function replaceSelection(ids) {
     const previous = selectedInstances.value
@@ -468,6 +477,7 @@ export const useDevicesStore = defineStore('devices', () => {
     selectedInstances,
     selectedLabels,
     keepVisibleSelection,
+    selectOnly,
     loading,
     uniqueGroups,
     onlineCount,

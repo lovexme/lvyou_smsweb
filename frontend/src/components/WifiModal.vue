@@ -40,6 +40,7 @@
             </div>
           </div>
           <p class="modal-hint">失败台保留在弹窗中核对；重试需重新预览确认。</p>
+          <FailedRetryBar :results="applyResults" @retry="emit('retry', $event)" />
         </div>
       </div>
       <div class="modal-footer">
@@ -56,6 +57,8 @@
 </template>
 
 <script setup>
+import FailedRetryBar from './FailedRetryBar.vue'
+
 defineProps({
   ssid: { type: String, default: '' },
   password: { type: String, default: '' },
@@ -66,7 +69,7 @@ defineProps({
   previewStale: { type: Boolean, default: false }
 })
 
-const emit = defineEmits(['update:ssid', 'update:password', 'preview', 'apply', 'close'])
+const emit = defineEmits(['update:ssid', 'update:password', 'preview', 'apply', 'retry', 'close'])
 </script>
 
 <style scoped>

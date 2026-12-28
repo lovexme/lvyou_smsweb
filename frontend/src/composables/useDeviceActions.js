@@ -85,6 +85,17 @@ export function useDeviceActions() {
     await devicesStore.refresh()
   }
 
+  // 批量结果里的失败项重选：把勾选换成失败设备，用户可直接再次下发。
+  function selectFailedResults(ids) {
+    const count = devicesStore.selectOnly(ids)
+    if (!count) {
+      setNotice('失败设备已不在列表中，请刷新后再选择', 'warn')
+      return 0
+    }
+    setNotice(`已重选 ${count} 台失败设备，可再次下发`, 'ok')
+    return count
+  }
+
   function startScanAdd() {
     if (!scanStore.scanning) scanStore.choosing = true
   }
@@ -676,6 +687,7 @@ export function useDeviceActions() {
 
   return {
     refresh,
+    selectFailedResults,
     startScanAdd,
     cancelScanAdd,
     toggleSelectAll,
