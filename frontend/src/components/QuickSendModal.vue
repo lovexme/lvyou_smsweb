@@ -46,6 +46,7 @@ import { useMessaging } from '../composables/useMessaging'
 import { useAuthStore, useDialogStore, useNoticeStore } from '../stores'
 import { closeQuickSend, quickSendPrefill as prefill, quickSendVisible as visible } from '../utils/quickSend'
 import { currentSessionGeneration } from '../api/client'
+import { fetchNumbersPage } from '../api/endpoints'
 
 const route = useRoute()
 const authStore = useAuthStore()
@@ -76,7 +77,30 @@ watch(visible, open => {
   if (next.toPhone !== undefined) toPhone.value = next.toPhone
   if (next.dialPhone !== undefined) dialPhone.value = next.dialPhone
   if (next.content !== undefined) content.value = next.content
+  if (next.replyCard) {
+    // 收件箱回复：按 deviceId + 槽位（+ 实例）找原接收卡再选中，找不到就留空让用户手选
+    fromSelected.value = ''
+    resolveReplyCard(next.replyCard).then(ok => {
+      if (!ok && visible.value) {
+        useNoticeStore().set('未找到原接收卡（设备可能已换卡），请手动选择发送卡', 'warn')
+      }
+    })
+  }
 })
+
+// 发送卡值格式与 SenderSelect 一致：deviceId|slot|number|instance_id
+async function resolveReplyCard(card) {
+  try {
+    const { items } = await fetchNumbersPage({ pageSize: 500 })
+    const hit = items.find(n => n.deviceId === card.deviceId && n.slot === card.slot &&
+      (!card.instanceId || (n.instance_id || '') === card.instanceId))
+    if (!hit || !hit.number) return false
+    fromSelected.value = [hit.deviceId, hit.slot, hit.number, hit.instance_id ?? ''].join('|')
+    return true
+  } catch {
+    return false
+  }
+}
 
 async function confirmResend() {
   const generation = currentSessionGeneration()

@@ -131,13 +131,31 @@
             </template>
           </span>
         </button>
-        <button
-          v-if="tab === 'inbox' && !item.is_read"
-          class="toolbar-btn mark-read-btn" :disabled="marking || confirming"
-          @click="updateRead(item)"
-        >
-          标为已读
-        </button>
+        <div v-if="tab === 'inbox'" class="msg-actions">
+          <button
+            v-if="otpOf(item)"
+            type="button"
+            class="toolbar-btn"
+            :aria-label="'复制验证码 ' + otpOf(item)"
+            :title="'复制验证码 ' + otpOf(item)"
+            @click="copyOtp(item)"
+          >验证码 {{ otpOf(item) }}</button>
+          <button
+            type="button"
+            class="toolbar-btn"
+            :disabled="!item.peer"
+            :aria-label="'回复 ' + (item.peer || '')"
+            :title="item.peer ? '用原接收卡回复该号码' : '没有可回复的号码'"
+            @click="replyTo(item)"
+          >回复</button>
+          <button
+            v-if="!item.is_read"
+            class="toolbar-btn mark-read-btn" :disabled="marking || confirming"
+            @click="updateRead(item)"
+          >
+            标为已读
+          </button>
+        </div>
       </li>
     </ul>
 
@@ -169,6 +187,9 @@ import { useAuthStore, useNoticeStore } from '../stores'
 import { useDialogStore } from '../stores/dialog'
 import { useTheme } from '../composables/useTheme'
 import { registerSessionReset } from '../utils/sessionReset'
+import { copyText } from '../utils/clipboard'
+import { extractOtp } from '../utils/otp'
+import { openQuickSend } from '../utils/quickSend'
 import {
   SENT_STATUS_META,
   errText,
@@ -324,6 +345,27 @@ watch(keyword, () => {
   if (authStore.status === 'guest') return
   searchTimer = setTimeout(() => reload(1), 400)
 })
+
+// v5.9.9：收件箱高频操作——识别并复制验证码；按原接收卡回复该号码。
+function otpOf(item) {
+  return extractOtp(item?.content)
+}
+
+async function copyOtp(item) {
+  const code = otpOf(item)
+  if (!code) return
+  const ok = await copyText(code)
+  notice.set(ok ? '已复制验证码 ' + code : '复制失败，请手动选择验证码', ok ? 'ok' : 'warn')
+}
+
+function replyTo(item) {
+  if (!item?.peer) return
+  openQuickSend({
+    mode: 'sms',
+    toPhone: item.peer,
+    replyCard: { deviceId: item.device_id, slot: item.slot, instanceId: item.instance_id || '' }
+  })
+}
 
 async function handleLogout() {
   await authStore.logout(true)
@@ -503,6 +545,7 @@ onMounted(() => {
 .status-pill.tone-err { color: var(--danger, #dc2626); border-color: var(--danger, #dc2626); }
 .status-pill.tone-warn { color: var(--warning, #d97706); border-color: var(--warning, #d97706); }
 .status-pill.tone-info { color: var(--primary); border-color: var(--primary); }
+.msg-actions { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
 .mark-read-btn { flex: none; }
 .part-list { display: flex; flex-wrap: wrap; gap: 6px; max-width: 100%; }
 .part-summary { color: var(--text-muted); font-size: 13px; }
@@ -512,6 +555,8 @@ onMounted(() => {
 @media (max-width: 640px) {
   .msg-time { margin-left: 0; width: 100%; }
   .mark-read-btn { min-height: 44px; padding: 6px 8px; font-size: 12px; }
+  .msg-actions { flex-direction: row; flex-wrap: wrap; justify-content: flex-end; }
+  .msg-item { flex-wrap: wrap; }
   .toolbar-left, .toolbar-right { width: 100%; }
   .search-input { flex: 1; min-width: 0; }
 }
