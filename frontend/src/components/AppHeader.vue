@@ -67,7 +67,6 @@ const navigation = [
   { to: '/numbers', label: '号码', icon: 'numbers' },
   { to: '/inbox', label: '收件箱', icon: 'inbox' },
   { to: '/events', label: '事件中心', icon: 'events' },
-  { to: '/push-setup', label: '推送接入', icon: 'push' },
   { to: '/operations', label: '运维', icon: 'operations' }
 ]
 

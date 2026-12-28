@@ -9,7 +9,7 @@ import vue from '@vitejs/plugin-vue'
 
 const pages = [
   ['/dashboard', '设备'], ['/numbers', '号码'], ['/inbox', '收件箱'],
-  ['/events', '事件中心'], ['/push-setup', '推送接入'], ['/operations', '运维']
+  ['/events', '事件中心'], ['/operations', '运维']
 ]
 let server, Header
 before(async () => {
@@ -33,7 +33,7 @@ async function render(props, path = '/dashboard') {
   return renderToString(createSSRApp(Header, props).use(router))
 }
 
-test('all six routes have consistently ordered icon links with one current page', async () => {
+test('all routes have consistently ordered icon links with one current page', async () => {
   for (const [path] of pages) {
     const html = await render({ unreadTotal: 0 }, path)
     const links = html.match(/<a .*?<\/a>/gs)
@@ -48,7 +48,7 @@ test('all six routes have consistently ordered icon links with one current page'
       assert.match(link, /<svg .*?aria-hidden="true"/)
       icons.add(link.match(/<path d="([^"]+)"/)[1])
     }
-    assert.equal(icons.size, 6)
+    assert.equal(icons.size, pages.length)
   }
 })
 
