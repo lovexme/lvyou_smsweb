@@ -216,24 +216,47 @@
 
     <!-- 批量 SIM 配置 -->
     <div v-if="showSimModal" class="modal-overlay" @click.self="closeSimModal">
-      <div v-modal-focus role="dialog" aria-modal="true" aria-label="批量 SIM 配置" class="modal">
+      <div v-modal-focus role="dialog" aria-modal="true" aria-label="批量 SIM 配置" class="modal" :class="{ 'modal-lg': simPerDevice }">
         <div class="modal-header">
           <h3>批量 SIM 配置（{{ simTargetCount }} 台）</h3>
           <button type="button" aria-label="关闭" class="modal-close" :disabled="simBusy" @click="closeSimModal">×</button>
         </div>
         <div class="modal-body">
-          <div v-for="(slot, index) in simSlots" :key="index" class="sim-edit">
-            <label>SIM{{ index + 1 }}
-              <select v-model="slot.action" class="filter-select" :disabled="simBusy" @change="slot.number = ''">
-                <option value="keep">保持不变</option>
-                <option value="set">修改号码</option>
-                <option value="clear">清空号码</option>
-              </select>
-            </label>
-            <input v-if="slot.action === 'set'" v-model="slot.number" :aria-label="'SIM' + (index + 1) + ' 号码'"
-              class="form-input" :disabled="simBusy" placeholder="5–15 位数字，可带 +" inputmode="tel" />
+          <div class="tab-bar" role="group" aria-label="SIM 配置方式">
+            <button type="button" class="tab-btn" :class="{ active: !simPerDevice }" :aria-pressed="!simPerDevice"
+              :disabled="simBusy" @click="setSimPerDevice(false)">统一设置</button>
+            <button type="button" class="tab-btn" :class="{ active: simPerDevice }" :aria-pressed="simPerDevice"
+              :disabled="simBusy" @click="setSimPerDevice(true)">逐台编辑</button>
           </div>
-          <p class="modal-hint">更改将应用到所选的 {{ simTargetCount }} 台设备。保持不变的卡槽以每台设备的实时读数为准，写入后逐台核对。</p>
+          <template v-if="!simPerDevice">
+            <div v-for="(slot, index) in simSlots" :key="index" class="sim-edit">
+              <label>SIM{{ index + 1 }}
+                <select v-model="slot.action" class="filter-select" :disabled="simBusy" @change="slot.number = ''">
+                  <option value="keep">保持不变</option>
+                  <option value="set">修改号码</option>
+                  <option value="clear">清空号码</option>
+                </select>
+              </label>
+              <input v-if="slot.action === 'set'" v-model="slot.number" :aria-label="'SIM' + (index + 1) + ' 号码'"
+                class="form-input" :disabled="simBusy" placeholder="5–15 位数字，可带 +" inputmode="tel" />
+            </div>
+            <p class="modal-hint">更改将应用到所选的 {{ simTargetCount }} 台设备。保持不变的卡槽以每台设备的实时读数为准，写入后逐台核对。</p>
+          </template>
+          <template v-else>
+            <div class="sim-perdevice" role="group" aria-label="逐台 SIM 号码">
+              <div class="sim-perdevice-row sim-perdevice-head">
+                <span>设备</span><span>SIM1</span><span>SIM2</span>
+              </div>
+              <div v-for="row in simDeviceRows" :key="row.id" class="sim-perdevice-row">
+                <span class="sim-perdevice-name" :title="row.label">{{ row.label }}</span>
+                <input v-model="row.sim1" class="form-input" :aria-label="'SIM1 号码 ' + row.label" :disabled="simBusy"
+                  placeholder="留空=清空" inputmode="tel" />
+                <input v-model="row.sim2" class="form-input" :aria-label="'SIM2 号码 ' + row.label" :disabled="simBusy"
+                  placeholder="留空=清空" inputmode="tel" />
+              </div>
+            </div>
+            <p class="modal-hint">逐台修改：只下发有改动的设备，留空表示清空该卡槽（需再次确认），未改动的设备不下发。{{ simPendingCount ? `待修改 ${simPendingCount} 台。` : '当前没有改动。' }}</p>
+          </template>
           <div v-if="simResults.length" class="preview-list">
             <div v-for="r in simResults" :key="r.id" class="preview-item">
               <span class="preview-ip">{{ r.ip || ('#' + r.id) }}</span>
@@ -244,8 +267,10 @@
         </div>
         <div class="modal-footer">
           <button class="btn-cancel" :disabled="simBusy" @click="closeSimModal">取消</button>
-          <button class="btn-confirm" :disabled="simBusy || simSlots.every(s => s.action === 'keep')" @click="applySimBatch">
-            {{ simBusy ? '配置中...' : `确认配置 ${simTargetCount} 台` }}
+          <button class="btn-confirm"
+            :disabled="simBusy || (simPerDevice ? !simPendingCount : simSlots.every(s => s.action === 'keep'))"
+            @click="applySimBatch">
+            {{ simBusy ? '配置中...' : simPerDevice ? `确认修改 ${simPendingCount} 台` : `确认配置 ${simTargetCount} 台` }}
           </button>
         </div>
       </div>
@@ -404,6 +429,10 @@ const {
   showSimModal,
   simTargetCount,
   simSlots,
+  simPerDevice,
+  simDeviceRows,
+  simPendingCount,
+  setSimPerDevice,
   simResults,
   simBusy,
   openSimModal,
@@ -660,6 +689,43 @@ onMounted(async () => {
 .result-unconfirmed {
   color: var(--warning, #f59e0b);
   font-weight: 600;
+}
+.sim-perdevice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 300px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 8px;
+  background: var(--bg-input);
+}
+.sim-perdevice-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+.sim-perdevice-head {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-weight: 500;
+  position: sticky;
+  top: 0;
+  background: var(--bg-input);
+}
+.sim-perdevice-name {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sim-perdevice-row .form-input { min-width: 0; }
+@media (max-width: 640px) {
+  .sim-perdevice-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .sim-perdevice-name { grid-column: 1 / -1; }
+  .sim-perdevice-head { display: none; }
 }
 </style>
 

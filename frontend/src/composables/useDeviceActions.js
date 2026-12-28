@@ -15,6 +15,7 @@ import {
 } from '../api/endpoints'
 import { useDevicesStore, useScanStore, useDialogStore } from '../stores'
 import { displayName } from '../utils/format'
+import { buildSimRows, simChangePlan, groupSimChanges, simChangeSummary } from '../utils/simPerDevice'
 import { countForwardResults } from '../utils/v511'
 import { registerSessionReset } from '../utils/sessionReset'
 import { useNotice } from './useNotice'
@@ -30,6 +31,8 @@ const restartTitle = ref('')
 const showSimModal = ref(false)
 const freshSlots = () => [1, 2].map(() => ({ action: 'keep', number: '' }))
 const simSlots = ref(freshSlots())
+const simPerDevice = ref(false)
+const simDeviceRows = ref([])
 const simResults = ref([])
 const simBusy = ref(false)
 const _simIds = ref([])
@@ -54,6 +57,8 @@ export function resetDeviceActionsSession() {
   restartTitle.value = ''
   showSimModal.value = false
   simSlots.value = freshSlots()
+  simPerDevice.value = false
+  simDeviceRows.value = []
   simResults.value = []
   simBusy.value = false
   _simIds.value = []; simInstances = null
@@ -429,6 +434,8 @@ export function useDeviceActions() {
     }
     simInstances = Object.fromEntries(ids.map(id => [id, devicesStore.selectedInstances[id]]))
     simSlots.value = freshSlots()
+    simPerDevice.value = false
+    simDeviceRows.value = buildSimRows(ids, devicesStore.devices, devicesStore.selectedLabels)
     _simIds.value = ids
     simResults.value = []
     showSimModal.value = true
@@ -438,8 +445,79 @@ export function useDeviceActions() {
     if (simBusy.value) return
     showSimModal.value = false
     simSlots.value = freshSlots()
+    simPerDevice.value = false
+    simDeviceRows.value = []
     simResults.value = []
     _simIds.value = []; simInstances = null
+  }
+
+  function setSimPerDevice(mode) {
+    if (simBusy.value) return
+    simPerDevice.value = !!mode
+  }
+
+  // 逐台编辑：只下发改动的设备，相同 (sim1, sim2) 合并成一次批量请求。
+  async function applySimPerDevice(ids, expected) {
+    const { pending, error } = simChangePlan(simDeviceRows.value)
+    if (error) {
+      setNotice(error, 'err')
+      return
+    }
+    if (!pending.length) {
+      setNotice('没有修改任何号码', 'warn')
+      return
+    }
+    const clearing = pending.some(p => p.sim1 === '' || p.sim2 === '')
+    if (clearing || pending.length > 1) {
+      const ok = await dialogStore.confirm({
+        title: '核对 SIM 号码（逐台）',
+        message: `将对 ${pending.length} 台设备逐台修改：${simChangeSummary(pending)}。`,
+        confirmText: '确认修改',
+        danger: clearing
+      })
+      if (!ok || expected !== simInstances || simBusy.value) return
+    }
+    simBusy.value = true
+    const seq = _sessionSeq
+    try {
+      const results = []
+      for (const group of groupSimChanges(pending)) {
+        const payload = {
+          ...group,
+          expected_instances: Object.fromEntries(group.device_ids.map(id => [id, expected[id]]))
+        }
+        const resp = await batchSimDevices(payload)
+        if (seq !== _sessionSeq) return
+        const data = (resp && resp.data) || {}
+        results.push(...normalizeBatchResults(group.device_ids, data, 'sim'))
+      }
+      simResults.value = results
+      // 已成功的行把「当前值」刷新成提交值：重试只补下发失败的设备。
+      for (const r of results) {
+        if (!r.ok) continue
+        const row = simDeviceRows.value.find(x => x.id === r.id)
+        if (!row) continue
+        row.orig1 = row.sim1.trim()
+        row.orig2 = row.sim2.trim()
+      }
+      const okCount = results.filter(r => r.ok).length
+      if (results.length && okCount === results.length) {
+        setNotice(`SIM 配置完成：${okCount}/${results.length} 台已回读验证`, 'ok')
+        simBusy.value = false
+        closeSimModal()
+      } else {
+        setNotice(
+          `SIM 配置完成：${okCount}/${results.length} 台成功，${batchIssues(results)}，明细见弹窗`,
+          okCount ? 'warn' : 'err'
+        )
+      }
+      await devicesStore.refresh()
+    } catch (e) {
+      if (seq !== _sessionSeq) return
+      setNotice(apiErrorText(e, 'SIM 配置失败'), 'err')
+    } finally {
+      if (seq === _sessionSeq) simBusy.value = false
+    }
   }
 
   async function applySimBatch() {
@@ -448,6 +526,10 @@ export function useDeviceActions() {
     const expected = simInstances
     if (!ids.length) {
       setNotice('请先勾选设备', 'err')
+      return
+    }
+    if (simPerDevice.value) {
+      await applySimPerDevice(ids, expected)
       return
     }
     const changes = simSlots.value.map(({ action, number }) =>
@@ -616,6 +698,10 @@ export function useDeviceActions() {
     showSimModal,
     simTargetCount: computed(() => _simIds.value.length),
     simSlots,
+    simPerDevice,
+    simDeviceRows,
+    simPendingCount: computed(() => simChangePlan(simDeviceRows.value).pending.length),
+    setSimPerDevice,
     simResults,
     simBusy,
     openSimModal,
