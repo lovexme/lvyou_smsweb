@@ -5,10 +5,24 @@ import { storeToRefs } from 'pinia'
 import { useDevicesStore, useNoticeStore } from '../stores'
 import { isNumberAvailable, numberAvailabilityLabel } from '../utils/v511'
 import { copyText } from '../utils/clipboard'
+import { openQuickSend } from '../utils/quickSend'
 
 const devicesStore = useDevicesStore()
 const noticeStore = useNoticeStore()
 const { filteredNumbers } = storeToRefs(devicesStore)
+
+// 发送卡值格式与 SenderSelect 一致：deviceId|slot|number|instance_id
+function senderValue(n) {
+  return [n.deviceId, n.slot, n.number, n.instance_id ?? ''].join('|')
+}
+
+function quickSms(n) {
+  openQuickSend({ mode: 'sms', sender: senderValue(n) })
+}
+
+function quickDial(n) {
+  openQuickSend({ mode: 'dial', dialSender: senderValue(n) })
+}
 
 // 号码一键复制：长号码手动框选麻烦，且手机端容易误触拨号。
 async function copyNumber(n) {
@@ -60,6 +74,26 @@ async function copyNumber(n) {
               @click="copyNumber(n)"
             >
               <AppIcon name="copy" :size="16" />复制
+            </button>
+            <button
+              type="button"
+              class="btn-ghost btn-sm"
+              :disabled="!isNumberAvailable(n)"
+              :aria-label="'用此号码发送短信 ' + n.number"
+              :title="isNumberAvailable(n) ? '用此号码发送短信' : '该号码当前不可用'"
+              @click="quickSms(n)"
+            >
+              发送
+            </button>
+            <button
+              type="button"
+              class="btn-ghost btn-sm"
+              :disabled="!isNumberAvailable(n)"
+              :aria-label="'用此号码拨号 ' + n.number"
+              :title="isNumberAvailable(n) ? '用此号码拨号' : '该号码当前不可用'"
+              @click="quickDial(n)"
+            >
+              拨号
             </button>
           </td>
         </tr>

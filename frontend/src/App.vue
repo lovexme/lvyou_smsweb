@@ -8,6 +8,7 @@ import NoticeBar from './components/NoticeBar.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
 import PromptModal from './components/PromptModal.vue'
 import ScanTargetDialog from './components/ScanTargetDialog.vue'
+import QuickSendModal from './components/QuickSendModal.vue'
 import { useAuthStore, useScanStore } from './stores'
 import { useTheme } from './composables/useTheme'
 import { useDetail } from './composables/useDetail'
@@ -57,5 +58,6 @@ onUnmounted(() => {
     <ConfirmModal />
     <PromptModal />
     <ScanTargetDialog v-if="scan.choosing && authStore.authed" />
+    <QuickSendModal v-if="authStore.authed" />
   </div>
 </template>

@@ -15,6 +15,9 @@
       </router-link>
     </nav>
     <div class="header-right">
+      <button v-if="showQuickSend" type="button" class="header-btn" aria-label="快捷发送" title="快捷发送" @click="openQuickSend">
+        <AppIcon name="send" :size="18" /><span class="action-text">发送</span>
+      </button>
       <button type="button" class="header-btn icon-btn" :aria-label="themeLabel" :title="themeLabel" @click="emit('toggle-theme')">
         <AppIcon :name="isDark ? 'sun' : 'moon'" />
       </button>
@@ -50,10 +53,12 @@
 
 <script setup>
 import { computed, onMounted, onUnmounted, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import AppIcon from './AppIcon.vue'
 import { startVisiblePoll } from '../utils/inbox54'
 
 import { api } from '../api/client'
+import { openQuickSend as openQuickSendPanel } from '../utils/quickSend'
 import { registerSessionReset } from '../utils/sessionReset'
 import { headerUnread, refreshHeaderUnread, setHeaderUnread } from '../utils/headerUnread'
 
@@ -81,6 +86,13 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['scan', 'cancel-scan', 'refresh', 'logout', 'toggle-theme', 'open-settings'])
+
+// 设备页本身就有发送面板，其它页面从顶栏打开同一个快捷发送弹窗。
+const route = useRoute()
+const showQuickSend = computed(() => !['/', '/dashboard'].includes(route?.path ?? '/'))
+function openQuickSend() {
+  openQuickSendPanel()
+}
 
 const themeLabel = computed(() => props.isDark ? '切换到浅色模式' : '切换到深色模式')
 const cancelLabel = computed(() =>
