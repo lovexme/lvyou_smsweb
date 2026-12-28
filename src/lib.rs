@@ -150,6 +150,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/api/database/policy", post(snapshots::save))
         .route("/api/database/verify", post(snapshots::verify))
+        .route("/api/database/stats", get(snapshots::stats))
         .route(
             "/api/login",
             post(routes::login).layer(axum::extract::DefaultBodyLimit::max(16384)),

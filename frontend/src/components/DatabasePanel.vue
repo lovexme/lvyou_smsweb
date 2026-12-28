@@ -5,10 +5,20 @@ import { databaseHealthLabels as healthLabels, validateDatabaseReport, validateD
 import { registerSessionReset } from '../utils/sessionReset'
 
 const data = ref(null), hours = ref(0), keep = ref(7)
+const stats = ref(null)
 const busy = ref(false), error = ref(''), message = ref('')
+const mb = bytes => (Number(bytes) / 1048576).toFixed(2) + ' MB'
+async function loadStats() {
+  try {
+    const { data: report } = await api.get('/api/database/stats')
+    if (report && report.ok === true && Number.isFinite(report.db_bytes) && Array.isArray(report.tables)) stats.value = report
+  } catch {
+    /* 统计失败不影响备份面板 */
+  }
+}
 const fmt = ts => new Date(Number(ts)*1000).toLocaleString('zh-CN',{hour12:false})
 let generation = 0
-const unregister = registerSessionReset(() => { generation++; data.value = null; busy.value = false; error.value = message.value = '' })
+const unregister = registerSessionReset(() => { generation++; data.value = null; stats.value = null; busy.value = false; error.value = message.value = '' })
 onUnmounted(() => { generation++; unregister() })
 function healthLabel(row) { return healthLabels[row.health] || healthLabels.unchecked }
 async function run(action='list', row=null) {
@@ -46,15 +56,25 @@ async function run(action='list', row=null) {
     error.value=errText(e, '未获得操作结果，请刷新列表核对。')
   } finally { if (seq === generation) busy.value=false }
 }
-onMounted(()=>run())
+onMounted(()=>{run();loadStats()})
 </script>
 <template>
   <section class="db-panel">
     <div class="bar"><h2>数据库备份</h2>
-      <button class="toolbar-btn" :disabled="busy" @click="run()">刷新列表</button>
+      <button class="toolbar-btn" :disabled="busy" @click="run();loadStats()">刷新列表</button>
       <button class="btn-confirm" :disabled="busy || !data" @click="run('create')">立即备份</button>
     </div>
     <p>整库快照包含设备、短信、账户及配置。文件保存在服务器，请限制访问并定期复制到异地。整库恢复需停服，操作见升级说明。</p>
+    <div v-if="stats" class="db-stats">
+      <h3>数据库空间</h3>
+      <p>数据库文件 {{ mb(stats.db_bytes) }}，WAL {{ mb(stats.wal_bytes) }}，合计 {{ mb(stats.total_bytes) }}；{{ stats.table_count }} 张表共 {{ stats.total_rows }} 行。</p>
+      <details>
+        <summary>各表行数（按行数排序）</summary>
+        <ul class="db-tables">
+          <li v-for="t in stats.tables" :key="t.name"><code>{{ t.name }}</code><span>{{ t.rows }} 行</span></li>
+        </ul>
+      </details>
+    </div>
     <p v-if="error" class="failure" role="alert">{{error}}</p>
     <p v-else role="status">{{busy?'正在处理，请稍候…':message}}</p>
     <template v-if="data">
@@ -93,5 +113,12 @@ label{display:flex;align-items:center;gap:8px}
 input{padding:8px;border-radius:8px;color:inherit;background:var(--bg-card);border:1px solid var(--border-light);width:76px}
 .health{font-size:13px;color:var(--text-secondary)}
 .verified{color:var(--success,#15803d)}
+.db-stats{margin:16px 0;padding:14px 16px;border:1px solid var(--border-light);border-radius:var(--radius-md);background:var(--bg-input)}
+.db-stats h3{margin:0 0 6px}
+.db-stats p{margin:6px 0}
+.db-stats summary{cursor:pointer;font-size:13px;color:var(--text-secondary)}
+.db-tables{list-style:none;margin:10px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:6px 14px;font-size:13px}
+.db-tables li{display:flex;justify-content:space-between;gap:8px;border-bottom:1px dashed var(--border-light);padding:2px 0}
+.db-tables span{color:var(--text-secondary)}
 .recoverable{color:var(--warning,#d97706)}.failure,.invalid,.unavailable{color:var(--danger,#dc4949)}.entry code{margin-right:auto}
 </style>

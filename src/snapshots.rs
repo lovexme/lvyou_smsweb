@@ -630,6 +630,55 @@ pub async fn verify(
     .map_err(failure)?
 }
 
+/// GET /api/database/stats：数据库文件与 WAL 大小、各表行数（只读统计）。
+pub async fn stats(State(s): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    tokio::task::spawn_blocking(move || {
+        let path = s.config.db_path.clone();
+        let file_size = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let db_bytes = file_size(&path);
+        let mut wal_path = path.as_os_str().to_owned();
+        wal_path.push("-wal");
+        let wal_bytes = file_size(&PathBuf::from(wal_path));
+        let db = s.db.lock_conn();
+        let names: Vec<String> = db
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .map_err(failure)?
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(failure)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(failure)?;
+        let mut tables = Vec::with_capacity(names.len());
+        let mut total_rows: i64 = 0;
+        for name in names {
+            let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+            let rows: i64 = db
+                .query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |r| r.get(0))
+                .unwrap_or(0);
+            total_rows += rows;
+            tables.push(json!({"name": name, "rows": rows}));
+        }
+        tables.sort_by(|a, b| {
+            b["rows"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&a["rows"].as_i64().unwrap_or(0))
+        });
+        Ok(Json(json!({
+            "ok": true,
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+            "total_bytes": db_bytes + wal_bytes,
+            "total_rows": total_rows,
+            "table_count": tables.len(),
+            "tables": tables
+        })))
+    })
+    .await
+    .map_err(failure)?
+}
+
 async fn report(s: Arc<AppState>, manual: bool) -> ApiResult<Json<Value>> {
     tokio::task::spawn_blocking(move || {
         let path = &s.config.db_path;
@@ -781,6 +830,40 @@ mod tests {
             index(State(state.clone())).await?.0["items"][0]["health"],
             "invalid"
         );
+        drop(state);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stats_report_file_size_and_table_rows() -> ResultBox<()> {
+        use crate::config::Config;
+        let dir = std::env::temp_dir().join(format!(
+            "lv5910-stats-{}-{}",
+            std::process::id(),
+            now_ts()
+        ));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("db.sqlite");
+        let args = std::collections::HashMap::from([
+            ("BMDB".into(), path.to_string_lossy().into_owned()),
+            ("BMUIPASS".into(), "stats-5910-fixture".into()),
+        ]);
+        let state = AppState::new(Config::from_map(&args).unwrap()).unwrap();
+        state.db.set_setting(KEY, r#"{"hours":6,"keep":7}"#)?;
+        let Json(view) = stats(State(state.clone())).await?;
+        assert_eq!(view["ok"], true);
+        assert!(view["db_bytes"].as_u64().unwrap() > 0);
+        let tables = view["tables"].as_array().unwrap();
+        assert!(!tables.is_empty());
+        assert!(tables
+            .iter()
+            .any(|t| t["name"] == "settings" && t["rows"].as_i64().unwrap() >= 1));
+        assert_eq!(
+            view["table_count"].as_u64().unwrap() as usize,
+            tables.len()
+        );
+        assert!(view["total_rows"].as_i64().unwrap() >= 1);
         drop(state);
         fs::remove_dir_all(dir)?;
         Ok(())
