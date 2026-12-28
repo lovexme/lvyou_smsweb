@@ -12,6 +12,14 @@
       <SenderSelect :value="sender" @update:value="emit('update:sender', $event)" />
       <input :value="toPhone" aria-label="收件人号码" class="form-input" placeholder="收件人号码" inputmode="tel" @input="emit('update:toPhone', $event.target.value)" />
       <textarea :value="content" aria-label="短信内容" class="form-textarea" placeholder="短信内容（最多500字）..." rows="2" @input="emit('update:content', $event.target.value)"></textarea>
+      <div class="sms-templates">
+        <select v-model="templatePick" aria-label="常用短信模板" class="form-input" @change="applyTemplate">
+          <option value="">常用短信…</option>
+          <option v-for="t in templates" :key="t.id" :value="t.id">{{ t.name }}</option>
+        </select>
+        <button type="button" class="btn-secondary btn-sm" :disabled="!content.trim()" title="把当前短信内容存为常用" @click="saveTemplate">存为常用</button>
+        <button type="button" class="btn-secondary btn-sm" :disabled="!templatePick" title="删除所选常用短信" @click="deleteTemplate">删除</button>
+      </div>
       <div v-if="smsPending" :class="['sms-pending', smsPending === 'unknown' ? 'tone-warn-box' : 'tone-err-box']" role="alert">
         <span v-if="smsPending === 'unknown'">
           上次发送结果未确认（可能已下发）。查询结果只读取发送记录，不会重复下发；
@@ -74,9 +82,12 @@
 </template>
 
 <script setup>
+import { onMounted, ref } from 'vue'
 import SenderSelect from './SenderSelect.vue'
+import { addTemplate, loadTemplates, removeTemplate, saveTemplates } from '../utils/smsTemplates'
+import { useNoticeStore } from '../stores'
 
-defineProps({
+const props = defineProps({
   mode: { type: String, default: 'sms' },
   sender: { type: String, default: '' },
   dialSender: { type: String, default: '' },
@@ -99,6 +110,36 @@ defineProps({
   hangupStatusTone: { type: String, default: 'info' }
 })
 
+const notice = useNoticeStore()
+const templates = ref([])
+const templatePick = ref('')
+
+onMounted(() => { templates.value = loadTemplates() })
+
+function persist(list) {
+  templates.value = list
+  saveTemplates(list)
+}
+
+function applyTemplate() {
+  const hit = templates.value.find(t => t.id === templatePick.value)
+  if (hit) emit('update:content', hit.text)
+}
+
+function saveTemplate() {
+  const next = addTemplate(templates.value, props.content)
+  if (next === templates.value) return
+  persist(next)
+  templatePick.value = next[0].id
+  notice.set('已存为常用短信：' + next[0].name, 'ok')
+}
+
+function deleteTemplate() {
+  if (!templatePick.value) return
+  persist(removeTemplate(templates.value, templatePick.value))
+  templatePick.value = ''
+}
+
 const emit = defineEmits([
   'update:mode',
   'update:sender',
@@ -116,6 +157,13 @@ const emit = defineEmits([
 </script>
 
 <style scoped>
+.sms-templates {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.sms-templates .form-input { flex: 1 1 160px; min-width: 0; }
 .dial-actions {
   display: flex;
   gap: 10px;
