@@ -106,9 +106,20 @@
           {{ selectAllText }}
         </span>
       </label>
-      <div v-if="selectedCount || probeTotal" class="selection-actions">
-        <button class="batch-cancel" :disabled="!!probeTotal" @click="probeSelected">
+      <div
+        v-if="selectedCount || probeTotal || devicesStore.devicesTotal > filteredDevices.length"
+        class="selection-actions"
+      >
+        <button v-if="selectedCount || probeTotal" class="batch-cancel" :disabled="!!probeTotal" @click="probeSelected">
           {{ probeTotal ? '探活中 ' + probeDone + '/' + probeTotal : '探活所选' }}
+        </button>
+        <button
+          v-if="devicesStore.devicesTotal > filteredDevices.length"
+          class="batch-cancel"
+          :disabled="!!probeTotal"
+          @click="selectFilteredAll"
+        >
+          选择筛选结果（{{ devicesStore.devicesTotal }} 台）
         </button>
         <button v-if="selectedCount > currentPageSelectedCount" class="batch-cancel" @click="devicesStore.keepVisibleSelection()">仅保留本页</button>
         <button v-if="selectedCount" class="batch-cancel" @click="devicesStore.clearSelection()">取消选择</button>
@@ -345,7 +356,7 @@ import {
   useScanStore
 } from '../stores'
 import { probeSelection } from '../utils/batchProbe'
-import { BATCH_MAX, pingDevice } from '../api/endpoints'
+import { BATCH_MAX, apiErrorText, pingDevice } from '../api/endpoints'
 import { currentSessionGeneration } from '../api/client'
 import { forwardResultKind, forwardResultLabel } from '../utils/v511'
 import AppHeader from '../components/AppHeader.vue'
@@ -615,6 +626,28 @@ const selectAllText = computed(() => {
   if (selectedCount.value > 0) return `已选择 ${selectedCount.value}/${BATCH_MAX} 台`
   return `全选（批量上限 ${BATCH_MAX} 台）`
 })
+
+// 设备选择器：按当前筛选（搜索词 + 分组）跨页选中，超过批量上限时只取前 64 台。
+async function selectFilteredAll() {
+  if (probeTotal.value) return
+  try {
+    const result = await devicesStore.selectFiltered()
+    if (!result) return
+    const toast = useNoticeStore()
+    if (!result.total) {
+      toast.set('当前筛选结果为空，没有可选设备', 'warn')
+      return
+    }
+    toast.set(
+      result.truncated
+        ? `筛选结果 ${result.total} 台，超过单次批量上限 ${BATCH_MAX} 台，已选择前 ${result.selected} 台`
+        : `已选择筛选结果 ${result.selected} 台`,
+      result.truncated ? 'warn' : 'ok'
+    )
+  } catch (e) {
+    useNoticeStore().set(apiErrorText(e, '选择筛选结果失败'), 'err')
+  }
+}
 
 async function confirmResend() {
   const generation = currentSessionGeneration()

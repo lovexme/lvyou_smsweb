@@ -70,6 +70,24 @@ export const useDevicesStore = defineStore('devices', () => {
     return usable.length
   }
 
+  // 设备选择器：按当前筛选条件跨页选中（上限 BATCH_MAX；超出取前 BATCH_MAX 台）。
+  async function selectFiltered() {
+    if (!selectionMatchesFilter()) return null
+    const total = devicesTotal.value
+    if (!total) return { selected: 0, total: 0, truncated: false }
+    const page = await fetchDevicesPage({
+      page: 1, pageSize: Math.min(BATCH_MAX, total),
+      q: searchText.value.trim(), group: groupFilter.value
+    })
+    const items = page.items.slice(0, BATCH_MAX)
+    const ids = items.map(d => d.id)
+    selectedInstances.value = Object.fromEntries(items.map(d => [d.id, d.instance_id]))
+    selectedLabels.value = Object.fromEntries(items.map(d => [d.id,
+      [...new Set([displayName(d), d.ip, d.grp].filter(Boolean))].join(' · ')]))
+    selectedIds.value = ids
+    return { selected: ids.length, total, truncated: total > ids.length }
+  }
+
   // 跨页保留勾选时的设备身份，后台刷新不能悄悄替换选中目标。
   function replaceSelection(ids) {
     const previous = selectedInstances.value
@@ -478,6 +496,7 @@ export const useDevicesStore = defineStore('devices', () => {
     selectedLabels,
     keepVisibleSelection,
     selectOnly,
+    selectFiltered,
     loading,
     uniqueGroups,
     onlineCount,
