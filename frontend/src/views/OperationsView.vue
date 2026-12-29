@@ -25,6 +25,15 @@ const hasOverviewRefresh = computed(() => !['tasks', 'backups', 'database'].incl
 const ops = useOperationsStore()
 const { busy, report, error, notice, notify, notifyHelp, prompting } = storeToRefs(ops)
 const { load, toggleNotify } = ops
+// 统一备份入口：设备配置与系统数据库同页展示，顶部按钮只做定位与深链。
+const backupFocus = ref(tab.value === 'database' ? 'database' : 'backups')
+function focusBackup(key) {
+  backupFocus.value = key
+  if (route.query.tab !== key) router.replace({ path: '/operations', query: { ...route.query, tab: key } })
+  const id = key === 'database' ? 'backup-database' : 'backup-config'
+  const el = typeof document !== 'undefined' ? document.getElementById(id) : null
+  if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 const deviceId = computed({ get: () => ops.deviceId, set: ops.selectDevice })
 const metric = ref('incoming'), filter = ref('all'), page = ref(1)
 const metrics = { incoming:'收件', outgoing:'发送记录', failed:'发送失败', delivered:'确认送达', calls:'通话', online:'在线率', signal:'信号' }
@@ -87,15 +96,17 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
       </router-link>
     </nav>
     <nav v-if="navTab==='backups'" aria-label="备份类型" class="tab-bar">
-      <router-link v-for="(label,key) in { backups: '设备配置', database: '系统数据库' }" :key="key"
-        class="tab-btn" :class="{ active: tab===key }" :to="{path:'/operations',query:{tab:key}}">{{ label }}</router-link>
+      <button v-for="(label,key) in { backups: '设备配置', database: '系统数据库' }" :key="key" type="button"
+        class="tab-btn" :class="{ active: backupFocus===key }" @click="focusBackup(key)">{{ label }}</button>
     </nav>
     <div v-if="notice" class="ops-row" role="status">
       <span>{{ notice }}</span><button class="toolbar-btn" @click="notice=''">关闭</button>
     </div>
     <TaskPanel v-if="tab==='tasks'"/>
-    <DatabasePanel v-else-if="tab==='database'"/>
-    <BackupPanel v-else-if="tab==='backups'"/>
+    <div v-else-if="navTab==='backups'" class="backup-hub">
+      <section id="backup-config" aria-label="设备配置备份"><BackupPanel/></section>
+      <section id="backup-database" aria-label="系统数据库备份"><DatabasePanel/></section>
+    </div>
     <template v-else>
       <div v-if="error" class="list-error" role="alert">{{ error }}</div>
       <div class="ops-note" role="status" v-if="!report && busy">正在读取运维数据…</div>
@@ -180,6 +191,8 @@ const fmt=ts=>ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '�
 </template>
 <style scoped>
 .trend{display:flex;gap:4px}.trend .ops-track{flex:1;max-width:44px;height:96px;margin:10px 0}
+.backup-hub{display:flex;flex-direction:column;gap:18px;scroll-margin-top:12px}
+.backup-hub>section{scroll-margin-top:12px}
 
 .ops-tabs { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; margin-bottom:18px; }
 .ops-tab {
