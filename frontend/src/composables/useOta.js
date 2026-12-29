@@ -1,6 +1,6 @@
 import { normalizeBatchResults } from '../utils/responseContracts'
 import { ref } from 'vue'
-import { canUpgrade, isPending, mergeUpgradeResults } from '../utils/ota555'
+import { canUpgrade, isPending, mergeUpgradeResults, OTA_AUTO_RECHECK_MS } from '../utils/ota555'
 import { storeToRefs } from 'pinia'
 
 import { BATCH_MAX, apiErrorText, checkOtaBatch, upgradeOtaBatch, resolveOtaPending } from '../api/endpoints'
@@ -29,11 +29,20 @@ const otaUpgradeLaunched = ref(false)
 const _checkIds = ref([])
 const _checkInstances = ref({})
 let _checkSeq = 0
+let _autoRecheckTimer = null
+
+function clearOtaAutoRecheck() {
+  if (_autoRecheckTimer) {
+    clearTimeout(_autoRecheckTimer)
+    _autoRecheckTimer = null
+  }
+}
 
 // P1-14 会话失效/登出统一清理：OTA 结果/阶段/检查快照清并关
 // 弹窗；在途检查响应作废。
 export function resetOtaSession() {
   _checkSeq++
+  clearOtaAutoRecheck()
   showOtaModal.value = false
   otaResults.value = []
   otaUpgrading.value = false
@@ -62,6 +71,7 @@ export function useOta() {
   const { selectedIds, selectedCount, selectedInstances } = storeToRefs(devicesStore)
 
   function openOtaModal() {
+    clearOtaAutoRecheck()
     if (!selectedCount.value) {
       setNotice('请先勾选设备', 'err')
       return
@@ -80,6 +90,7 @@ export function useOta() {
 
   function closeOtaModal() {
     if (otaChecking.value || otaUpgrading.value) return
+    clearOtaAutoRecheck()
     showOtaModal.value = false
     otaResults.value = []
     _checkIds.value = []
@@ -89,8 +100,19 @@ export function useOta() {
     _checkSeq++
   }
 
+  // 升级后自动复查：30 秒后若弹窗仍开着且没有进行中的检查/升级，自动回读版本。
+  function scheduleOtaAutoRecheck() {
+    clearOtaAutoRecheck()
+    _autoRecheckTimer = setTimeout(() => {
+      _autoRecheckTimer = null
+      if (!showOtaModal.value || otaChecking.value || otaUpgrading.value) return
+      checkOta()
+    }, OTA_AUTO_RECHECK_MS)
+  }
+
   async function checkOta() {
     if (otaChecking.value || otaUpgrading.value) return
+    clearOtaAutoRecheck()
     const ids = [..._checkIds.value]
     if (!ids.length) {
       setNotice('请先勾选设备', 'err')
@@ -171,6 +193,7 @@ export function useOta() {
 
   async function upgradeOta() {
     if (otaChecking.value || otaUpgrading.value) return
+    clearOtaAutoRecheck()
     // 已升级确认/结果未确认的台不重复下发；升级后回读检查若仍显示
     // 可升级（新检查结果无 pending/upgraded 状态）才可再次升级。
     const targets = otaResults.value.filter(canUpgrade)
@@ -223,10 +246,14 @@ export function useOta() {
       if (pending) parts.push(`${pending} 台升级结果未确认，请稍后重新检查版本，勿重复升级`)
       if (latest) parts.push(`${latest} 台已是最新`)
       if (failed) parts.push(`${failed} 台失败`)
+      // 升级后有「已升级确认」或「结果未确认」的台，延迟自动复查版本（仍可手动点重新检查）。
+      const willRecheck = results.some(r => (r.ok && r.status === 'upgraded') || isPending(r))
       setNotice(
-        'OTA 升级结果：' + parts.join('；'),
+        'OTA 升级结果：' + parts.join('；') +
+          (willRecheck ? `；${Math.round(OTA_AUTO_RECHECK_MS / 1000)} 秒后自动复查版本` : ''),
         pending || skipped || failed ? 'warn' : 'ok'
       )
+      if (willRecheck) scheduleOtaAutoRecheck()
       await devicesStore.refresh().catch(() => {})
     } catch (e) {
       if (seq !== _checkSeq) return

@@ -1,3 +1,6 @@
+// 升级后自动复查（5.9.10）：升级/未确认结果出现后延迟复查版本，避免用户手动点重新检查。
+export const OTA_AUTO_RECHECK_MS = 30000
+
 export function isPending(row) {
   return row.status === 'pending' || row.status === 'unknown' || row.pending === true
 }
