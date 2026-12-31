@@ -1114,3 +1114,36 @@ async fn sim_batch_keeps_live_slot_and_requires_explicit_intent() {
     assert_eq!(d.sim1number, "13500135001");
     assert!(d.sim2number.is_empty());
 }
+
+// ---- 5.9.11：真机固件 chkNewVer 只回 hasUpdate/newVer（不带 curVer） ----
+
+#[tokio::test]
+async fn ota_check_without_curver_falls_back_to_device_info() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    // 真机 DEV_VER="X31v135"、chkNewVer 无 curVer：归一化后 current=v135 / new=166
+    fx.state.db.lock_conn().execute(
+        "UPDATE devices SET firmware_version='v135' WHERE id=?1",
+        rusqlite::params![id],
+    ).unwrap();
+    fx.mock.set_ota_metadata("", "166", true);
+    let (_, check, raw) = fx.post("/api/devices/batch/ota/check", serde_json::json!({"device_ids":[id]})).await;
+    let row = &check["results"][0];
+    assert_eq!(row["ok"], true, "{raw}");
+    assert_eq!(row["hasUpdate"], true, "{raw}");
+    assert_eq!(row["status"], "update_available", "{raw}");
+    assert_eq!(row["currentVer"], "v135", "{raw}");
+    assert_eq!(row["newVer"], "166", "{raw}");
+}
+
+#[tokio::test]
+async fn ota_upgrade_treats_v_prefix_as_same_version() {
+    let fx = fixture().await;
+    let id = fx.device_id;
+    // 设备报 v166 且 newVer=166：同版本，升级必须走「已是最新」不下发
+    fx.mock.set_ota_metadata("v166", "166", false);
+    let (_, r, raw) = fx.post("/api/devices/batch/ota/upgrade",
+        serde_json::json!({"device_ids":[id],"confirm":true})).await;
+    assert_eq!(r["results"][0]["status"], "latest", "{raw}");
+    assert!(!fx.mock_requests().join(" ").contains("updOtaOnline"));
+}

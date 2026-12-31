@@ -744,6 +744,12 @@ fn data_string(data: &Value, key: &str) -> String {
     }
 }
 
+/// 版本号归一化：去空白与前导 v/V（设备 chkNewVer 的 newVer 是 "166"，
+/// 而 getHtmlData_index 的 DEV_VER 拆出的固件是 "v166"，同版本必须判等）。
+fn ver_key(v: &str) -> String {
+    v.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
 // ---------- 批量执行骨架（分批并发 + 错峰 + 保序 + 缺失显式失败） ----------
 
 enum Slot {
@@ -2721,7 +2727,7 @@ async fn ota_check_device(
         return Err(e);
     }
     crate::devices::verify_reported_identity(state,dev,&[&v]).map_err(|e|CtrlError::Blocked(e.detail))?;
-    let current = data_string(&v, "curVer");
+    let mut current = data_string(&v, "curVer");
     let new = data_string(&v, "newVer");
     let has_flag = match v.get("hasUpdate") {
         None => None,
@@ -2732,9 +2738,27 @@ async fn ota_check_device(
         Some(Value::Number(n)) if n.as_i64() == Some(0) => Some(false),
         _ => return Err(CtrlError::UnknownOutcome("设备返回的更新标记无法识别".into())),
     };
-    let current = current.trim().to_owned();
+    current = current.trim().to_owned();
     let new = new.trim().to_owned();
-    let coherent_candidate = !new.is_empty() && new != current;
+    // 真机固件（X31 v135 等）的 chkNewVer 只回 hasUpdate/newVer，不带 curVer：
+    // 回落到 getHtmlData_index 的 DEV_VER 取当前固件；拿不到再用库里已存的版本。
+    if current.is_empty() {
+        let from_info = match get_html_data_index(state, dev, &["DEV_VER"]).await {
+            Ok(data) => {
+                let raw = data_string(&data, "DEV_VER");
+                match crate::devices::split_hw_ver(&raw) {
+                    (_, Some(fw)) => Some(fw),
+                    _ if !raw.is_empty() => Some(raw),
+                    _ => None,
+                }
+            }
+            Err(_) => None,
+        };
+        current = from_info
+            .or_else(|| (!dev.firmware_version.trim().is_empty()).then(|| dev.firmware_version.trim().to_owned()))
+            .unwrap_or_default();
+    }
+    let coherent_candidate = !new.is_empty() && ver_key(&new) != ver_key(&current);
     if current.is_empty() || (has_flag == Some(true) && !coherent_candidate) {
         return Err(CtrlError::UnknownOutcome(
             "设备返回版本信息不完整或冲突，无法确认是否有更新".into(),
@@ -2766,14 +2790,30 @@ async fn ota_check_device(
 // A version-confirmed result is the only read-side evidence for clearing a pending OTA.
 fn ota_pending_candidate(state: &AppState, dev: &DeviceRecord, current: &str) -> Result<Option<(String,i64)>, String> {
     let conn = state.db.lock_conn();
-    conn.execute("DELETE FROM comm_ota_pending WHERE instance_id=?1 AND candidate=?2",
-        rusqlite::params![dev.instance_id, current]).map_err(|e| e.to_string())?;
-    match conn.query_row("SELECT candidate,created_ts FROM comm_ota_pending WHERE instance_id=?1",
-        [&dev.instance_id], |r| Ok((r.get::<_, String>(0)?,r.get::<_,i64>(1)?))) {
-        Ok(candidate) => Ok(Some(candidate)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.to_string()),
+    let mut stmt = conn
+        .prepare("SELECT candidate,created_ts FROM comm_ota_pending WHERE instance_id=?1")
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(String, i64)> = stmt
+        .query_map([&dev.instance_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+    // 设备当前版本与占位候选版本按归一化比较（v166 与 166 视为同一版本）。
+    let key = ver_key(current);
+    let mut remaining = Vec::new();
+    for (candidate, ts) in rows {
+        if !current.is_empty() && ver_key(&candidate) == key {
+            conn.execute(
+                "DELETE FROM comm_ota_pending WHERE instance_id=?1 AND candidate=?2 AND created_ts=?3",
+                rusqlite::params![dev.instance_id, candidate, ts],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            remaining.push((candidate, ts));
+        }
     }
+    Ok(remaining.into_iter().next())
 }
 
 fn ota_clear_claim(state: &AppState, dev: &DeviceRecord, candidate: &str) -> bool {
@@ -2968,7 +3008,7 @@ async fn ota_upgrade_one(
             "target version changed; upgrade cancelled".into(),
         );
     }
-    if !info.has_update || info.new.is_empty() || info.new == info.current {
+    if !info.has_update || info.new.is_empty() || ver_key(&info.new) == ver_key(&info.current) {
         return finish(
             json!({
                 "ok": false, "status": "latest", "pending": false,
@@ -3084,7 +3124,7 @@ async fn ota_upgrade_one(
         }
         if let Ok(after) = ota_check_device(&state, &dev, poll_timeout).await {
             last_current = after.current.clone();
-            if after.current == info.new {
+            if ver_key(&after.current) == ver_key(&info.new) {
                 if !ota_clear_claim(&state, &dev, &info.new) {
                     return finish(json!({"ok":false,"status":"pending","pending":true,
                         "currentVer":after.current,"newVer": info.new,
